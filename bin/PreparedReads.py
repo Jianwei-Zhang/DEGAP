@@ -80,5 +80,6 @@ def prepare(directory, expected, external=None):
                     raise ValueError(f"Original {kind} reads changed during FASTA preparation")
                 artifacts[kind] = content_hash(pending)
                 os.replace(pending, path)
-        atomic_json(receipt, {"contract": expected, "artifacts": artifacts})
+        atomic_json(receipt, {"contract": expected, "artifacts": artifacts,
+                              "normalized_ids": {k: v["id_prefix"] for k, v in (external or {}).items() if "id_prefix" in v}})
     return outputs

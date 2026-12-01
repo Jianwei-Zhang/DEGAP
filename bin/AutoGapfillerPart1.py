@@ -53,7 +53,8 @@ class ReadsPreprocessor:
         self.data_type = None
     
     def process(self, hifi_reads=None, ont_reads=None, *, prepared_hifi_fasta=None,
-                prepared_ont_fasta=None, prepared_hifi_parts=None, prepared_ont_parts=None):
+                prepared_ont_fasta=None, prepared_hifi_parts=None, prepared_ont_parts=None,
+                prepared_hifi_manifest=None, prepared_ont_manifest=None):
         """
         处理reads文件
 
@@ -70,7 +71,8 @@ class ReadsPreprocessor:
                 ('ont', ont_reads, prepared_ont_fasta, prepared_ont_parts, self.filterDepthOnt)):
             if fasta and depth:
                 raise ValueError(f'Depth filtering cannot be combined with prepared {kind} input')
-            info = ExternalReads.validate(kind, raw, fasta, parts, self.main_output_dir)
+            info = ExternalReads.validate(kind, raw, fasta, parts, self.main_output_dir,
+                                          prepared_hifi_manifest if kind == "hifi" else prepared_ont_manifest)
             if info:
                 external[kind] = info
         hifi_reads = hifi_reads or prepared_hifi_fasta

@@ -75,3 +75,24 @@ class RetentionTests(unittest.TestCase):
                     clean_auto(root, 1)
                 self.assertTrue((job/'round1/input.sam').exists())
                 self.assertTrue((pre/'processed_reads/hifi_reads.fa').exists())
+
+    def test_ancestor_alias_and_linked_root(self):
+        root, job, pre = self.fixture()
+        alias = root.parent / "alias"
+        alias.symlink_to(root.parent)
+        linked = root.parent / "linked"
+        linked.symlink_to(root)
+        with self.assertRaisesRegex(ValueError, "Unsafe cleanup"):
+            clean_auto(linked, 1)
+        clean_auto(alias / root.name, 1)
+        self.assertFalse((job / "round1").exists())
+
+    def test_worker_retention(self):
+        from types import SimpleNamespace
+        from AutoGapfiller import AutoGapfiller
+        pipeline = AutoGapfiller.__new__(AutoGapfiller)
+        args = dict.fromkeys("hifi ont thread edge MaximumExtensionLength MaximumExtensionRound kmer_filter kmer_size kmer_num".split())
+        for setup in (False, True):
+            for level in (1, 2, 3):
+                pipeline.args = SimpleNamespace(**args, setup_only=setup, remove=level)
+                self.assertEqual(pipeline._build_degap_params()["remove"], level if setup else max(level, 2))

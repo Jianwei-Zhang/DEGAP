@@ -351,8 +351,8 @@ class AutoGapfiller:
         if self.args.thread is not None:
             params['thread'] = str(self.args.thread)
         if self.args.remove is not None:
-            # Keep workers recoverable through integration and report generation.
-            params['remove'] = self.args.remove if self.args.setup_only else 3
+            # A completed worker can release alignments before the next gap starts.
+            params['remove'] = self.args.remove if self.args.setup_only else max(2, self.args.remove)
         if self.args.edge is not None:
             params['edge'] = self.args.edge
         # filterDepthHifi/Ont 已在 Step 1 完成，不再传递给 DEGAP.py

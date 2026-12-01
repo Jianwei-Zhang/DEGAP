@@ -102,3 +102,38 @@ class PreparedReadsTests(unittest.TestCase):
         self.assertEqual(set(self.root.iterdir()), before)
         self.assertTrue(list((pre.output_dir/'hifi_reads_part').glob('*.fasta')))
         self.assertTrue((pre.processed_dir/'hifi_reads.fa.fai').is_file())
+
+    def test_normalized_manifest_binds_raw_fasta_index_parts_and_quality(self):
+        from ExternalReads import validate
+        from FamilyTools import content_hash
+        from ONTAssemblyReads import restore_fastq
+        from PreparedReads import sources
+        import hashlib
+        raw = self.root / "original.fq"
+        raw.write_text("@r desc\nacgt\n+\nabcd\n")
+        binding = dict(recipe="cgat.reads-to-fasta.v2", inputs=sources(raw), id_recipe="cgat_<binding16>_<input_index>_<record_index>")
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+        fasta = self.root / f"reads_{key}.fa"
+        fasta.write_text(f">cgat_{key}_1_1\nACGT\n")
+        fai = Path(str(fasta) + ".fai")
+        fai.write_text(f"cgat_{key}_1_1\t4\t29\t4\t5\n")
+        ids = self.root / "read_ids.tsv.gz"
+        ids.write_bytes(b"id-map")
+        m = self.root / "conversion.json"
+        m.write_text(json.dumps(dict(schema="cgat.refinement-reads", schema_version=1, reads=1, bases=4, binding=binding, outputs={p.name:content_hash(p) for p in (fasta, fai, ids)})))
+        parts = self.root / "parts"
+        parts.mkdir()
+        chunk = parts / "001.fa"
+        chunk.write_bytes(fasta.read_bytes())
+        (parts / "parts.json").write_text(json.dumps(dict(schema="cgat.degap-parts.v1", size=100000, conversion_sha256=content_hash(m), outputs={chunk.name:content_hash(chunk)})))
+        with patch("ExternalReads._digest", side_effect=AssertionError("record scan")):
+            info = validate("ont", [raw], fasta, parts, self.root/"out", m)
+        out = self.root / "selected.fq"
+        restore_fastq(fasta, [dict(sources(raw)[0], id_prefix=info["id_prefix"])], out, self.root/"cache")
+        self.assertIn("\nACGT\n+\nabcd\n", out.read_text())
+        for p in (raw, chunk, fasta, fai):
+            original = p.read_bytes()
+            p.write_bytes(original + b"X")
+            with self.assertRaises(ValueError):
+                validate("ont", [raw], fasta, parts, self.root/"out", m)
+            p.write_bytes(original)

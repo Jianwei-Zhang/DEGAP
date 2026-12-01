@@ -1,6 +1,8 @@
 """Validate immutable inputs before exposing them through the normal job layout."""
 import gzip
 import hashlib
+import json
+from FamilyTools import content_hash
 from pathlib import Path
 
 from Bio.SeqIO.FastaIO import SimpleFastaParser
@@ -10,12 +12,13 @@ from Bio.SeqIO.QualityIO import FastqGeneralIterator
 def add_options(parser):
     for kind in ('hifi', 'ont'):
         parser.add_argument(f'--prepared-{kind}-fasta', help=f'Read-only normalized {kind} FASTA; provide raw FASTQ as well when original qualities are needed')
+        parser.add_argument(f'--prepared-{kind}-manifest', help='Trusted CGAT conversion.json for byte-hash validation and normalized ID binding')
         parser.add_argument(f'--prepared-{kind}-parts', help='Read-only directory of ordered .fa/.fasta chunks (100000 records except the last); requires matching prepared FASTA')
 
 
 def options(args):
     return {f'prepared_{k}_{item}': getattr(args, f'prepared_{k}_{item}', None)
-            for k in ('hifi', 'ont') for item in ('fasta', 'parts')}
+            for k in ('hifi', 'ont') for item in ('fasta', 'parts', 'manifest')}
 
 
 def _digest(paths, *, chunks=False, raw=False):
@@ -43,14 +46,52 @@ def _digest(paths, *, chunks=False, raw=False):
     return digest.hexdigest()
 
 
-def validate(kind, raw, fasta, parts, output):
+def _from_manifest(raw, fasta, parts, output, manifest):
+    receipt = json.loads(Path(manifest).read_text())
+    binding = receipt['binding']
+    key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if (receipt.get('schema') != 'cgat.refinement-reads' or receipt.get('schema_version') != 1 or
+            binding.get('recipe') != 'cgat.reads-to-fasta.v2' or
+            binding.get('id_recipe') != 'cgat_<binding16>_<input_index>_<record_index>' or
+            fasta.name != f'reads_{key[:16]}.fa' or Path(manifest).resolve().parent != fasta.parent or
+            receipt['reads'] <= 0 or receipt['bases'] <= 0):
+        raise ValueError('Invalid CGAT conversion receipt or FASTA binding')
+    if raw:
+        from PreparedReads import sources
+        if sources(raw) != binding['inputs']:
+            raise ValueError('Original inputs do not match CGAT conversion receipt')
+    for name in (fasta.name, fasta.name + '.fai', 'read_ids.tsv.gz'):
+        path = fasta.parent / name
+        if path.is_symlink() or content_hash(path) != receipt['outputs'][name]:
+            raise ValueError(f'Changed prepared artifact: {path}')
+    info = {'path': str(fasta), 'manifest_sha256': content_hash(manifest), 'id_prefix': 'cgat_' + key[:16]}
+    if parts:
+        directory = Path(parts).resolve(strict=True)
+        if directory.is_relative_to(output.resolve()):
+            raise ValueError('Expected external parts directory')
+        split = json.loads((directory / 'parts.json').read_text())
+        files = sorted(directory.glob('*.fa*'))
+        if (split.get('schema') != 'cgat.degap-parts.v1' or split.get('size') != 100000 or
+                split.get('conversion_sha256') != info['manifest_sha256'] or
+                len(files) != (receipt['reads'] + 99999)//100000 or
+                set(split['outputs']) != {p.name for p in files} or
+                any(p.is_symlink() or p.suffix not in ('.fa', '.fasta') or
+                    content_hash(p) != split['outputs'][p.name] for p in files)):
+            raise ValueError('Invalid or changed prepared FASTA parts')
+        info.update(parts=str(directory), parts_manifest_sha256=content_hash(directory / 'parts.json'))
+    return info
+
+
+def validate(kind, raw, fasta, parts, output, manifest=None):
     if not fasta:
-        if parts:
+        if parts or manifest:
             raise ValueError(f'--prepared-{kind}-parts requires --prepared-{kind}-fasta')
         return None
     fasta = Path(fasta).resolve(strict=True)
     if fasta.suffix.lower() not in ('.fa', '.fasta', '.fna') or fasta.is_relative_to(output.resolve()):
         raise ValueError(f'Expected external plain FASTA outside output: {fasta}')
+    if manifest:
+        return _from_manifest(raw, fasta, parts, output, manifest)
     digest = _digest([fasta])
     if raw and _digest(raw if isinstance(raw, (list, tuple)) else [raw], raw=True) != digest:
         raise ValueError(f'Original {kind} records do not match prepared FASTA')

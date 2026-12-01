@@ -15,9 +15,9 @@ HEAVY = {'.bam', '.bai', '.sam', '.paf', '.csi'}
 
 
 def _owned_directory(path):
-    if path.is_symlink() or not path.is_dir() or any(p.is_symlink() for p in path.parents):
+    if path.is_symlink() or not path.is_dir():
         raise ValueError(f'Unsafe cleanup directory: {path}')
-    return path
+    return path.resolve()
 
 
 def _nonempty(path):
@@ -96,12 +96,18 @@ def clean_auto(directory, level):
     gaps = _owned_directory(root / '03.gap_filling')
     pre = _owned_directory(root / '01.reads_preprocessor')
     _fasta(root / '04.genome_integration/genome.filled.fasta')
-    _nonempty(root / '05.visualization/Global.report.html')
     for path in (root / 'autogapfiller_summary.json', pre / 'preprocessing_config.json',
                  root / '04.genome_integration/integration_config.json'):
         if not json.loads(path.read_text()):
             raise ValueError(f'Empty summary: {path}')
     results = json.loads((gaps / 'gap_filling_results.json').read_text())
+    report = root / '05.visualization/Global.report.html'
+    # There is no implicit skip for nonempty runs. An explicit skipped step
+    # is distinct from a missing report after a supposedly completed step.
+    summary = json.loads((root / 'autogapfiller_summary.json').read_text())
+    skipped = summary.get('steps', {}).get('step5', {}).get('status') == 'skipped'
+    if report.exists() or (results['gaps'] and not skipped):
+        _nonempty(report)
     jobs = []
     for record in results['gaps']:
         name = f"{record['chromosome']}.{record['gap_id']}.bidirectional"
@@ -111,7 +117,7 @@ def clean_auto(directory, level):
         keep = _gap(job)
         if record['filled']:
             path = Path(record['final_sequence_file'])
-            if path.parent != job or path.name not in keep:
+            if path.parent.resolve() != job or path.name not in keep:
                 raise ValueError(f'Unexpected integration input: {path}')
             _nonempty(path)
         jobs.append((job, keep))
