@@ -1,0 +1,77 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
+from ExtensionFamilies import fingerprint
+from FamilyResult import SCHEMA, load_result
+from FamilyTools import content_hash
+from OutputRetention import clean_auto
+
+
+class RetentionTests(unittest.TestCase):
+    def fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / 'out'
+        job = root / '03.gap_filling/chr.1.bidirectional'
+        pre = root / '01.reads_preprocessor'
+        for directory in (job/'round1/hifiasm', job/'process', pre/'processed_reads',
+                          pre/'hifi_reads_part', root/'04.genome_integration', root/'05.visualization'):
+            directory.mkdir(parents=True)
+        outside = root.parent/'source'
+        outside.mkdir()
+        (outside/'keep.bam').touch()
+        (job/'round1/shared').symlink_to(outside)
+        files = {'out.final.fa': '>x\nAA\n', 'family-components.fa': '>x\nAA\n',
+                 'process.agp': 'agp', 'process.log': 'log', 'process.summary': 'summary',
+                 'family-report.html': '<html/>'}
+        for name, text in files.items():
+            (job/name).write_text(text)
+        result = dict(schema=SCHEMA, status='closed', winner={}, final_sequence='out.final.fa',
+                      artifacts={k: content_hash(job/k) for k in files})
+        result['payload_sha256'] = fingerprint(result)
+        (job/'family-result.json').write_text(json.dumps(result))
+        record = dict(chromosome='chr', gap_id='1', filled=True, final_sequence_file=str(job/'out.final.fa'))
+        (job.parent/'gap_filling_results.json').write_text(json.dumps(dict(gaps=[record], summary=dict(total_gaps=1))))
+        (job.parent/'job_manager_config.json').write_text(json.dumps(dict(jobs=[dict(job_name=job.name)])))
+        for artifact in ('04.genome_integration/integration_config.json', 'autogapfiller_summary.json',
+                         '01.reads_preprocessor/preprocessing_config.json'):
+            (root/artifact).write_text('{"valid":true}')
+        (root/'04.genome_integration/genome.filled.fasta').write_text('>chr\nAA\n')
+        (root/'05.visualization/Global.report.html').write_text('<html/>')
+        for artifact in ('round1/input.sam', 'round1/input.bam', 'round1/input.paf', 'round1/basic.fa'):
+            (job/artifact).touch()
+        for artifact in ('processed_reads/hifi_reads.fa', 'hifi_reads_part/chunk.fa', 'HiFi.reads.stat', 'hifi_reads.idx'):
+            (pre/artifact).touch()
+        return root, job, pre
+
+    def test_three_levels(self):
+        for level in (1, 2, 3):
+            with self.subTest(level=level):
+                root, job, pre = self.fixture()
+                clean_auto(root, level)
+                load_result(job)
+                for name in ('hifiasm', 'input.sam', 'input.bam', 'input.paf'):
+                    self.assertEqual((job/'round1'/name).exists(), level == 3)
+                self.assertEqual((job/'round1/basic.fa').exists(), level != 1)
+                for name in ('processed_reads/hifi_reads.fa', 'hifi_reads_part/chunk.fa', 'hifi_reads.idx'):
+                    self.assertEqual((pre/name).exists(), level != 1)
+                for artifact in ('01.reads_preprocessor/HiFi.reads.stat', '04.genome_integration/genome.filled.fasta',
+                                 '03.gap_filling/gap_filling_results.json', '05.visualization/Global.report.html'):
+                    self.assertTrue((root/artifact).is_file())
+                self.assertTrue((root.parent/'source/keep.bam').is_file())
+
+    def test_failed_publication_never_deletes(self):
+        for artifact in ('04.genome_integration/genome.filled.fasta', '05.visualization/Global.report.html',
+                         '03.gap_filling/gap_filling_results.json', '03.gap_filling/chr.1.bidirectional/out.final.fa',
+                         'autogapfiller_summary.json', '03.gap_filling/job_manager_config.json'):
+            with self.subTest(artifact=artifact):
+                root, job, pre = self.fixture()
+                (root/artifact).write_text('')
+                with self.assertRaises(ValueError):
+                    clean_auto(root, 1)
+                self.assertTrue((job/'round1/input.sam').exists())
+                self.assertTrue((pre/'processed_reads/hifi_reads.fa').exists())

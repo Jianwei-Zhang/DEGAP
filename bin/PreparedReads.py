@@ -27,7 +27,7 @@ def contract(hifi, ont):
             "sources": {"hifi": sources(hifi), "ont": sources(ont)}}
 
 
-def prepare(directory, expected):
+def prepare(directory, expected, external=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     receipt = directory / "manifest.json"
@@ -65,6 +65,11 @@ def prepare(directory, expected):
         artifacts = {}
         for kind, path in outputs.items():
             entries = expected["sources"][kind]
+            if external and kind in external:
+                from ExternalReads import bind
+                bind(path, external[kind]['path'])
+                artifacts[kind] = content_hash(path)
+                continue
             with tempfile.TemporaryDirectory(prefix=".prepare-", dir=directory) as work:
                 pending = Path(work) / path.name
                 subprocess.run([expected["converter"]["path"], "fq2fa", "-o", str(pending),

@@ -52,10 +52,10 @@ class RealFamilyCLITests(unittest.TestCase):
                                     stdout=stream, stderr=subprocess.STDOUT, timeout=300)
         self.assertEqual(result.returncode, 0, path.read_text()[-12000:])
 
-    def gap(self, platforms):
+    def gap(self, platforms, level=2):
         out = self.root / "gap"
         args = ["--mode", "gapfiller", "--out", str(out), "--seqleft", str(self.left),
-                "--seqright", str(self.right), "--MaximumExtensionRound", "6", "-t", "2", "--remove", "2"]
+                "--seqright", str(self.right), "--MaximumExtensionRound", "6", "-t", "2", "--remove", str(level)]
         for platform in platforms:
             args += ["--" + platform, str(self.root / (platform + (".fastq" if platform == "ont" else ".fa")))]
         self.command("DEGAP.py", args)
@@ -88,7 +88,7 @@ class RealFamilyCLITests(unittest.TestCase):
         self.assertEqual(working.read_bytes(), working_bytes)
 
     def test_gap_cli_ont(self):
-        out, args = self.gap(["ont"])
+        out, args = self.gap(["ont"], level=3)  # inspect full assembler output
         gfas = list(out.glob("attempts/*/*/assembler/hifiasm/*.p_ctg.gfa"))
         self.assertTrue(gfas, "ONT must actually assemble, not succeed only via fallback")
         self.assertTrue(any(any(line.startswith("S\t") for line in p.read_text().splitlines()) for p in gfas))
@@ -152,6 +152,29 @@ class RealFamilyCLITests(unittest.TestCase):
 
     def test_auto_cli_single_job_to_integrated_genome(self):
         self.auto_cli("hifi")
+
+    def test_auto_prepared_delivery_and_report_regeneration(self):
+        genome = self.root / 'genome.fa'
+        genome.write_text('>chr1\n' + self.truth[:20000] + 'N'*20000 + self.truth[40000:] + '\n')
+        fasta = self.root / 'hifi.fa'
+        parts = self.root / 'parts'
+        parts.mkdir()
+        chunk = parts / 'part001.fa'
+        chunk.write_bytes(fasta.read_bytes())
+        out = self.root / 'delivery'
+        contents = fasta.read_bytes()
+        self.command('AutoGapfiller.py', ['--genome', str(genome), '--prepared-hifi-fasta', str(fasta),
+                     '--prepared-hifi-parts', str(parts), '-o', str(out), '-t', '2', '--remove', '1'])
+        from FamilyResult import load_result
+        job = next(out.glob('03.gap_filling/*.bidirectional'))
+        self.assertEqual(load_result(job)['status'], 'closed')
+        self.assertFalse((job/'attempts').exists())
+        self.assertFalse((out/'01.reads_preprocessor/processed_reads').exists())
+        self.assertEqual(str(SeqIO.read(out/'04.genome_integration/genome.filled.fasta', 'fasta').seq), self.truth)
+        self.assertEqual(chunk.read_bytes(), contents)
+        self.assertEqual(fasta.read_bytes(), contents)
+        from AutoGapfillerVisualizer import GapFillingVisualizer
+        GapFillingVisualizer(out).generate_report()
 
     def test_auto_cli_ont_preserves_original_fastq_and_resume(self):
         self.auto_cli("ont")

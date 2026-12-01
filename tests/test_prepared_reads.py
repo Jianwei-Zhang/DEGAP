@@ -75,3 +75,30 @@ class PreparedReadsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preprocessing inputs or depth options changed"):
             ReadsPreprocessor(self.root / "auto").process(self.a)
         self.assertEqual(config.read_bytes(), original_config)
+
+    def test_shared_fasta_and_parts_bypass_both_seqkit_steps(self):
+        pre = ReadsPreprocessor(self.root / 'auto')
+        parts = self.root / 'chunks'
+        parts.mkdir()
+        (parts/'001.fa').write_bytes(self.a.read_bytes())
+        with (patch.object(pre, '_build_index'), patch.object(pre, '_generate_stats', return_value={}),
+              patch('subprocess.run', side_effect=AssertionError('unexpected conversion or split'))):
+            pre.process(prepared_ont_fasta=self.a, prepared_ont_parts=parts)
+        self.assertTrue((pre.processed_dir/'ont_reads.fa').samefile(self.a))
+        self.assertTrue((pre.output_dir/'ont_reads_part').samefile(parts))
+        (parts/'001.fa').write_bytes(self.b.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'mismatched'):
+            pre.process(prepared_ont_fasta=self.a, prepared_ont_parts=parts)
+
+    def test_shared_fasta_only_writes_split_and_index_locally(self):
+        pre = ReadsPreprocessor(self.root / 'auto')
+        before = set(self.root.iterdir())
+        run = subprocess.run
+        def no_conversion(command, **kwargs):
+            self.assertNotIn('fq2fa', command)
+            return run(command, **kwargs)
+        with patch('subprocess.run', side_effect=no_conversion):
+            pre.process(prepared_hifi_fasta=self.a)
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.assertTrue(list((pre.output_dir/'hifi_reads_part').glob('*.fasta')))
+        self.assertTrue((pre.processed_dir/'hifi_reads.fa.fai').is_file())
