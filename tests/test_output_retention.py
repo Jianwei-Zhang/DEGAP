@@ -96,3 +96,45 @@ class RetentionTests(unittest.TestCase):
             for level in (1, 2, 3):
                 pipeline.args = SimpleNamespace(**args, setup_only=setup, remove=level)
                 self.assertEqual(pipeline._build_degap_params()["remove"], level if setup else max(level, 2))
+
+
+class TelSeekerRetentionTests(unittest.TestCase):
+    def test_verified_publication_before_cleanup_no_external_traversal(self):
+        from OutputRetention import clean_job
+        for level in (1, 2, 3):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = base/'job'
+                shared = base/'scratch'
+                shared.mkdir()
+                keep = shared/'reads.bam'
+                keep.write_bytes(b'immutable')
+                job = root/'part2.chr.end.job/chr.R'
+                check = job/'direct.check'
+                check.mkdir(parents=True)
+                for d in ('genome.telomere.check', 'visual.report', 'part3.integration.results'):
+                    (root/d).mkdir()
+                (root/'hifi_reads_part').symlink_to(shared)
+                (job/'processed_reads').symlink_to(shared)
+                (job/'telomere-alignments').symlink_to(shared)
+                (root/'genome.telomere.check/need_extension_chr_end.txt').write_text('chr.R\n')
+                csv_file = root/'part3.integration.results/check_part2_jobs.csv'
+                csv_file.write_text('Chr_end,Extended\nchr.R,yes\n')
+                for fa in (job/'linker.fa', check/'direct.linker.fa', root/'part3.integration.results/final.genome.fa'):
+                    fa.write_text('>seq\nACGT\n')
+                (job/'linker.info').write_text('Connection Method: direct\n')
+                receipt = dict(schema='telomere-check-v1', connection={'linker_file': str(check/'direct.linker.fa')},
+                               files={'direct.linker.fa': content_hash(check/'direct.linker.fa')})
+                receipt['payload_sha256'] = fingerprint(receipt)
+                (check/'telomere-check.json').write_text(json.dumps(receipt))
+                if level < 3:
+                    with self.assertRaises(ValueError):
+                        clean_job(root, level, 'telseeker')
+                    self.assertTrue((root/'hifi_reads_part').is_symlink())
+                (root/'visual.report/Global.report.html').write_text('<html/>')
+                clean_job(root, level, 'telseeker')
+                self.assertEqual((job/'telomere-alignments').is_symlink(), level != 1)
+                self.assertEqual((root/'hifi_reads_part').is_symlink(), level != 1)
+                self.assertEqual(keep.read_bytes(), b'immutable')
+                self.assertTrue((job/'linker.fa').is_file())
+                self.assertTrue(csv_file.is_file())

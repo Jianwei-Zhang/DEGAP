@@ -1,5 +1,7 @@
 """Original input provenance for normalized FASTA and the AutoGapfiller cache."""
 import json
+import hashlib
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +13,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from AutoGapfillerPart1 import ReadsPreprocessor
 from PreparedReads import contract, prepare
+from FamilyTools import content_hash
+from ONTAssemblyReads import restore_fastq, source_contract
+from TelSeeker import TelSeeker
+
+BIN = Path(__file__).resolve().parents[1] / "bin"
 
 
 @unittest.skipUnless(shutil.which("seqkit"), "seqkit required for prepared-read tests")
@@ -137,3 +144,75 @@ class PreparedReadsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate("ont", [raw], fasta, parts, self.root/"out", m)
             p.write_bytes(original)
+
+
+def external(root, kind):
+    root.mkdir()
+    raw = root / 'original.fq'
+    seq = 'ACGT' * (10 if kind == 'ont' else 2)
+    quality = 'a' * len(seq)
+    raw.write_text(f'@id\n{seq}\n+\n{quality}\n')
+    binding = dict(recipe='cgat.reads-to-fasta.v2', inputs=[dict(path=str(raw), sha256=content_hash(raw))],
+                   id_recipe='cgat_<binding16>_<input_index>_<record_index>')
+    key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]
+    read_id = f'cgat_{key}_1_1'
+    fa = root / f'reads_{key}.fa'
+    fa.write_text(f'>{read_id}\n{seq}\n')
+    fai = Path(str(fa) + '.fai')
+    fai.write_text(f'{read_id}\t{len(seq)}\t{len(read_id)+2}\t{len(seq)}\t{len(seq)+1}\n')
+    ids = root / 'read_ids.tsv.gz'
+    ids.write_bytes(b'test-map')
+    manifest = root / 'conversion.json'
+    manifest.write_text(json.dumps(dict(schema='cgat.refinement-reads', schema_version=1, binding=binding,
+                                        reads=1, bases=len(seq), outputs={p.name: content_hash(p) for p in (fa, fai, ids)})))
+    parts = root / 'degap-parts-v1'
+    parts.mkdir()
+    chunk = parts / 'chunk-00000001.fa'
+    shutil.copyfile(fa, chunk)
+    (parts / 'parts.json').write_text(json.dumps(dict(schema='cgat.degap-parts.v1', size=100000,
+        conversion_sha256=content_hash(manifest), outputs={chunk.name: content_hash(chunk)})))
+    return raw, fa, parts, manifest
+
+
+@unittest.skipUnless(shutil.which('seqkit'), 'requires native seqkit stats')
+class NativeReadTests(unittest.TestCase):
+    def check_inputs(self, kinds):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            genome, out = root / 'genome.fa', root / 'out'
+            genome.write_text('>chr\n' + 'A' * 100 + '\n')
+            argv = ['DEGAP.py', '--mode', 'telseeker', '-o', str(out), '--genome', str(genome),
+                    '--motif', 'TTTAGGG', '-e', 'chr.R', '--remove', '3']
+            inputs = {k: external(root/k, k) for k in kinds}
+            for kind, (raw, fasta, parts, manifest) in inputs.items():
+                if kind == 'ont':
+                    argv.extend(['--ont', str(raw)])
+                for k, p in [('fasta', fasta), ('parts', parts), ('manifest', manifest)]:
+                    argv.extend([f'--prepared-{kind}-{k}', str(p)])
+            real = subprocess.run
+            def checked(cmd, *args, **kw):
+                self.assertNotIn(cmd[1], ('split', 'fq2fa'))
+                return real(cmd, *args, **kw)
+            with patch.object(sys, 'argv', argv), patch.object(TelSeeker, 'run', autospec=True) as run, patch('subprocess.run', checked):
+                runpy.run_path(str(BIN/'DEGAP.py'))
+            runner = run.call_args.args[0]
+            self.assertEqual(Path(runner.readsDict).name, kinds[0] + '_reads.idx')
+            self.assertTrue(Path(runner.readsDict).is_file())
+            info = json.loads((out/'processed_reads/manifest.json').read_text())
+            for kind, (raw, fa, parts, _) in inputs.items():
+                alias = out / 'processed_reads' / f'{kind}_reads.fa'
+                self.assertTrue(alias.samefile(fa))
+                self.assertTrue(Path(str(alias)+'.fai').samefile(str(fa)+'.fai'))
+                self.assertTrue((out/f'{kind}_reads_part').samefile(parts))
+                if kind == 'ont':
+                    src = source_contract(runner.original_reads_info['original_ont'])
+                    src[0]['id_prefix'] = info['normalized_ids']['ont']
+                    restored = root/'restored.fq'
+                    restore_fastq(alias, src, restored, root/'cache')
+                    self.assertEqual(restored.read_text().splitlines()[-1], raw.read_text().splitlines()[-1])
+            if len(kinds) == 2:
+                self.assertNotEqual(runner.ontSeedLen, runner.hifiSeedLen)
+
+    def test_hifi(self): self.check_inputs(['hifi'])
+    def test_ont_only(self): self.check_inputs(['ont'])
+    def test_mixed(self): self.check_inputs(['hifi', 'ont'])

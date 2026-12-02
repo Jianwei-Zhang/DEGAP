@@ -426,6 +426,20 @@ class TelSeekerContractTests(unittest.TestCase):
             self.assertFalse((check_dir / "need_extension_chr_end.txt").exists())
             self.assertFalse((check_dir / "uncertain_chr_end.txt").exists())
 
+    def test_part2_streams_both_ends_without_losing_chromosome_or_wrapping(self):
+        from TelSeekerPart2 import WorkspaceBuilder
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            genome = root / 'genome.fa'
+            genome.write_text('>skip\nCCC\n>chr.1 desc\nacg\ntna\n>short\nG\n')
+            builder = WorkspaceBuilder(tmp, str(genome))
+            builder.chr_ends = ['short.R', 'chr.1.R', 'chr.1.L']
+            builder._create_work_directories()
+            builder.seed_length = 3
+            builder._extract_seed_sequences()
+            for end, seq in [('short.R', 'G'), ('chr.1.R', 'tna'), ('chr.1.L', 'acg')]:
+                self.assertEqual((builder.work_paths[end]/'seed.fa').read_text(), f'>{end}_seed\n{seq}\n')
+
     def test_part3_summary_uses_extended_not_telomeric(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

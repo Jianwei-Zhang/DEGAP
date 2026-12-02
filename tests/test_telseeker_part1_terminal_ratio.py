@@ -101,6 +101,38 @@ class TeloReadTerminalRatioTests(unittest.TestCase):
 
 
 class TeloReadWorkerTerminalRatioTests(unittest.TestCase):
+    def test_exact_greedy_equivalence(self):
+        from itertools import product
+        from random import Random
+        rng = Random(193)
+        for motif in ("A", "AT", "ATA", "TTTAGGG"):
+            patterns = set(TelSeekerPart1.motif_rotations(motif))
+            for seq in [''.join(s) for s in product('AT', repeat=6)] + [
+                    (motif * 11 + 'aN' + ''.join(rng.choices('acgt', k=60))).lower()]:
+                i = hits = 0
+                while i + len(motif) <= len(seq):
+                    found = seq[i:i+len(motif)].upper() in patterns
+                    hits += found
+                    i += len(motif) if found else 1
+                self.assertEqual(TelSeekerPart1.count_terminal_telomere_hits(seq, patterns, len(motif)), hits)
+
+    def test_same_named_mixed_shards_keep_independent_platform_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            extractor = TelSeekerPart1.TeloReadsExtractor(tmp, 'TTAGGG', tel_n=4, tel_r=1.0)
+            work = Path(extractor.telo_reads_dir) / 'temp_parallel'
+            work.mkdir(parents=True, exist_ok=True)
+            for kind in ('hifi', 'ont'):
+                path = root / (kind + '_reads_part') / 'chunk-00000001.fa'
+                path.parent.mkdir()
+                path.write_text('>' + kind + '\n' + 'TTAGGG'*4 + '\n')
+            for path in extractor._find_split_files():
+                TelSeekerPart1.scan_shard(path, work, 'TTAGGG', 4, 1.0, 0)
+            extractor._merge_results()
+            self.assertEqual(extractor.stats['total_reads'], 2)
+            for kind in ('hifi', 'ont'):
+                self.assertEqual(Path(getattr(extractor, 'temp_right_' + kind)).read_text().splitlines()[0], '>' + kind)
+
     def test_worker_uses_terminal_ratio_without_double_marker_requirement(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

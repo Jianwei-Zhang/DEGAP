@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from ExtensionFamilies import AttemptResult
-from FamilyTelomere import run_telomere
-from TelSeekerPart2 import TelomereExtender, ConnectionChecker
+from FamilyTelomere import detect_assembled_terminal_telomere, run_telomere
+from TelSeekerPart2 import TelomereExtender, ConnectionChecker, finalize_chr_end_result
 
 
 class TelomereFamilyTests(unittest.TestCase):
@@ -74,6 +74,55 @@ class TelomereFamilyTests(unittest.TestCase):
         self.assertEqual(result["total_extension_length"], 2)
         self.assertEqual(result["stop_reason"], "telomere_connected")
         self.assertEqual(Path(result["final_seq_file"]).read_text(), ">extended\nAAAACC\n")
+
+    def test_shortened_attempt_keeps_last_version_without_target_check(self):
+        item = self.extender(rounds=3)
+        def proposal(family, directory):
+            if family.attempts == 1:
+                return self.growth(family, directory)
+            path = directory / 'shortened.fa'
+            path.write_text('>shortened\nAA\n')
+            return AttemptResult(str(path), ('rejected-read',))
+        def check(work, sequence):
+            self.assertNotEqual(Path(sequence).name, 'shortened.fa')
+        item._check_connection = check
+        result = run_telomere(item, extend=proposal)
+        self.assertFalse(result['success'])
+        self.assertEqual((result['rounds'], result['total_extension_length'], result['stop_reason']),
+                         (2, 2, 'shortened_proposal'))
+        self.assertEqual(Path(result['final_seq_file']).read_text(), '>extended\nAAAACC\n')
+        self.assertEqual(run_telomere(item, extend=lambda *_: self.fail('unexpected retry')), result)
+
+    def test_final_only_prunes_negative_end_scratch_not_sealed_family_evidence(self):
+        from ExtensionFamilies import fingerprint, atomic_json
+        from FamilyTelomere import load_telomere_result
+        from OutputRetention import clean_job
+        top = self.root / 'project'
+        job = top / 'part2.chr.end.job/chr.R'
+        job.mkdir(parents=True)
+        item = self.extender(rounds=1)
+        item.work_path = job
+        item.extension_dir = job / 'extension'
+        run_telomere(item, extend=self.growth)
+        direct = dict(schema='telomere-check-v1', files={}, connection=None)
+        direct['payload_sha256'] = fingerprint(direct)
+        atomic_json(job/'direct.check/telomere-check.json', direct)
+        for name, text in [('genome.telomere.check/need_extension_chr_end.txt', 'chr.R\n'),
+                           ('part3.integration.results/check_part2_jobs.csv', 'Chr_end,Extended\nchr.R,no\n'),
+                           ('visual.report/Global.report.html', '<html/>')]:
+            file = top / name
+            file.parent.mkdir()
+            file.write_text(text)
+        attempt = item.extension_dir / 'attempts/0/1'
+        (attempt/'mapping').mkdir()
+        (attempt/'mapping/intermediate.bam').touch()
+        (attempt/'reads').symlink_to(self.root)
+        clean_job(top, 1, 'telseeker')
+        self.assertFalse((attempt/'mapping').exists())
+        self.assertFalse((attempt/'reads').is_symlink())
+        self.assertTrue(self.seed.is_file())
+        self.assertTrue((item.extension_dir/'extension.summary').is_file())
+        self.assertFalse(load_telomere_result(item.extension_dir)['result']['success'])
 
     def test_failed_attempt_counted_without_growth_or_check(self):
         item = self.extender()
@@ -150,6 +199,77 @@ class TelomereFamilyTests(unittest.TestCase):
         item.telo_reads_file.write_text(">changed\nGGGG\n")
         with self.assertRaises(ValueError):
             run_telomere(self.extender(rounds=0))
+
+    def test_assembled_terminal_telomere_detection_orientation_window_and_length(self):
+        fa = self.root / "cand.fa"
+        flank = "ACGT" * 1000  # 4000 bp non-telomeric sequence
+        tel_r = "TTTAGGG" * 80  # 560 bp (>= 500 bp)
+        tel_l = "CCCTAAA" * 80  # 560 bp (>= 500 bp)
+
+        # Positive R (forward motif in outermost 2000 bp)
+        fa.write_text(f">cand\n{flank}{tel_r}\n")
+        hit_r = detect_assembled_terminal_telomere(fa, "R", "TTTAGGG")
+        self.assertIsNotNone(hit_r)
+        self.assertEqual(hit_r["max_telomere_bp"], 560)
+        self.assertEqual(hit_r["expected_motif"], "TTTAGGG")
+
+        # Positive L (RC motif in outermost 2000 bp)
+        fa.write_text(f">cand\n{tel_l}{flank}\n")
+        hit_l = detect_assembled_terminal_telomere(fa, "L", "TTTAGGG")
+        self.assertIsNotNone(hit_l)
+        self.assertEqual(hit_l["max_telomere_bp"], 560)
+        self.assertEqual(hit_l["expected_motif"], "CCCTAAA")
+
+        # Wrong strand orientation rejected on both ends
+        fa.write_text(f">cand\n{flank}{tel_l}\n")
+        self.assertIsNone(detect_assembled_terminal_telomere(fa, "R", "TTTAGGG"))
+        fa.write_text(f">cand\n{tel_r}{flank}\n")
+        self.assertIsNone(detect_assembled_terminal_telomere(fa, "L", "TTTAGGG"))
+
+        # Short subtelomeric ITS (< 500 bp) rejected
+        fa.write_text(f">cand\n{flank}{'TTTAGGG' * 15}\n")
+        self.assertIsNone(detect_assembled_terminal_telomere(fa, "R", "TTTAGGG"))
+
+        # Deep internal ITS (> 2000 bp from terminal end) rejected
+        fa.write_text(f">cand\n{flank}{tel_r}{flank}\n")
+        self.assertIsNone(detect_assembled_terminal_telomere(fa, "R", "TTTAGGG"))
+
+    def test_assembled_telomere_stops_early_and_preserves_telo_read_priority(self):
+        # Case 1: _check_connection returns None, round 1 assembles >= 500 bp oriented telomere
+        item = self.extender("R", rounds=3, length=10000)
+        item.extension_dir = self.root / "assembled_ext"
+        item.motif = "TTTAGGG"
+        item.terminal_telomere_min_bp = 500
+        calls = 0
+
+        def extend_into_tel(family, directory):
+            nonlocal calls
+            calls += 1
+            path = directory / "extended.fa"
+            current = Path(family.current.path).read_text().splitlines()[1]
+            path.write_text(">extended\n" + current + "A" * 50 + ("TTTAGGG" * 80) + "\n")
+            return AttemptResult(str(path), (f"read-{family.attempts}",))
+
+        result = run_telomere(item, extend=extend_into_tel)
+        self.assertEqual(calls, 1)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["stop_reason"], "assembled_telomere_reached")
+        self.assertEqual(result["connection_info"]["method"], "assembled_telomere")
+        self.assertEqual(result["connection_info"]["read_id"], "assembled_telomere")
+        self.assertTrue(Path(result["connection_info"]["linker_file"]).is_file())
+        self.assertTrue(finalize_chr_end_result("chr.R", self.root, result))
+        self.assertIn("Connection Method: assembled_telomere", (self.root / "linker.info").read_text())
+
+        # Case 2: telomeric read connection takes priority over assembled telomere
+        item2 = self.extender("R", rounds=3, length=10000)
+        item2.extension_dir = self.root / "priority_ext"
+        item2.motif = "TTTAGGG"
+        item2.terminal_telomere_min_bp = 500
+        item2._check_connection = self.connect
+        result2 = run_telomere(item2, extend=extend_into_tel)
+        self.assertTrue(result2["success"])
+        self.assertEqual(result2["stop_reason"], "telomere_connected")
+        self.assertEqual(result2["connection_info"]["read_id"], "telo")
 
 
 class TelomereAlignmentTests(unittest.TestCase):
