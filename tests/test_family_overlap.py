@@ -73,6 +73,25 @@ class CoordsTests(unittest.TestCase):
         hit = Connection("L", 1, "R", 2, 99, 4, 3, 4, 8, 1, 5)
         self.assertEqual(joined_sequence(hit, left, right), "AAAACCCCGGGG")
 
+    def test_parse_coords_records_chain_and_background_blocks_without_mutating_stats(self):
+        text = (
+            self.row(a=1, b=6000, c=8401, d=14400, identity=99.6)
+            + self.row(a=6101, b=12100, c=14501, d=20500, identity=99.4)
+            + self.row(a=15001, b=16500, c=2500, d=1001, identity=96.0)
+        )
+        stats = {}
+        raw_blocks = []
+        hits = self.parse(text, diagnostics=stats, block_sink=raw_blocks)
+        self.assertEqual(stats, {"blocks": 3, "short": 2, "nonterminal": 0, "inverted": 1})
+        self.assertEqual(len(raw_blocks), 3)
+        self.assertEqual([b["strand"] for b in raw_blocks], ["+", "+", "-"])
+        self.assertEqual(len(hits), 1)
+        ev = hits[0].evidence
+        self.assertEqual(ev["alignment_type"], "collinear_chain")
+        self.assertEqual(len(ev["chain_blocks"]), 2)
+        self.assertEqual(ev["chain_blocks"][0]["left_start"], 37900)
+        self.assertEqual(ev["chain_blocks"][1]["right_end"], 12100)
+
 
 @unittest.skipUnless(TOOLS_AVAILABLE, "MUMmer tools are required for the real alignment fixtures")
 class RealMummerTests(unittest.TestCase):
@@ -172,6 +191,24 @@ class RealMummerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed overlap stage"):
             self.overlap(left, right)
         self.assertEqual(coords.read_text(), "corrupted")
+
+    def test_rejected_short_overlap_records_real_alignment_blocks_in_diagnostic(self):
+        # Construct L and R sharing a 300 bp terminal overlap (below min_overlap=500)
+        rng = random.Random(2026)
+        left_seq = "".join(rng.choices("ACGT", k=3000))
+        right_seq = left_seq[-300:] + "".join(rng.choices("ACGT", k=3000))
+        left = Version.capture("L", 1, self.write("shortL", left_seq))
+        right = Version.capture("R", 1, self.write("shortR", right_seq))
+        matches = self.overlap(left, right)
+        self.assertEqual(matches, [])
+        diag = self.overlap.diagnostic(left, right)
+        self.assertEqual(diag["status"], "rejected")
+        self.assertEqual(diag["reason"], "overlap_below_minimum")
+        self.assertTrue(diag.get("alignment_blocks"))
+        blk = diag["alignment_blocks"][0]
+        self.assertEqual(blk["strand"], "+")
+        self.assertGreaterEqual(blk["left_end"] - blk["left_start"], 280)
+        self.assertLessEqual(blk["right_start"], 20)
 
 
 if __name__ == "__main__":
