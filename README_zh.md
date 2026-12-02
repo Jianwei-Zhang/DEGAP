@@ -53,6 +53,8 @@ micromamba env update -f environment.yml --prune
 
 在 `GapFiller` 和 `AutoGapfiller` 中，候选读段 k-mer 过滤现已默认启用，可通过 `--no-kmer-filter` 关闭。对于每个 gap，左右两侧延伸共享默认上限：总计最多 10 次延伸尝试（正常失败的尝试也计入次数），以及 500,000 bp 的累计延伸长度预算；最后一次完成的尝试可能会超出该长度预算，且该预算并非输入 gap 大小的截断阈值。可通过 `--MaximumExtensionRound` 和 `--MaximumExtensionLength` 自定义这两项限制，二者均支持传入 `unlimited` 以取消对应限制。
 
+单缺口和全基因组两种入口均可传 `--bridge-contigs donors.fa`。先检查原翼能否直接重合，再检查未用 contig 能否跨越两翼，均未闭合才进入读段延伸。全基因组模式只对全部缺口批量检索一次候选池。若双向延伸未产出有效 contig，已筛读段也可直桥：独立单分子要求双侧各 ≥3 kb、MAPQ ≥30；多分子要求双侧各 ≥2 kb、MAPQ ≥20。来源、方向、切点、支持、置信等级、备选和决胜理由写入 family-result.json，`--remove 1` 后仍保留。闭合不等于已证明重复区的生物学拷贝数。
+
 填补已知左右两侧序列（flank）之间的单个缺口（`gapfiller`）：
 
 ```bash

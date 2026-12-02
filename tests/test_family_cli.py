@@ -150,6 +150,19 @@ class RealFamilyCLITests(unittest.TestCase):
         self.assertTrue((out / "ctglinker_check.json").is_file())
         self.assertTrue((out / "processed_reads" / "hifi_reads.fa").is_file())
 
+    def test_external_bridge_from_auto_to_integrated_genome(self):
+        genome, pool, out = self.root/'genome.fa', self.root/'donors.fa', self.root/'external'
+        genome.write_text('>chr1\n'+self.truth[:20000]+'N'*100+self.truth[40000:]+'\n')
+        pool.write_text('>unused\n'+self.truth+'\n')
+        self.command('AutoGapfiller.py', ['--genome',str(genome),'--hifi',str(self.root/'hifi.fa'),
+            '--bridge-contigs',str(pool),'--output',str(out),'-t','2','--remove','1'])
+        row=json.loads((out/'03.gap_filling/gap_filling_results.json').read_text())['gaps'][0]
+        self.assertEqual((row['filled'],row['rounds'],row['bridge']['source']['id']),(True,0,'unused'))
+        self.assertEqual(str(SeqIO.read(out/'04.genome_integration/genome.filled.fasta','fasta').seq),self.truth)
+        from FamilyResult import load_result
+        job=next(out.glob('03.gap_filling/*.bidirectional'));self.assertEqual(load_result(job)['bridge'],row['bridge'])
+        self.assertFalse((job/'attempts').exists())
+
     def test_auto_cli_single_job_to_integrated_genome(self):
         self.auto_cli("hifi")
 
