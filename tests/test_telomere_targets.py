@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,9 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"bin"))
 from TelomereTargets import (POLICY, TargetIndex, TelomereTargets, seed_code,
                              query_seeds, prefix_projection, publish_check)
 from Bio import SeqIO
+import TelomereTargets as T
+import TelSeekerPart1 as P
+import TelSeekerPart2 as S
 
 
 def dna(n, seed=1):
@@ -342,6 +347,137 @@ class BatchSearchTests(unittest.TestCase):
         self.assertEqual(d['refined_records'],3)
         self.assertEqual(result['read_id'],'best-last-batch')
         self.assertEqual(len(list(root.glob('batch-*'))),3)
+
+
+def old_count(s, patterns, k, mm):
+    i = n = 0; s = s.upper()
+    while i+k <= len(s):
+        hit = any(sum(x != y for x,y in zip(s[i:i+k],p)) <= mm for p in patterns)
+        n += hit; i += k if hit else 1
+    return n
+
+
+class TerminalSpeedTests(unittest.TestCase):
+    def test_randomized_exact_counts_classifications_and_screen(self):
+        rng = random.Random(831)
+        for motif in ('A', 'AT', 'TTA', 'TTTAGGG', 'ACGTN', 'ACGTACTGACGTG'):
+            k=len(motif); pats=P._strand_patterns(motif)
+            samples=['', 'aN', motif*19, P.get_reverse_complement(motif)*21,
+                     motif*18+'NN'+P.get_reverse_complement(motif)*18, 'N'*14]
+            samples += [''.join(rng.choices('aCGTNRY', k=rng.randrange(110))) for _ in range(36)]
+            for s in samples:
+                for mm in (0,1,2):
+                    for words in pats:
+                        self.assertEqual(P.count_terminal_telomere_hits(s,words,k,mm),old_count(s,words,k,mm))
+                    if mm==2:
+                        with self.assertRaises(ValueError): P.classify_read_by_terminal_telomere(s,motif,8,.6,mm)
+                        continue
+                    with patch.object(P,'count_terminal_telomere_hits',side_effect=old_count):
+                        expected=P.classify_read_by_terminal_telomere(s,motif,8,.6,mm)
+                    self.assertEqual(P.classify_read_by_terminal_telomere(s,motif,8,.6,mm),expected)
+                    reject=P._cannot_pass(s[:8*k].upper(),s[-8*k:].upper(),motif,8,.6,mm)
+                    self.assertFalse(reject and expected['passed'])
+
+    def test_fast_counter_does_not_enter_the_python_hamming_loop(self):
+        words = P._strand_patterns('TTTAGGG')[0]
+        seq = ('TTNAGGGTTTAGGG' * 1000)
+        expected = old_count(seq, words, 7, 1)
+        with patch.object(P, '_hamming_distance', side_effect=AssertionError('slow path')):
+            self.assertEqual(P.count_terminal_telomere_hits(seq, words, 7, 1), expected)
+
+    def test_incompatible_diagonals_and_reverse_competing_copy(self):
+        ref = dna(80000, 13); grid = T.ReachableGrid(ref, T.query_seeds(ref), (0,6000))
+        seq = list('N'*1500)
+        for p,j in ((50,50),(350,1000),(650,200)): seq[j:j+21] = ref[p:p+21]
+        seq = ''.join(seq)
+        self.assertTrue(grid.possible(seq,0,6000))
+        self.assertFalse(grid.compatible_diagonal(seq,(0,6000),len(ref),'L',5,500))
+        cert = T.CropCertificate(ref, 'L', 10000)
+        batch = [({},ref[:1000])]
+        self.assertTrue(cert.permits(batch,0,22000))
+        batch.append(({},ref[45000:45500].translate(T._RC)[::-1]))
+        self.assertFalse(cert.permits(batch,0,22000))
+
+    def test_stage_and_live_tail_grants(self):
+        from multiprocessing import Value
+        self.assertEqual(S.stage_budget(2,8,[1,2,3]),(2,8))
+        self.assertEqual(S.stage_budget(2,8,[1]),(1,16))
+        remaining=Value('i',3)
+        with patch.object(S,'_stage_grant',(remaining,2,16)):
+            self.assertEqual(S._current_threads(8),8)
+            S._run_end(lambda:None,()); self.assertEqual(S._current_threads(8),8)
+            S._run_end(lambda:None,()); self.assertEqual(S._current_threads(8),16)
+            extender=SimpleNamespace(threads=8,base=SimpleNamespace(thread=8))
+            S.TelomereExtender.refresh_round_threads(extender)
+            self.assertEqual(extender.base.thread,16)
+
+    def test_full_unique_keys_and_offphase_rescue(self):
+        ref=dna(60000,9); ref=ref[:40000]+ref[200:221]+ref[40021:]
+        keys=T.query_seeds(ref); self.assertNotIn(T.seed_code(ref[200:221]),keys)
+        q=list('N'*1400); q[:21]=ref[30000:30021]
+        for p,j in ((50,61),(350,361),(650,661)): q[j:j+21]=ref[p:p+21]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); index=T.TargetIndex(write_fasta(root/'reads.fa',[('r',''.join(q)),('far',ref[49000:50000])]),root/'idx')
+            try:
+                a,b,grid=index.plan(ref,keys,'L',500,80,400)
+                self.assertEqual(a,index.candidates(keys)); self.assertEqual(b,{1})
+                self.assertNotIn(1,index.candidates({k:p for k,p in keys.items() if p<5300}))
+                self.assertTrue(grid.compatible_diagonal(''.join(q),(0,5300),len(ref),'L',500,400))
+                self.assertEqual(T.terminal_window(len(ref),1400,'R',500,40),(0,len(ref)))
+            finally: index.close()
+
+
+@unittest.skipUnless(all(shutil.which(x) for x in ('nucmer','delta-filter','show-coords')), 'native MUMmer required')
+class NativeSpeedTests(unittest.TestCase):
+    def test_both_windows_match_full_native_winner_support_coordinates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); ref=dna(90000,23); source=write_fasta(root/'ref.fa',[('c',ref)])
+            for end in ('L','R'):
+                tail=dna(620,82); reads=[('a',tail+ref[:12000] if end=='L' else ref[-12000:]+tail),
+                                         ('b',tail+ref[:11000] if end=='L' else ref[-11000:]+tail)]
+                pool=write_fasta(root/(end+'.fa'),reads)
+                def run(label, oracle=False):
+                    t=T.TelomereTargets(pool,root/'idx',root/(end+label),threads=2)
+                    try:
+                        if oracle:
+                            with patch.object(T,'terminal_window',side_effect=lambda n,*args:(0,n)):
+                                d,hit=t.search(source,end)
+                        else: d,hit=t.search(source,end)
+                        self.assertIsNotNone(hit)
+                        return (hit['read_id'],hit['alignment'],(d/'linker.fa').read_bytes(),
+                                (d/'connection-support.json').read_bytes()), hit['diagnostics'], t.extension_limit
+                    finally:t.close()
+                legacy,_,_=run('oracle',True);current,diag,limit=run('current')
+                self.assertEqual(legacy,current)
+                if limit: self.assertEqual(diag['cropped_records'],2)
+                # A competing seed on the opposite strand still changes native context.
+                competitor=ref[43000:43500].translate(T._RC)[::-1]
+                pool=write_fasta(root/(end+'-decoy.fa'),[(i,s+competitor) for i,s in reads]); oracle,_,_=run('oracle2',True)
+                fallback,d,_=run('safe');self.assertEqual(oracle,fallback);self.assertEqual(d['full_context_fallback_batches'],1)
+
+    def test_out_of_order_batches_reduce_in_order_and_reproduce_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(T.POLICY,{'batch_records':1}):
+            root=Path(tmp); ref=dna(14000,1); source=write_fasta(root/'ref.fa',[('c',ref)])
+            pool=write_fasta(root/'reads.fa',[(str(i),ref[-11000:]+dna(400,i)) for i in range(3)])
+            t=T.TelomereTargets(pool,root/'idx',root/'align',threads=1)
+            try:
+                d,_=t.search(source,'R'); receipt=json.loads((d/'search.json').read_text())
+                shutil.rmtree(d);third=threading.Event();stage=t.aligner._stage;order=[];eligible=T._eligible
+                def delayed(directory,name,*args,**kw):
+                    if directory.name=='batch-000001' and name=='nucmer': self.assertTrue(third.wait(20))
+                    result=stage(directory,name,*args,**kw)
+                    if directory.name=='batch-000003' and name=='coords': third.set()
+                    return result
+                def traced(a,*args):order.append(a['qry_id']);return eligible(a,*args)
+                t.threads=2
+                with patch.object(t.aligner,'_stage',side_effect=delayed),patch.object(T,'_eligible',side_effect=traced):
+                    again,_=t.search(source,'R')
+                self.assertEqual(order,sorted(order));self.assertEqual(set(order),{'0','1','2'})
+                new=json.loads((again/'search.json').read_text());self.assertEqual(receipt['connection'],new['connection'])
+                for name in ('connection-diagnostics.json','connection-support.json','candidates.tsv'):
+                    self.assertEqual(receipt['files'][name],new['files'][name])
+                if t.extension_limit: self.assertEqual(receipt,new)
+            finally:t.close()
 
 
 if __name__=='__main__':

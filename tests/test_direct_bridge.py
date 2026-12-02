@@ -98,6 +98,22 @@ class BridgeTests(unittest.TestCase):
             next(fasta(self.job / v["integration_sequence"]))[1], self.bridge
         )
 
+    def test_distinct_sequences_with_one_selected_id_are_not_silently_merged(self):
+        from DirectBridge import read_bridge
+        reads = self.job / "attempts/0/1/reads"
+        reads.mkdir(parents=True)
+        files = {}
+        for filename, text in [("ont.kmer.Reads.left.fa", "ACGT" * 50),
+                               ("ont.extensionReads.left.fa", "ACGT" * 15)]:
+            f = reads / filename
+            f.write_text(">donor\n" + text + "\n")
+            files[filename] = content_hash(f)
+        (reads / "stage.json").write_text(json.dumps({"files": files}))
+        search = SimpleNamespace(winner=None, status="exhausted", order={"L": 0},
+                                 families={"L": SimpleNamespace(key="L", attempts=1)})
+        with self.assertRaisesRegex(ValueError, "Conflicting molecule sequences: donor"):
+            read_bridge(search, self.base, None)
+
     @unittest.skipUnless(
         shutil.which("minimap2") and shutil.which("nucmer"),
         "native alignment tools required",

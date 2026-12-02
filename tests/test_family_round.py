@@ -17,6 +17,18 @@ from FindExtensionReads import FindExtensionReads
 
 
 class CheckedToolTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("seqkit"), "seqkit required")
+    def test_longest_supplement_keeps_the_entire_molecule(self):
+        from FindExtensionReads import TOP_READ_COMMAND
+        from DirectBridge import fasta
+        seq = "ACGT" * 4500
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "rough").write_text(">other\nGATTACA\n>donor original ID\n" +
+                "\n".join(seq[i:i+60] for i in range(0,len(seq),60)) + "\n>tiny\nTT\n")
+            shell_command(f'TEMP_OUT="{root}/rough"; TOP1_OUT="{root}/top"\n' + TOP_READ_COMMAND, strict=True)
+            self.assertEqual(list(fasta(root / "top")), [("donor", seq)])
+
     def test_failed_upstream_pipeline_is_not_empty_success(self):
         with self.assertRaises(subprocess.CalledProcessError):
             shell_command("false | cat >/dev/null", strict=True)

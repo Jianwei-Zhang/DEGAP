@@ -162,7 +162,8 @@ class TelSeekerContractTests(unittest.TestCase):
                 runner = TelSeeker.__new__(TelSeeker)
                 runner.out = out_dir
                 runner.motif = "TTAGGG"
-                runner.thread = 20
+                runner.thread = 8
+                runner.work = 2
                 runner.tel_n = 80
                 runner.tel_r = 0.7
                 runner.tel_mm = 1
@@ -171,6 +172,7 @@ class TelSeekerContractTests(unittest.TestCase):
             finally:
                 TelSeekerPart1.TeloReadsExtractor = original_extractor
 
+            self.assertEqual(captured["threads"], 16)
             self.assertEqual(captured["tel_n"], 80)
             self.assertEqual(captured["tel_r"], 0.7)
             self.assertEqual(captured["tel_mm"], 1)

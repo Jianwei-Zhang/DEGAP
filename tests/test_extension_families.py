@@ -312,9 +312,26 @@ class FamilySearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "face"):
             self.search(seeds=[self.seeds[0], ("R", "rightward", self.seeds[1][2])])
 
-    def test_shortened_result_rejected(self):
-        with self.assertRaisesRegex(ValueError, "shortened"):
-            self.search().run(lambda f, d: AttemptResult(self.fasta("short", 10)), self.compare)
+    def test_shortened_proposal_stops_only_its_family_and_resumes(self):
+        def extend(f, d):
+            if f.key == "L":
+                return AttemptResult(self.fasta("short", 10), ("discarded",))
+            return self.extend(f, d)
+        search = self.search(max_rounds=3).run(extend, self.compare)
+        left = search.families["L"]
+        self.assertEqual((left.stop_reason, left.current.number, left.current.length,
+                          left.added_bases, left.used_reads), ("shortened_proposal", 0, 40, 0, []))
+        self.assertEqual(search.total_length, 20)
+        resumed = self.search(max_rounds=3).run(lambda *a: self.fail("replayed attempt"), self.compare)
+        self.assertEqual(resumed.families["L"].current, left.current)
+        self.assertEqual(resumed.families["L"].stop_reason, left.stop_reason)
+
+    def test_shortened_overwritten_current_is_still_corruption(self):
+        def damaged(f, d):
+            Path(f.current.path).write_text(">damaged\nACGT\n")
+            return AttemptResult(f.current.path)
+        with self.assertRaisesRegex(ValueError, "Family sequence changed"):
+            self.search().run(damaged, self.compare)
 
     def test_invalid_candidate_and_fake_terminal_rejected(self):
         with self.assertRaisesRegex(ValueError, "identity"):
