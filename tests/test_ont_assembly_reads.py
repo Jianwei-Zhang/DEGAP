@@ -143,5 +143,78 @@ class ONTQualityTests(unittest.TestCase):
         self.assertEqual(obj._assembly_mode(),"hifi")
         self.assertEqual(obj.prepareHifiasmReads(),"hifi.fa")
 
+    def test_streaming_mode_caches_only_selected_reads_and_validates(self):
+        import ONTAssemblyReads as ont_mod
+        gz = self.root / "large.fq.gz"
+        with gzip.open(gz, "wt") as stream:
+            stream.write("@raw1\n" + self.sequence + "\n+\n" + self.quality + "\n")
+            stream.write("@raw2\nGTCAAAAGTCAAA\n+\n1234567890123\n")
+            stream.write("@raw3\nTTTTTTTTTTTTT\n+\nIIIIIIIIIIIII\n")
+        contract = [dict(source_contract(gz)[0], id_prefix="cgat_test")]
+        self.selected.write_text(">cgat_test_1_2\nGTCAAAAGTCAAA\n")
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            restore_fastq(self.selected, contract, self.output, self.cache)
+            rec = SeqIO.read(self.output, "fastq")
+            self.assertEqual(rec.id, "cgat_test_1_2")
+            self.assertEqual(rec.letter_annotations["phred_quality"], self.scores("1234567890123"))
+            # Only the single selected read should be stored in SQLite, never unselected reads.
+            database, = self.cache.glob("*.sqlite")
+            conn = sqlite3.connect(database)
+            try:
+                stored = [row[0] for row in conn.execute("SELECT id FROM reads").fetchall()]
+            finally:
+                conn.close()
+            self.assertEqual(stored, ["cgat_test_1_2"])
+            # Second lookup of the same read (reverse complement) must hit cache without re-streaming.
+            self.selected.write_text(">cgat_test_1_2\n" + str(Seq("GTCAAAAGTCAAA").reverse_complement()) + "\n")
+            with patch.object(ont_mod, "_stream_missing_reads", side_effect=AssertionError("re-streamed cached read")):
+                restore_fastq(self.selected, contract, self.output, self.cache)
+            rec_rc = SeqIO.read(self.output, "fastq")
+            self.assertEqual(rec_rc.letter_annotations["phred_quality"], self.scores("1234567890123"[::-1]))
+            # Tampered streaming cache must be rejected.
+            database.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "cache changed"):
+                restore_fastq(self.selected, contract, self.output, self.cache)
+            # FASTA input must be rejected immediately in streaming mode.
+            fasta_bad = self.root / "bad.fa.gz"
+            with gzip.open(fasta_bad, "wt") as stream:
+                stream.write(">raw1\n" + self.sequence + "\n")
+            bad_contract = [dict(source_contract(fasta_bad)[0], id_prefix="cgat_bad")]
+            self.selected.write_text(">cgat_bad_1_1\n" + self.sequence + "\n")
+            with self.assertRaisesRegex(ValueError, "FASTQ.*not FASTA"):
+                restore_fastq(self.selected, bad_contract, self.output, self.root / "cache2")
+
+    def test_mixed_ont_only_single_read_readCommon_uses_combined_file(self):
+        import FindExtensionContigs as fec_mod
+        round_dir = self.root / "round"
+        round_dir.mkdir()
+        seed = round_dir / "seed.fa"
+        seed.write_text(">seed\n" + self.sequence + "\n")
+        ont_only_fa = round_dir / "ont.extensionReads.left.fa"
+        ont_only_fa.write_text(">ont_1\n" + self.sequence + "\n")
+        missing_hifi_fa = round_dir / "hifi.extensionReads.left.fa"
+        obj = FindExtensionContigs.__new__(FindExtensionContigs)
+        obj.data_type = "mixed"
+        obj.strict_tools = True
+        obj.extensionReads = SimpleNamespace(
+            mixed_mode_status="ont_only",
+            extensionReads=str(missing_hifi_fa),
+            extensionReadsNum=0,
+            ont_extensionReads=str(ont_only_fa),
+            ont_extensionReadsNum=1,
+            roundInput=SimpleNamespace(
+                inputSeq=str(seed),
+                elongation=SimpleNamespace(roundDir=str(round_dir)),
+            ),
+        )
+        obj.combineExtensionReadsForReadsCommon = lambda: str(ont_only_fa)
+        prefilter = round_dir / "temp3_prefilter.coords"
+        prefilter.write_text("1\t13\t1\t13\t13\t13\t100.0\t13\t13\t100.0\t100.0\tseed\tont_1\n")
+        with patch.object(fec_mod.GapFillerClass, "mummer", return_value=str(prefilter)):
+            obj.readCommon()
+        self.assertEqual(obj.extensionSeqNote, "onlyOneRead")
+        recs = list(SeqIO.parse(obj.readCommonResult, "fasta"))
+        self.assertEqual([r.id for r in recs], ["ont_1"])
+
 if __name__=="__main__":
     unittest.main()
