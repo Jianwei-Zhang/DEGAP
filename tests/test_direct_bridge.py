@@ -235,6 +235,88 @@ class BridgeTests(unittest.TestCase):
         out = external_winners({"g1": [a, b], "g2": [a]})
         self.assertEqual([out[g][0]["id"] for g in ("g1", "g2")], ["y", "x"])
 
+    def test_tolerant_short_clip_and_repeat_tail_projection(self):
+        r = random.Random(99)
+        dna = lambda n: "".join(r.choices("ACGT", k=n))
+        unique = dna(4000)
+        # 1) Short clip (<= edge) with 3% ONT errors should pass; chimeric clip must fail.
+        clip_wing = dna(100)
+        clip_ont = (
+            clip_wing[:25] + ("C" if clip_wing[25] != "C" else "G") + clip_wing[26:70]
+            + ("T" if clip_wing[70] != "T" else "A") + clip_wing[71:]
+        )
+        wing = unique + clip_wing
+        query_ok = unique + clip_ont + dna(500)
+        f = ["m", len(query_ok), 0, 4000, "+", "L", len(wing), 0, 4000, 4000, 4000, 60, "cg:Z:4000="]
+        anc = project(f, query_ok, wing, "L", 500, "ont")
+        self.assertIsNotNone(anc)
+        self.assertEqual((anc["cut"], anc["clip"], anc["clip_mode"]), (4100, 100, "tolerant_clip"))
+        query_bad = unique + dna(100) + dna(500)
+        self.assertIsNone(project(f, query_bad, wing, "L", 500, "ont"))
+
+        # 2) Long tandem repeat tail (> edge) should project ONLY when boundary + tail are repetitive.
+        sat = "AATAT" * 1400  # 7000 bp satellite tail
+        wing_sat = unique + sat
+        query_sat = unique + sat + "AATAT" * 2000
+        f_sat = ["m", len(query_sat), 0, 4000, "+", "L", len(wing_sat), 0, 4000, 4000, 4000, 60, "cg:Z:4000="]
+        anc_sat = project(f_sat, query_sat, wing_sat, "L", 500, "ont")
+        self.assertIsNotNone(anc_sat)
+        self.assertEqual((anc_sat["cut"], anc_sat["clip_mode"]), (len(wing_sat), "repeat_tail"))
+
+        # Skipping 2 kb of unique DNA before the satellite must be REJECTED (mirrors read 434259).
+        wing_unique_before_sat = unique + dna(2000) + sat
+        query_skip = unique + sat + "AATAT" * 2000
+        f_skip = ["m", len(query_skip), 0, 4000, "+", "L", len(wing_unique_before_sat), 0, 4000, 4000, 4000, 60, "cg:Z:4000="]
+        self.assertIsNone(project(f_skip, query_skip, wing_unique_before_sat, "L", 500, "ont"))
+
+        # Anchoring SOLELY inside the low-complexity satellite tail of a flank that has unique
+        # sequence must be REJECTED (prevents false AATAT-on-AATAT collapses).
+        f_rep_only = [
+            "m", len(sat), 0, 4000, "+", "L", len(wing_sat), 4000, 8000, 4000, 4000, 60, "cg:Z:4000="
+        ]
+        self.assertIsNone(project(f_rep_only, sat, wing_sat, "L", 500, "ont"))
+
+    @unittest.skipUnless(
+        shutil.which("minimap2") and shutil.which("nucmer"),
+        "native alignment tools required",
+    )
+    def test_kmer_reads_fallback_after_partial_extension_and_repeat_tail(self):
+        from ExtensionFamilies import atomic_json
+
+        # Left flank ends in a 6 kb AATAT satellite tail; read spans from unique left through
+        # the satellite into unique right. Also simulate a partial round-1 extension on R before
+        # stalling, proving fallback still runs and reads *.kmer.Reads.*.fa.
+        sat_tail = "AATAT" * 1200  # 6000 bp
+        sat_bridge = "AATAT" * 2000  # 10000 bp
+        left_with_sat = self.left + sat_tail
+        self.paths[0].write_text(">left\n" + left_with_sat + "\n")
+        span_read = left_with_sat + sat_bridge + self.right
+
+        def stalled_with_kmer_reads(family, path):
+            for name in ("assembly", "reads"):
+                (path / name).mkdir(parents=True, exist_ok=True)
+            kmer_fa = path / "reads" / f"ont.kmer.Reads.{'left' if family.key == 'L' else 'right'}.fa"
+            kmer_fa.write_text(">span_sat_read\n" + span_read + "\n")
+            atomic_json(
+                path / "reads" / "stage.json",
+                dict(files={kmer_fa.name: content_hash(kmer_fa)}),
+            )
+            if family.key == "R" and family.attempts == 1:
+                ext = path / "assembly" / "ext.fa"
+                ext.write_text(">ext\n" + "ACGT" * 50 + self.right + "\n")
+                atomic_json(path / "assembly" / "stage.json", dict(state=dict(ok=True)))
+                return AttemptResult(sequence_path=str(ext))
+            atomic_json(
+                path / "assembly" / "stage.json",
+                dict(state=dict(stop_reason="no_extension_contigs")),
+            )
+            return AttemptResult(stop_reason="no_extension_contigs")
+
+        v = self.run_with(stalled_with_kmer_reads)
+        self.assertEqual((v["status"], v["support_reads"], v["bridge_method"]), ("closed", 1, "spanning_read_single"))
+        self.assertEqual(next(fasta(self.job / v["integration_sequence"]))[1], sat_bridge)
+        self.assertEqual(next(fasta(self.job / v["final_sequence"]))[1], span_read)
+
 
 if __name__ == "__main__":
     unittest.main()
