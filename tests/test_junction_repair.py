@@ -407,3 +407,68 @@ class JunctionToolTests(unittest.TestCase):
 
 
 if __name__=="__main__":unittest.main()
+
+
+class TandemSeamTests(unittest.TestCase):
+    def test_distinct_nonassembler_molecules_and_not_read_through_deletion(self):
+        from JunctionRepair import exact_seam_witnesses
+
+        ref = "ACGT" * 600
+        rec = dict(
+            name="x", primary=True, mapq=40, identity=0.99, ts=0, te=len(ref), ops=list(operations(":2400"))
+        )
+        rows = [("hifi", dict(rec, name=r)) for r in ("x", "y", "assembler", "dup", "dup")]
+        rows.append(("hifi", dict(rec, name="del", ops=list(operations(":500-" + "A" * 1400 + ":500")))))
+        self.assertEqual(exact_seam_witnesses(ref, rows, 1200, excluded={"assembler"}), {"x", "y"})
+
+    def test_tandem_witnesses_require_placed_core_not_just_local_alignment(self):
+        from JunctionRepair import exact_seam_witnesses
+        import random
+
+        seq = "".join(random.Random(338).choices("ACGT", k=8000))
+        q = 4000
+        rec = dict(
+            name="a", primary=True, mapq=60, identity=1.0, ts=0, te=8000, ops=list(operations(":8000"))
+        )
+        probes = [(i, seq[q + i : q + i + 31]) for i in (-2900, -1800, -500)]
+        self.assertEqual(exact_seam_witnesses(seq, [("ont", rec)], q, excluded=(), probes=probes), {"a"})
+        self.assertFalse(exact_seam_witnesses(seq, [("ont", rec)], q, excluded=(), probes=probes[:2]))
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_certified_overlap_requires_two_independent_molecules_and_publishes_original_pieces(self):
+        from ExtensionFamilies import Connection, Version
+        from FamilyOverlap import tandem_dovetail
+        from JunctionRepair import BoundaryVerifier, plan_sequence, load_plan
+        import random
+
+        r = random.Random(857)
+        dna = lambda n: "".join(r.choices("ACGT", k=n))
+        left = dna(6200)
+        gap = dna(1250)
+        core = "C" + dna(11998) + "C"
+        right = core + "TA" * 1300 + dna(6000)
+        a = left + gap + core + "TA" * 4000
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            def fa(n, s):
+                p = root / (n + ".fa")
+                p.write_text(">" + n + "\n" + s + "\n")
+                return p
+
+            baseline = fa("chr", left + "N" * 100 + right)
+            lp = fa("L", left)
+            rp = fa("R", right)
+            seeds = [("L", "rightward", str(lp)), ("R", "leftward", str(rp))]
+            lv = Version.capture("L", 1, fa("lv1", a))
+            rv = Version.capture("R", 0, rp)
+            ls = len(left) + len(gap)
+            le = ls + len(core)
+            block = dict(
+                strand="+", identity=100.0, left_start=ls, left_end=le, right_start=0, right_end=len(core)
+            )
+            e = tandem_dovetail(a, right, block, 500, baseline)
+            c = Connection("L", 1, "R", 0, 100.0, len(core), len(a) - le, ls, le, 0, len(core), e)
+            reads = root / "reads.fa"
+            reads.write_text("".join(">r%d\n%s\n" % (i, right[4000 + i : 17000 + i]) for i in range(3)))
+            verifier=BoundaryVerifier(SimpleNamespace(thread=1,tandem_baseline=str(baseline),reads_info={'working_hifi':str(reads)}),seeds,root/'verification');verifier.assembly_reads={'r0','r1'};hit,reason=verifier(c,lv,rv,root);self.assertIsNone(hit);self.assertEqual(reason,'insufficient_independent_tandem_seam_support');verifier.assembly_reads={'r0'};hit,reason=verifier(c,lv,rv,root);self.assertIsNotNone(hit,reason);plan=load_plan(hit.evidence);self.assertEqual(plan_sequence(plan),left+gap+right);self.assertEqual(plan['summary']['tandem_seam']['reads'],['r1','r2']);self.assertEqual([p['kind'] for p in plan['pieces']],['original','gap','original'])

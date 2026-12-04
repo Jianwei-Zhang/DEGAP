@@ -482,3 +482,81 @@ class NativeSpeedTests(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+
+class InwardTandemTests(unittest.TestCase):
+    def test_two_end_coordinate_liftover_and_no_internal_only_motif(self):
+        from TelomereEvidence import tandem_target, verified_target_sequence
+        from TandemTail import rc
+        import random
+
+        r = random.Random(125)
+        c = "C" + "".join(r.choices("ACGT", k=11998)) + "C"
+        m = "TTTAGGG"
+        ref = c + "TA" * 1000
+        read = c + "TA" * 1300 + m * 100
+        for side in ("L", "R"):
+            x, y = (ref, read) if side == "R" else (rc(ref), rc(read))
+            a, b = (0, 0) if side == "R" else (len(x) - len(c), len(y) - len(c))
+            aln = dict(
+                end_type=side,
+                identity=99,
+                s1=a + 1,
+                e1=a + len(c),
+                s2=b + 1,
+                e2=b + len(c),
+                len1=len(c),
+                len2=len(c),
+            )
+            item = tandem_target(x, y, aln, m, 500)
+            self.assertIsNotNone(item)
+            self.assertEqual(verified_target_sequence(item, x, y), y)
+            self.assertIsNone(tandem_target(x, y, dict(aln, identity=89), m, 500))
+        self.assertIsNone(
+            tandem_target(
+                ref, c + "TA" * 1400, dict(aln, end_type="R", s1=1, e1=12000, s2=1, e2=12000), m, 500
+            )
+        )
+
+    @unittest.skipUnless(
+        all(shutil.which(t) for t in ("nucmer", "delta-filter", "show-coords")), "MUMmer required"
+    )
+    def test_inward_batch_lift_and_isolated_threshold(self):
+        from TelomereTargets import TelomereTargets
+        import json, random
+
+        r = random.Random(171)
+        core = "C" + "".join(r.choices("ACGT", k=12000)) + "C"
+        m = "TTTAGGG"
+        # Different copy lengths plus an interruption defeat the length-preserving strict path.
+        ref = core + "TA" * 1000
+        payload = "TA" * 250 + "".join(r.choices("ACGT", k=2300)) + m * 90
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            gen = root / "ref.fa"
+            gen.write_text(">chr\n" + ref + "\n")
+            pool = root / "reads.fa"
+            for n in (1, 5):
+                pool.write_text("".join(">mol%d\n%s\n" % (i, core[i:] + payload) for i in range(n)))
+                for opt in (False, True) if n == 5 else (True,):
+                    targets = TelomereTargets(
+                        pool,
+                        root / "index",
+                        root / "search",
+                        motif=m,
+                        genome=gen,
+                        chromosome="chr",
+                        isolated_tandem=opt,
+                    )
+                    try:
+                        work, result = targets.search(gen, "R")
+                    finally:
+                        targets.close()
+                    plans = json.loads((work / "tandem-alternatives.json").read_text())["plans"]
+                    self.assertEqual(len(plans), n)
+                    if opt and n == 5:
+                        self.assertEqual(result["method"], "isolated_tandem_replacement")
+                        self.assertEqual(
+                            Path(result["linker_file"]).read_text().splitlines()[1], core + payload
+                        )
+                    else:self.assertIsNone(result)

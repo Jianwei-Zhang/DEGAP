@@ -302,3 +302,63 @@ class RealCtgLinkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TandemPlanAGPTests(unittest.TestCase):
+    def test_bounded_piece_slices_reconstruct_both_orientations(self):
+        from FamilyCtgLinker import clip_segments, reverse_segments
+        from JunctionRepair import load_plan, plan_sequence, digest
+        from TandemTail import rc
+        import json
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            a = "GCACTGGC"
+            b = "TAGCATGC"
+            repair = "TATA"
+            sources = {"a": a, "b": b, "j": repair}
+            for leftward in (False, True):
+                for reverse in (False, True):
+                    ids = ["b", "a"] if leftward else ["a", "b"]
+                    segments = []
+                    pieces = []
+                    expected = ""
+                    for i, k in enumerate(ids):
+                        rev = reverse and k == "b"
+                        seq = rc(sources[k]) if rev else sources[k]
+                        v = [dict(component=k, start=0, end=len(seq), strand="+")]
+                        v = reverse_segments(v) if rev else v
+                        lo, hi = (0, len(seq) - 2) if not i else (2, len(seq))
+                        path = root / (k + ".fa")
+                        path.write_text(">origin\n" + seq + "\n")
+                        pieces.append(
+                            dict(
+                                kind="original",
+                                family=k,
+                                path=str(path),
+                                sha256=digest(path),
+                                start=lo,
+                                end=hi,
+                            )
+                        )
+                        segments += clip_segments(v, lo, hi)
+                        expected += seq[lo:hi]
+                        if not i:
+                            part = root / "repair.fa"
+                            part.write_text(">j\n" + repair + "\n")
+                            pieces.append(
+                                dict(
+                                    kind="repair",
+                                    path=str(part),
+                                    sha256=digest(part),
+                                    start=0,
+                                    end=len(repair),
+                                )
+                            )
+                            segments.append(dict(component="j", start=0, end=len(repair), strand="+"))
+                            expected += repair
+                    path = root / "plan.json"
+                    path.write_text(json.dumps({"pieces": pieces}))
+                    plan = load_plan(dict(plan_path=str(path), plan_sha256=digest(path)))
+                    self.assertEqual(plan_sequence(plan), expected)
+                    self.assertEqual(''.join((lambda t:t if x['strand']=='+' else rc(t))(sources[x['component']][x['start']:x['end']]) for x in segments),expected)

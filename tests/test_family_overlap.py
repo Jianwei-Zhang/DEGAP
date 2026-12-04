@@ -267,3 +267,37 @@ class RealMummerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TandemDovetailTests(unittest.TestCase):
+    def test_both_directions_and_no_locus_or_short_block(self):
+        from FamilyOverlap import tandem_dovetail
+        from TandemTail import rc
+        import random
+
+        r = random.Random(70)
+        core = "C" + "".join(r.choices("ACGT", k=11998)) + "C"
+        rep = "TA" * 800
+        a = "A" * 1500 + core + rep
+        b = "G" * 100 + core + "TA" * 1200 + "C" * 700
+        # The right input begins in its retained (ordinary-edge) context.
+        block = dict(
+            left_start=1500, left_end=13500, right_start=100, right_end=12100, strand="+", identity=99.0
+        )
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "base"
+            p.write_text(">ref\n" + b + "\n")
+            v = tandem_dovetail(a, b, block, 500, p)
+            self.assertEqual(v["tandem_cuts"], [13500, 12100])
+            self.assertTrue(v["requires_seam_read_support"])
+            self.assertIsNone(tandem_dovetail(a, b, dict(block, identity=96.9), 500, p))
+            self.assertIsNone(tandem_dovetail(a, b, dict(block, right_end=10099), 500, p))
+            self.assertIsNone(tandem_dovetail(a, b, block, 500, None))
+            rev = dict(
+                block,
+                left_start=len(b) - 12100,
+                left_end=len(b) - 100,
+                right_start=len(a) - 13500,
+                right_end=len(a) - 1500,
+            )
+            self.assertEqual(tandem_dovetail(rc(b),rc(a),rev,500,p)['tandem_cuts'],[len(b)-12100,len(a)-13500]);p.write_text('>x\n'+b+'\n>y\n'+rc(core)+'\n');self.assertIsNone(tandem_dovetail(a,b,block,500,p))
