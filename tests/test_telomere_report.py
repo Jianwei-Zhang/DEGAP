@@ -829,6 +829,11 @@ class TestTelomereReport(unittest.TestCase):
         visual_dir = out_dir / "visual.report"
         assert not (visual_dir / ".telomere-target-cache.report.html").exists()
         chr1_html = (visual_dir / "Chr1.L.report.html").read_text(encoding="utf-8")
+        assert "DEGAP (TelSeeker) Report" in chr1_html
+        assert "DEGAP (TelSeeker) 报告" in chr1_html
+        assert "TelSeeker Part2 Report" not in chr1_html
+        assert "cgat_report_lang" in chr1_html and "cgat_report_theme" in chr1_html
+        assert "#f8f7f4" in chr1_html and "#0f1216" in chr1_html
         assert "Telomere Target Search &amp; Corroboration Evidence" in chr1_html
         assert "端粒目标检索与佐证证据" in chr1_html
         assert "../part2.chr.end.job/Chr1.L/direct.check/connection-diagnostics.json" in chr1_html
@@ -850,10 +855,21 @@ class TestTelomereReport(unittest.TestCase):
         assert "Unavailable" in chr3_html
 
         # 3. Generate global report and verify per-end evidence summaries + backward compatibility
+        (out_dir / "genome.telomere.check" / "all_chromosomes_combined.png").write_bytes(b"png-init")
+        (out_dir / "part3.integration.results" / "final.genome.telomere.check" / "all_chromosomes_combined.png").write_bytes(b"png-final")
+        (out_dir / "part3.integration.results" / "final.genome.telomere.check" / "Chr1_telomere_motif.png").write_bytes(b"png-chr1")
         global_path = visual_dir / "Global.report.html"
         generate_html_visualization(out_dir, global_path, motif="TTAGGG")
         global_html = global_path.read_text(encoding="utf-8")
 
+        assert "DEGAP (TelSeeker) Report" in global_html and "DEGAP (TelSeeker) 报告" in global_html
+        assert "TelSeeker Results Visualization" not in global_html
+        assert "cgat_report_lang" in global_html and "cgat_report_theme" in global_html
+        assert "#f8f7f4" in global_html and "#0f1216" in global_html
+        assert "+18,000 bp" in global_html
+        assert "data:image/png;base64," in global_html
+        assert "../genome.telomere.check/all_chromosomes_combined.png" not in global_html
+        assert "../part3.integration.results/final.genome.telomere.check/all_chromosomes_combined.png" not in global_html
         assert "Linked Sequence Length" in global_html and "拼接后序列长度" in global_html
         assert "<th>Extension Length</th>" not in global_html
         assert ".telomere-target-cache" not in global_html
