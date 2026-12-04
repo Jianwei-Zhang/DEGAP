@@ -555,3 +555,22 @@ class TandemSpliceTests(unittest.TestCase):
             wins = batch_plan([dict(job_name="g", job_dir=root)], pool, 500, 100000, 1, root, baseline=base)
             self.assertFalse(wins)
             manifest=json.loads((root/'bridge-input.json').read_text());self.assertIsNone(manifest['winner']);plan,=manifest['tandem_alternatives'];self.assertEqual(replay(plan,left,right,pool,base,500),query)
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_pure_satellite_wing_does_not_livelock_screen(self):
+        import time
+
+        sat_wing = "TGTCT" * 10100
+        rng = random.Random(909)
+        uniq_wing = "".join(rng.choices("ACGT", k=12000))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool = root / "pool.fa"
+            pool.write_text(
+                f">sat_read\n{'TGTCT' * 2400}\n>uniq_read\n{uniq_wing[1000:11000]}\n"
+            )
+            t0 = time.monotonic()
+            found = scan(pool, {"sat_gap": (sat_wing, uniq_wing)}, "ont", 500, 100000, 1, root)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 5.0)
+            self.assertEqual(found, {})

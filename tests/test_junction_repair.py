@@ -472,3 +472,63 @@ class TandemSeamTests(unittest.TestCase):
             reads = root / "reads.fa"
             reads.write_text("".join(">r%d\n%s\n" % (i, right[4000 + i : 17000 + i]) for i in range(3)))
             verifier=BoundaryVerifier(SimpleNamespace(thread=1,tandem_baseline=str(baseline),reads_info={'working_hifi':str(reads)}),seeds,root/'verification');verifier.assembly_reads={'r0','r1'};hit,reason=verifier(c,lv,rv,root);self.assertIsNone(hit);self.assertEqual(reason,'insufficient_independent_tandem_seam_support');verifier.assembly_reads={'r0'};hit,reason=verifier(c,lv,rv,root);self.assertIsNotNone(hit,reason);plan=load_plan(hit.evidence);self.assertEqual(plan_sequence(plan),left+gap+right);self.assertEqual(plan['summary']['tandem_seam']['reads'],['r1','r2']);self.assertEqual([p['kind'] for p in plan['pieces']],['original','gap','original'])
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_windowed_alignment_excludes_distant_reads_and_matches_single_pass(self):
+        from JunctionRepair import BoundaryVerifier, paf_records
+
+        rng = random.Random(911)
+        ref_seq = "".join(rng.choices("ACGT", k=26000))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            lp = root / "L.fa"
+            rp = root / "R.fa"
+            lp.write_text(">L\n" + ref_seq[:13000] + "\n")
+            rp.write_text(">R\n" + ref_seq[13000:] + "\n")
+            ref_path = root / "protected.fa"
+            ref_path.write_text(">protected\n" + ref_seq + "\n")
+            reads = root / "reads.fa"
+            reads.write_text(
+                f">distant_left\n{ref_seq[500:4500]}\n"
+                f">junction_read\n{ref_seq[10500:15500]}\n"
+                f">distant_right\n{ref_seq[21500:25500]}\n"
+            )
+            seeds = [("L", "rightward", str(lp)), ("R", "leftward", str(rp))]
+            verifier = BoundaryVerifier(
+                SimpleNamespace(thread=1, reads_info={"working_hifi": str(reads)}),
+                seeds,
+                root / "verification",
+            )
+            full_dir = root / "full"
+            win_dir = root / "win"
+            full_dir.mkdir()
+            win_dir.mkdir()
+            window = (11500, 14500)
+            full_paf = verifier._align(full_dir, "support-hifi", ref_path, reads, "map-hifi")
+            with (
+                patch.object(BoundaryVerifier, "WINDOW_SCREEN_THRESHOLD_BYTES", 0),
+                patch.object(BoundaryVerifier, "WINDOW_SCREEN_PAD_BP", 1000),
+            ):
+                win_paf = verifier._align_window(win_dir, "support-hifi", ref_path, reads, "map-hifi", window)
+                # Cached receipt reuse must not invoke minimap2 again.
+                with patch("JunctionRepair.subprocess.Popen", side_effect=AssertionError("unexpected rescreen")):
+                    win_paf_cached = verifier._align_window(
+                        win_dir, "support-hifi", ref_path, reads, "map-hifi", window
+                    )
+                self.assertEqual(win_paf_cached, win_paf)
+            full_all = [r["name"] for r in paf_records(full_paf)]
+            win_all = [r["name"] for r in paf_records(win_paf)]
+            self.assertEqual(set(full_all), {"distant_left", "junction_read", "distant_right"})
+            self.assertEqual(win_all, ["junction_read"])
+            self.assertEqual(
+                list(paf_records(win_paf, window=window)),
+                list(paf_records(full_paf, window=window)),
+            )
+            # Tampering with cached PAF must still fail integrity validation.
+            win_paf.write_text("")
+            with (
+                patch.object(BoundaryVerifier, "WINDOW_SCREEN_THRESHOLD_BYTES", 0),
+                patch.object(BoundaryVerifier, "WINDOW_SCREEN_PAD_BP", 1000),
+                self.assertRaisesRegex(ValueError, "Completed junction alignment changed"),
+            ):
+                verifier._align_window(win_dir, "support-hifi", ref_path, reads, "map-hifi", window)
