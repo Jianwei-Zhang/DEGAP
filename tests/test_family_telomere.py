@@ -49,6 +49,29 @@ class TelomereFamilyTests(unittest.TestCase):
         return {"success": True, "read_id": "telo", "linker_file": path,
                 "alignment": {"identity": 99.0, "len1": 4}}
 
+    def test_retry_does_not_promote_ITS_exposed_by_removing_original_sequence(self):
+        import random
+        from TandemTail import backoff_plan
+
+        core = "".join(random.Random(531).choices("ACGT", k=8000)) + "C"
+        tail = "TA" * 1500
+        self.seed.write_text(">s\n" + core + tail + "\n")
+        extender = self.extender(rounds=3, length=None)
+        extender.motif = "TTAGGG"
+
+        def attempt(family, directory):
+            if not family.anchor_backoff:
+                return AttemptResult(
+                    retry_reason="terminal_anchor_backoff", retry_plan=backoff_plan(core + tail, "R", False)
+                )
+            p = directory / "new.fa"
+            p.write_text(">v\n" + core + "TTAGGG" * 510 + "\n")
+            return AttemptResult(str(p), ("fake",))
+
+        result = run_telomere(extender, extend=attempt)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["stop_reason"], "tandem_original_seed_protected")
+
     def test_single_family_no_seed_self_closure_and_correct_direction(self):
         for end, direction in (("L", "leftward"), ("R", "rightward")):
             with self.subTest(end=end):

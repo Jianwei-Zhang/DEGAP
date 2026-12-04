@@ -367,3 +367,70 @@ class RealSingleRoundTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TandemRetryTests(unittest.TestCase):
+    def test_v1_budgeted_retry_resume_cache_isolation_and_core(self):
+        from ExtensionFamilies import AttemptResult, FamilySearch, read_json
+        from FamilyOverlap import read_sequence
+        from TandemTail import backoff_plan
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rng = random.Random(83)
+            core = "".join(rng.choices("ACGT", k=8000)) + "C"
+            tail = "TA" * 1600
+            seed = root / "s.fa"
+            seed.write_text(">seed\n" + core + "\n")
+            base = SimpleNamespace(allow_terminal_backoff="tandem_only")
+            runner = SingleRound(base, context={}, shared_cache=root / "stages")
+            seen = []
+
+            def execute(family, path, identity):
+                seen.append(identity)
+                actual = read_sequence(runner._elongation(family, path).roundInputSeq)
+                if family.current.number == 0:
+                    seq = actual + tail
+                elif not family.anchor_backoff:
+                    return AttemptResult(stop_reason="no_extension_contigs")
+                else:
+                    if len(seen) == 3:
+                        raise InterruptedError("fixture")
+                    self.assertEqual(actual, core[:-100])
+                    seq = core + tail + "GATTACA"
+                path.mkdir(exist_ok=True)
+                out = path / "out.fa"
+                out.write_text(">v\n" + seq + "\n")
+                return AttemptResult(str(out), ("A",))
+
+            def build():
+                return FamilySearch(
+                    root / "search", [("L", "rightward", seed)], primary="L", context={}, max_rounds=3
+                )
+
+            with patch.object(runner, "_execute", side_effect=execute):
+                with self.assertRaises(InterruptedError):
+                    build().run(runner, lambda *_: [])
+                search = build()
+                self.assertEqual(search.families["L"].anchor_backoff, 3300)
+                search.run(runner, lambda *_: [])
+            self.assertEqual(search.total_rounds, 3)
+            self.assertEqual(seen[-1], seen[-2])
+            self.assertEqual(search.families["L"].added_bases, 3207)
+            family = search.families["L"]
+            family.versions.pop()
+            family.anchor_backoff = 0
+            family.retry_plan = None
+            with patch.object(runner, "_execute", return_value=AttemptResult(stop_reason="no_growth")):
+                runner._call(family, root / "zero")
+                k = read_json(root / "zero/shared-stage.json")["identity"]
+                self.assertEqual(
+                    read_sequence(runner._elongation(family, root / "zero").roundInputSeq), core + tail
+                )
+                family.retry_plan = backoff_plan(core + tail, "R", False)
+                family.anchor_backoff = 3300
+                runner._call(family, root / "retry")
+                self.assertNotEqual(k, read_json(root / "retry/shared-stage.json")["identity"])
+            wrong = root / "changed.fa"
+            wrong.write_text(">wrong\n" + "T" + core + tail + "TT\n")
+            with patch.object(runner,'_call',return_value=AttemptResult(str(wrong),('read',))):self.assertEqual(runner(family,root).stop_reason,'anchor_backoff_changed_core')

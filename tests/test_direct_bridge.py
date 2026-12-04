@@ -433,3 +433,125 @@ class BridgeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TandemSpliceTests(unittest.TestCase):
+    def test_core_cigar_reverse_liftover_unequal_cn_and_preserved_opposite(self):
+        from DirectBridge import _replacement_candidates
+        from TandemTail import evaluate_plan, placed, genomic_unique, rc
+
+        r = random.Random(81)
+        dna = lambda n: "".join(r.choices("ACGT", k=n))
+        left = dna(6500) + "C"
+        right = "G" + dna(6499)
+        tail = "TA" * 800
+        wing = left + tail
+        donor = left + "TA" * 1100 + "GGG" + right
+        # Insert/delete strictly inside the trusted core. No endpoint projection.
+        donor = donor[:4500] + "G" + donor[4500:5100] + donor[5101:]
+        n = len(donor)
+        k = len(left)
+        b = n - len(right)
+        for strand, query in [("+", donor), ("-", rc(donor))]:
+
+            def paf(side, ws, a, b, c, d, cigar):
+                x, y = (a, b) if strand == "+" else (n - b, n - a)
+                return ["m", n, x, y, strand, side, len(ws), c, d, 0, 0, 60, "cg:Z:" + cigar]
+
+            lf = paf("L", wing, 0, k + 30, 0, k + 32, f"4500=1I600=1D{k - 5101 + 30}=2D")
+            rf = paf("R", right, b, n, 0, len(right), f"{len(right)}=")
+            plans = __import__("collections").defaultdict(dict)
+            _replacement_candidates(
+                [lf, rf],
+                {"L": ("g", "L", wing), "R": ("g", "R", right)},
+                query,
+                "ont",
+                500,
+                None,
+                {"id": "m"},
+                plans,
+            )
+            (plan,) = plans["g"].values()
+            self.assertEqual((plan["left_trim"], plan["right_trim"]), (len(tail), 0))
+            self.assertEqual(evaluate_plan(plan, wing, right, query, isolated=True), left + donor[k:])
+            with self.assertRaises(ValueError):
+                evaluate_plan(plan, wing, right, query)
+            with self.assertRaises(ValueError):
+                evaluate_plan(plan, wing + "G", right, query, isolated=True)
+            with tempfile.TemporaryDirectory() as d:
+                baseline = Path(d) / "base"
+                baseline.write_text(">chr\n" + wing + "N" * 100 + right + "\n>other\n" + rc(right) + "\n")
+                probes = plan["source"]["anchors"][1]["probes"]
+                self.assertFalse(placed(probes, genomic_unique(baseline, {w for _, w in probes})))
+
+    def test_diagnostic_plan_survives_serialization_and_requires_global_replay(self):
+        import json
+        from DirectBridge import _replacement_candidates
+        from evaluate_tandem_plan import replay
+        from TandemTail import genomic_unique, seal
+        from collections import defaultdict
+
+        r = random.Random(921)
+        c = "".join(r.choices("ACGT", k=4800)) + "C"
+        b = "G" + "".join(r.choices("ACGT", k=5000))
+        w = c + "TA" * 700
+        q = c + "TA" * 400 + "GGGG" + b
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base = root / "base.fa"
+            base.write_text(">baseline\n" + w + "N" * 100 + b + "\n")
+            pool = root / "pool.fa"
+            pool.write_text(">m\n" + q + "\n")
+            n = len(q)
+            fields = [
+                ["m", n, 0, len(c), "+", "L", len(w), 0, len(c), 0, 0, 60, f"cg:Z:{len(c)}="],
+                ["m", n, n - len(b), n, "+", "R", len(b), 0, len(b), 0, 0, 60, f"cg:Z:{len(b)}="],
+            ]
+            pending = defaultdict(dict)
+            _replacement_candidates(
+                fields,
+                {"L": ("g", "L", w), "R": ("g", "R", b)},
+                q,
+                "ont",
+                500,
+                None,
+                dict(id="m", platform="ont", record_offset=0),
+                pending,
+            )
+            (plan,) = pending["g"].values()
+            source = plan["source"]
+            source["baseline_sha256"] = content_hash(base)
+            for a in source["anchors"]:
+                a["unique_probes"] = [
+                    k for _, k in a["probes"] if k in genomic_unique(base, {w for _, w in a["probes"]})
+                ]
+            plan.pop("sha256")
+            plan["sha256"] = seal(plan)
+            plan = json.loads(json.dumps(plan))
+            self.assertEqual(replay(plan, w, b, pool, base, 500), q)
+            base.write_text(base.read_text() + ">duplicate\n" + b + "\n")
+            with self.assertRaises(ValueError):
+                replay(plan, w, b, pool, base, 500)
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_native_batch_preserves_unadmitted_allele_as_alternative(self):
+        from DirectBridge import batch_plan
+        from evaluate_tandem_plan import replay
+
+        rng = random.Random(761)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        core = dna(7000) + "C"
+        right = "G" + dna(7000)
+        left = core + "TA" * 3800
+        query = core + "TA" * 300 + dna(2000) + right
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool = root / "donor.fa"
+            base = root / "genome.fa"
+            pool.write_text(">m\n" + query + "\n")
+            base.write_text(">chr\n" + left + "N" * 100 + right + "\n")
+            (root / "seqleft.fasta").write_text(">l\n" + left + "\n")
+            (root / "seqright.fasta").write_text(">r\n" + right + "\n")
+            wins = batch_plan([dict(job_name="g", job_dir=root)], pool, 500, 100000, 1, root, baseline=base)
+            self.assertFalse(wins)
+            manifest=json.loads((root/'bridge-input.json').read_text());self.assertIsNone(manifest['winner']);plan,=manifest['tandem_alternatives'];self.assertEqual(replay(plan,left,right,pool,base,500),query)
