@@ -8,12 +8,13 @@
 
 ## DEGAP 2.0 新增特性
 
-相较于 DEGAP 1.0（[v1 历史指南（英文）](v1/README.md)），DEGAP 2.0 带来四项核心升级：
+相较于 DEGAP 1.0（[v1 历史指南（英文）](v1/README.md)），DEGAP 2.0 带来五项核心升级：
 
-1. **更高效的候选 reads 筛选** — DEGAP 1.0 已提供比对后的测序深度过滤；DEGAP 2.0 新增 k-mer 过滤（GapFiller 默认开启），可在比对*之前*收窄候选 reads 范围，从而在大数据集上减少比对计算量。
-2. **双向缺口延伸** — 将单侧缺口填补升级为顺序进行的左右交替延伸：每次生成的新累计版本都会与对侧全部历史版本（包括原始两侧序列）比对检查闭合；若一侧正常停止，其历史版本会冻结并继续作为对侧的匹配目标。
-3. **TelSeeker 染色体末端延伸** — 新增针对指定染色体末端向端粒 reads 进行单端延伸的 `telseeker` 模式，以及面向单条 contig 末端的 `telseeker_ctg` 变体，作为内部缺口填补与 contig 连接的补充。
-4. **更清晰的离线交互式报告** — 生成自包含的离线交互式 HTML 报告（并非实时监控面板），用于说明任务结果、延伸历史、所选连接与证据以及停止原因；在本地浏览器中直接打开生成的 `.html` 文件即可查看（详见[报告阅读指南](HOWTO_zh.md#查看-html-报告)；`TelSeeker Ctg` 目前通过 `result/status.tsv` 输出结果而非 HTML 报告）。
+1. **比对前 k-mer 候选读段预筛（所有模式默认开启）** — 在 DEGAP 1.0 比对后测序深度过滤的基础上，DEGAP 2.0 在全部模式（`GapFiller`、`AutoGapfiller`、`CtgLinker`、`TelSeeker`、`TelSeeker Ctg`）默认开启 k-mer 预筛（可通过 `--no-kmer-filter` 关闭），在比对*之前*收窄候选 reads 范围，显著降低大数据集比对开销。
+2. **双翼直桥（`DirectBridge`）与左右双向历史家族交替延伸** — 进入读段延伸前，优先检测原翼共线重叠、通过 `--bridge-contigs` 传入的未用 contig 以及跨缺口长读段的双翼直桥（`DirectBridge`）；未直接闭合的缺口进入左右交替双向延伸，每次生成的新版本均与对侧全部历史版本（含原始侧翼）核验闭合，正常停止的一侧冻结并持续作为对侧匹配目标。
+3. **串联重复/微卫星尾端感知动态回退与外侧唯一路标核验（`TandemTail.py`）** — 统一覆盖 `GapFiller` / `CtgLinker` / `DirectBridge` / `TelSeeker`：识别末端 1–500 bp 周期串联阵列，受阻时最多内退 20 kb 进入 ≥3 kb 正常非串联核心序列重搜，并核验外侧 ≥3 个跨 ≥2 kb 的全基因组单拷贝 31-mer 路标。默认严格保护原始侧翼零改写；需要修剪原侧翼的 `tandem_replacement` 方案以 `diagnostic_only` 封存于 `family-result.json`（及 `bridge-input.json`），可通过 `python bin/evaluate_tandem_plan.py --isolated-evaluation` 独立导出复核。
+4. **TelSeeker 染色体末端与 contig 末端延伸** — 提供针对指定染色体末端向端粒 reads 单端延伸的 `telseeker` 模式与面向单条 contig 末端的 `telseeker_ctg` 变体，内置共享端粒目标索引、分批候选验证与多分子局部接头佐证。
+5. **统一的离线双语交互式 HTML 报告** — 为 `GapFiller`、`AutoGapfiller`、`CtgLinker` 以及已升级为 CGAT 设计体系的 `TelSeeker`（`Global.report.html` 与 `<Chr>.<L|R>.report.html`）生成自包含的离线交互式 HTML 报告，支持中英切换与亮/暗主题，完整呈现闭合状态、延伸历史、候选连接、证据与停止原因（详见[报告阅读指南](HOWTO_zh.md#查看-html-报告)；`TelSeeker Ctg` 输出 `result/status.tsv`）。
 
 ## 安装
 
@@ -51,9 +52,9 @@ micromamba env update -f environment.yml --prune
 
 ## 快速开始
 
-在 `GapFiller` 和 `AutoGapfiller` 中，候选读段 k-mer 过滤现已默认启用，可通过 `--no-kmer-filter` 关闭。对于每个 gap，左右两侧延伸共享默认上限：总计最多 10 次延伸尝试（正常失败的尝试也计入次数），以及 500,000 bp 的累计延伸长度预算；最后一次完成的尝试可能会超出该长度预算，且该预算并非输入 gap 大小的截断阈值。可通过 `--MaximumExtensionRound` 和 `--MaximumExtensionLength` 自定义这两项限制，二者均支持传入 `unlimited` 以取消对应限制。
+DEGAP 2.0 在**所有模式**（`GapFiller`、`AutoGapfiller`、`CtgLinker`、`TelSeeker`、`TelSeeker Ctg`）中均**默认开启**候选读段 k-mer 预筛，可通过 `--no-kmer-filter` 关闭。在 `GapFiller` 和 `AutoGapfiller` 中，每个 gap 的左右两侧延伸共享默认上限：总计最多 10 次延伸尝试（正常失败的尝试也计入次数），以及 500,000 bp 的累计延伸长度预算；最后一次完成的尝试可能会超出该长度预算，且该预算并非输入 gap 大小的截断阈值。可通过 `--MaximumExtensionRound` 和 `--MaximumExtensionLength` 自定义这两项限制，二者均支持传入 `unlimited` 以取消对应限制。
 
-单缺口和全基因组两种入口均可传 `--bridge-contigs donors.fa`。先检查原翼能否直接重合，再检查未用 contig 能否跨越两翼，均未闭合才进入读段延伸。全基因组模式只对全部缺口批量检索一次候选池。若双向延伸未产出有效 contig，已筛读段也可直桥：独立单分子要求双侧各 ≥3 kb、MAPQ ≥30；多分子要求双侧各 ≥2 kb、MAPQ ≥20。来源、方向、切点、支持、置信等级、备选和决胜理由写入 family-result.json，`--remove 1` 后仍保留。闭合不等于已证明重复区的生物学拷贝数。
+单缺口和全基因组两种入口均可传 `--bridge-contigs donors.fa`（单缺口模式还可附加 `--tandem-baseline genome.fa` 以启用全基因组唯一路标核验，`AutoGapfiller` 自动传入 `--genome`）。流程先检查原翼共线重叠与未用 contig 的精确双翼桥接，均未闭合再进入左右双向读段延伸；若末端 1–500 bp 串联/微卫星尾导致延伸受阻，动态回退会最多内退 20 kb 进入 ≥3 kb 非串联核心序列重搜，并默认严格保护原侧翼零改写。若双向延伸未产出有效 contig，已筛长读段也可经 `DirectBridge` 双翼直桥（单分子要求双侧各 ≥3 kb、MAPQ ≥30；多分子要求双侧各 ≥2 kb、MAPQ ≥20）。来源、方向、切点、支持、置信等级、备选以及需修剪原侧翼的 `diagnostic_only` `tandem_replacement` 方案均封存于 `family-result.json`（可通过 `python bin/evaluate_tandem_plan.py --isolated-evaluation` 独立复核导出），`--remove 1` 后仍保留。闭合不等于已证明重复区的生物学拷贝数。
 
 填补已知左右两侧序列（flank）之间的单个缺口（`gapfiller`）：
 

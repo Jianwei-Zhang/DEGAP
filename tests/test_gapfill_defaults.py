@@ -23,7 +23,8 @@ class GapFillDefaultsTests(unittest.TestCase):
         expected = {'MaximumExtensionRound': 10, 'MaximumExtensionLength': 500000, 'kmer_filter': True}
         self.assertEqual(self.parse([]), expected)
         self.assertEqual(self.parse([], auto=True), expected)
-        self.assertEqual(self.parse([], mode=False), {'MaximumExtensionRound': None, 'MaximumExtensionLength': None, 'kmer_filter': False})
+        self.assertEqual(self.parse([], mode=False), {'MaximumExtensionRound': None, 'MaximumExtensionLength': None, 'kmer_filter': True})
+        self.assertEqual(self.parse(['--no-kmer-filter'], mode=False), {'MaximumExtensionRound': None, 'MaximumExtensionLength': None, 'kmer_filter': False})
 
     def test_generated_values_preserve_zero_unlimited_and_disabled(self):
         options = ['--MaximumExtensionRound', '0', '--MaximumExtensionLength', 'unlimited', '--no-kmer-filter']
@@ -52,3 +53,15 @@ class GapFillDefaultsTests(unittest.TestCase):
             self.assertIn('--MaximumExtensionLength 100', command)
             self.assertIn('--no-kmer-filter', command)
             self.assertNotIn('--kmer_filter', command)
+
+    def test_telseeker_part2_defaults_kmer_filter_on_and_allows_disable(self):
+        from unittest.mock import patch
+        import TelSeekerPart2
+
+        base_argv = ['TelSeekerPart2.py', '--out', '/tmp/out', '--genome', '/tmp/g.fa']
+        with patch.object(sys, 'argv', base_argv):
+            self.assertTrue(TelSeekerPart2.parse_arguments().kmer_filter)
+        with patch.object(sys, 'argv', base_argv + ['--no-kmer-filter']):
+            self.assertFalse(TelSeekerPart2.parse_arguments().kmer_filter)
+        with patch.object(sys, 'argv', base_argv + ['--kmer_filter']):
+            self.assertTrue(TelSeekerPart2.parse_arguments().kmer_filter)
