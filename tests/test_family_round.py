@@ -160,6 +160,32 @@ class CheckedToolTests(unittest.TestCase):
             drop_file_cache(sample, min_bytes=0)
             self.assertEqual(content_hash(sample), hashlib.sha256(payload).hexdigest())
 
+    def test_single_process_minimap2_bounds_minimizers_and_suppresses_secondary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed = root / "hifi.inputCutSequence.fasta"
+            reads = root / "hifi.kmer.Reads.left.fa"
+            seed.write_text(">seed\n" + ("ACGT" * 200) + "\n")
+            reads.write_text(">r1\n" + ("ACGT" * 200) + "\n")
+            finder = object.__new__(FindExtensionReads)
+            finder.strict_tools = True
+            finder.roundInput = SimpleNamespace(
+                hifiInputSeq=str(seed),
+                ontInputSeq=str(seed),
+                inputSeq=str(seed),
+                elongation=SimpleNamespace(
+                    roundDir=str(root),
+                    base=SimpleNamespace(data_type="mixed", thread=4),
+                ),
+            )
+            captured = []
+            with patch("FindExtensionReads.mapped_bam", side_effect=lambda cmd, bam, inputs: (captured.append(cmd), 0)[1]):
+                _, cmd, _ = finder._single_process_minimap2(str(reads), str(root / "out.bam"), str(root / "ext.fa"))
+            self.assertEqual(len(captured), 1)
+            self.assertIn("-U 40,50", cmd)
+            self.assertIn("--secondary=no", cmd)
+            self.assertIn("-ax map-hifi", cmd)
+
 
 class SingleRoundTests(unittest.TestCase):
     def setUp(self):
