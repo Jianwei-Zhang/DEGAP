@@ -256,6 +256,8 @@ class TelomereFamilyTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "assembled_telomere_reached")
         self.assertEqual(result["connection_info"]["method"], "assembled_telomere")
         self.assertEqual(result["connection_info"]["read_id"], "assembled_telomere")
+        self.assertEqual(result["connection_info"]["supporting_read_ids"], ["read-1"])
+        self.assertEqual(result["connection_info"]["support_count_lower_bound"], 1)
         self.assertTrue(Path(result["connection_info"]["linker_file"]).is_file())
         self.assertTrue(finalize_chr_end_result("chr.R", self.root, result))
         self.assertIn("Connection Method: assembled_telomere", (self.root / "linker.info").read_text())
