@@ -210,6 +210,60 @@ class RealMummerTests(unittest.TestCase):
         self.assertGreaterEqual(blk["left_end"] - blk["left_start"], 280)
         self.assertLessEqual(blk["right_start"], 20)
 
+    def test_medium_overlap_requires_read_backed_boundary_verification(self):
+        from types import SimpleNamespace
+
+        if not shutil.which("minimap2"):
+            self.skipTest("minimap2 required")
+        rng = random.Random(202612)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        u_left = dna(6000)
+        shared = dna(3400)
+        u_right = dna(6000)
+        left_seq = u_left + shared
+        right_seq = shared + u_right
+        left = Version.capture("L", 1, self.write("medL", left_seq))
+        right = Version.capture("R", 1, self.write("medR", right_seq))
+        # 1) Without validator sources, medium overlap (<10 kb) remains rejected.
+        ov_no_reads = FamilyOverlap.MummerOverlap(self.root / "ov_noreads", 500)
+        self.assertEqual(ov_no_reads(left, right), [])
+        # 2) With validator sources lacking spanning reads across the seam, still rejected.
+        non_span = self.write("non_span_reads", u_left[:3000])
+        ov_unbacked = FamilyOverlap.MummerOverlap(self.root / "ov_unbacked", 500)
+        base_unbacked = SimpleNamespace(
+            data_type="hifi",
+            reads_info={"working_hifi": str(non_span)},
+            thread=1,
+        )
+        ov_unbacked.configure_boundaries(
+            base_unbacked, [("L", "rightward", str(left.path)), ("R", "leftward", str(right.path))]
+        )
+        self.assertEqual(ov_unbacked(left, right), [])
+        self.assertEqual(
+            ov_unbacked.diagnostic(left, right)["stages"][-1]["reason"],
+            "insufficient_spanning_reads_for_medium_overlap",
+        )
+        # 3) With >=2 primary spanning reads crossing +-500 bp around the seam, accepted!
+        full_truth = u_left + shared + u_right
+        seam = len(u_left)
+        reads_path = self.root / "span_reads.fa"
+        reads_path.write_text(
+            f">r1\n{full_truth[seam - 1800 : seam + 4800]}\n"
+            f">r2\n{full_truth[seam - 1500 : seam + 5000]}\n"
+        )
+        ov_backed = FamilyOverlap.MummerOverlap(self.root / "ov_backed", 500)
+        base_backed = SimpleNamespace(
+            data_type="hifi",
+            reads_info={"working_hifi": str(reads_path)},
+            thread=1,
+        )
+        ov_backed.configure_boundaries(
+            base_backed, [("L", "rightward", str(left.path)), ("R", "leftward", str(right.path))]
+        )
+        matches = ov_backed(left, right)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(joined_sequence(matches[0], left, right), full_truth)
+
 
 if __name__ == "__main__":
     unittest.main()

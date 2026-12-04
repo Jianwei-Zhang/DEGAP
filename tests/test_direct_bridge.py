@@ -333,6 +333,103 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(next(fasta(self.job / v["integration_sequence"]))[1], sat_bridge)
         self.assertEqual(next(fasta(self.job / v["final_sequence"]))[1], span_read)
 
+    @unittest.skipUnless(
+        shutil.which("minimap2") and shutil.which("nucmer"),
+        "native alignment tools required",
+    )
+    def test_negative_overlap_monomer_echo_pruning_and_path_free_read_plan(self):
+        from DirectBridge import batch_read_plan
+        import AutoGapfillerPart2 as part2
+
+        # 0) Verify Part2 preserves >=2.5 kb contig islands while merging <2.5 kb islands.
+        self.assertEqual(part2.GapDetector.DEFAULT_MERGE_THRESHOLD, 2500)
+        rng = random.Random(20261204)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+
+        # 1) Homologous ~99.2% negative-gap overlap (5,400 bp with SNPs + 15 bp indel):
+        #    Side-independent mapping prevents self-competition MAPQ=0, and publish_search
+        #    emits mode="overlap" with empty junction-integration.fa.
+        ov_truth = dna(5400)
+        mut = list(ov_truth)
+        for pos in range(150, 5200, 140):
+            mut[pos] = "C" if mut[pos] != "C" else "G"
+        right_ov = "".join(mut[:2600]) + "ACGTTGCATGCAAGT" + "".join(mut[2600:])
+        u_left = dna(6000)
+        u_right = dna(6000)
+        wL = u_left + ov_truth
+        wR = right_ov + u_right
+        donor_mol = u_left + ov_truth + u_right
+        donor_pool = self.pool([("neg_donor", donor_mol)])
+        res = scan(donor_pool, {"neg": (wL, wR)}, "external", 500, 500000, 1, self.root)
+        self.assertEqual(len(res["neg"]), 1)
+        cand = res["neg"][0]
+        self.assertLess(cand["length"], -5000)
+        self.assertEqual(cand["right_trim"], len(right_ov))
+        self.assertEqual(cand["left_overlap"], len(ov_truth))
+
+        # 2) Tandem-edge monomer echo pruning (_prune_dominated_anchors):
+        #    R starts with a 2,500 bp monomer repeated inside the gap; true bridge spans 7,500 bp into R.
+        monomer = dna(2500)
+        mut_mono = list(monomer)
+        for pos in range(80, 2400, 90):
+            mut_mono[pos] = "A" if mut_mono[pos] != "A" else "T"
+        gap_monomer = "".join(mut_mono)
+        r_unique = dna(5500)
+        t_left = dna(6500)
+        t_right = monomer + r_unique
+        true_span = t_left + dna(1200) + gap_monomer + dna(800) + t_right
+        echo_pool = self.pool([("echo_span", true_span)])
+        res_echo = scan(echo_pool, {"echo": (t_left, t_right)}, "ont", 500, 500000, 1, self.root)
+        self.assertEqual(len(res_echo["echo"]), 1)
+        self.assertEqual(res_echo["echo"][0]["seq"], true_span[len(t_left) : len(true_span) - len(t_right)])
+
+        # 3) Path-free batch_read_plan + read_bridge polishing with HiFi support reads:
+        preproc = self.root / "01.reads_preprocessor"
+        (preproc / "processed_reads").mkdir(parents=True)
+        insert_truth = dna(3600)
+        noisy = list(insert_truth)
+        for pos in (400, 1200, 2400):
+            noisy[pos] = "G" if noisy[pos] != "G" else "C"
+        ont_span = self.left + "".join(noisy) + self.right
+        (preproc / "processed_reads" / "ont_reads.fa").write_text(f">ont1\n{ont_span}\n")
+        hifi_reads = [
+            (f"hf{i}", self.left[-1200:] + insert_truth + self.right[:1200])
+            for i in range(4)
+        ]
+        (preproc / "processed_reads" / "hifi_reads.fa").write_text(
+            "".join(f">{k}\n{s}\n" for k, s in hifi_reads)
+        )
+        (self.job / "seqleft.fasta").write_text(">left\n" + self.left + "\n")
+        (self.job / "seqright.fasta").write_text(">right\n" + self.right + "\n")
+        (self.job / "processed_reads").symlink_to((preproc / "processed_reads").resolve())
+        jobs = [{"job_name": "g1", "job_dir": str(self.job)}]
+        batch_read_plan(jobs, preproc, 500, 500000, 1, self.root)
+        rplan_file = self.job / "read-bridge-plan.json"
+        rplan_data = json.loads(rplan_file.read_text())
+        for meta in rplan_data["pools"].values():
+            self.assertNotIn("path", meta)
+        self.base.seqleft = str(self.job / "seqleft.fasta")
+        self.base.seqright = str(self.job / "seqright.fasta")
+        self.base.read_bridge_plan = str(rplan_file)
+        self.base.reads_info = {
+            "working_ont": str((preproc / "processed_reads" / "ont_reads.fa").resolve()),
+            "working_hifi": str((preproc / "processed_reads" / "hifi_reads.fa").resolve()),
+        }
+
+        def no_ext(family, path):
+            for sub in ("assembly", "reads"):
+                (path / sub).mkdir(parents=True, exist_ok=True)
+            atomic_json(path / "reads" / "stage.json", dict(files={}))
+            atomic_json(path / "assembly" / "stage.json", dict(state=dict(stop_reason="no_extension_contigs")))
+            return AttemptResult(stop_reason="no_extension_contigs")
+
+        from ExtensionFamilies import atomic_json
+
+        out = self.run_with(no_ext)
+        self.assertEqual(out["status"], "closed")
+        if shutil.which("racon"):
+            self.assertEqual(next(fasta(self.job / out["integration_sequence"]))[1], insert_truth)
+
 
 if __name__ == "__main__":
     unittest.main()
