@@ -439,6 +439,59 @@ class SingleRoundTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "mapping failure"):
                 FindExtensionReads(seed, [], [], 5, 4, out=self.base.out)
 
+    def test_reads_constructor_handles_kmer_no_reads_without_attribute_error(self):
+        elongation = self.runner._elongation(self.family, self.attempt)
+        seed = SimpleNamespace(elongation=elongation)
+        with patch.object(FindExtensionReads, "minimap2", return_value=None):
+            reads = FindExtensionReads(seed, [], [], 5, 4, out=self.base.out)
+        self.assertEqual(reads.note, "kmerFilterNoReads")
+        self.assertEqual(reads.extensionReadsNum, 0)
+        self.assertEqual(reads.selectMappingQuality, 20)
+        self.assertEqual(reads.selectAlignmentLength, 3000)
+        self.assertEqual(reads.readsExtensionLength, 1000)
+        self.assertEqual(reads.extensionReadsEdge, 10)
+        # Log written by early exit must remain parseable by readlog().
+        reloaded = FindExtensionReads.__new__(FindExtensionReads)
+        reloaded.log = reads.log
+        reloaded.readlog()
+        self.assertEqual(reloaded.note, "kmerFilterNoReads")
+        self.assertEqual(reloaded.selectMappingQuality, 20)
+        self.assertEqual(reloaded.extensionReadsNum, 0)
+
+    def test_reads_constructor_runs_mixed_ont_fallback_after_hifi_kmer_no_reads(self):
+        self.base.data_type = "mixed"
+        self.base.ont_reads = str(self.seed)
+        elongation = self.runner._elongation(self.family, self.attempt)
+        seed = SimpleNamespace(elongation=elongation)
+        ont_called = []
+
+        def fake_ont(inst):
+            ont_called.append(True)
+            inst.ont_extensionReadsNum = 2
+
+        with patch.object(FindExtensionReads, "minimap2", return_value=None), \
+             patch.object(FindExtensionReads, "processONTExtensionReads", autospec=True, side_effect=fake_ont):
+            reads = FindExtensionReads(seed, [], [], 5, 4, out=self.base.out)
+        self.assertEqual(ont_called, [True])
+        self.assertEqual(reads.note, "kmerFilterNoReads")
+        self.assertEqual(reads.extensionReadsNum, 0)
+        self.assertEqual(reads.ont_extensionReadsNum, 2)
+        self.assertEqual(reads.mixed_mode_status, "ont_only")
+
+    def test_reads_constructor_handles_input_file_not_found_without_attribute_error(self):
+        elongation = self.runner._elongation(self.family, self.attempt)
+        seed = SimpleNamespace(elongation=elongation)
+
+        def fake_min_ext(inst):
+            inst.note = "inputFileNotFound"
+
+        with patch.object(FindExtensionReads, "minimap2", return_value=("aln.bam", "cmd", "0")), \
+             patch.object(FindExtensionReads, "minimumExtensionReads", autospec=True, side_effect=fake_min_ext):
+            reads = FindExtensionReads(seed, [], [], 5, 4, out=self.base.out)
+        self.assertEqual(reads.note, "inputFileNotFound")
+        self.assertEqual(reads.extensionReadsNum, 0)
+        self.assertEqual(reads.selectMappingQuality, 20)
+
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("minimap2", "samtools", "hifiasm", "nucmer", "delta-filter", "show-coords")),
                      "Full extension toolchain required")
