@@ -11,13 +11,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from ExtensionFamilies import Family, Version
 from FamilyRound import SingleRound
-from FamilyTools import shell_command, rg_extract_script
+from FamilyTools import shell_command, rg_extract_script, rg_count_script, content_hash, drop_file_cache
 from GapFillerClass import mummer
-from FindExtensionReads import FindExtensionReads
+from FindExtensionReads import FindExtensionReads, is_low_complexity_kmer
 
 
 class CheckedToolTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("seqkit"), "seqkit required")
     def test_longest_supplement_keeps_the_entire_molecule(self):
         from FindExtensionReads import TOP_READ_COMMAND
         from DirectBridge import fasta
@@ -72,6 +71,94 @@ class CheckedToolTests(unittest.TestCase):
             self.assertEqual((root / "output").read_text(), "")
             with self.assertRaises(subprocess.CalledProcessError):
                 shell_command(script.replace(f'{root}/reads', f'{root}/missing'), strict=True)
+
+    @unittest.skipUnless(shutil.which("rg"), "rg required")
+    def test_rg_extract_single_pass_top1_and_count_script(self):
+        from DirectBridge import fasta
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "kmers").write_text("GATTACA\n")
+            (root / "reads").write_text(
+                ">short\nAAGATTACAAA\n"
+                ">skip\nCCCCCCCCCCC\n"
+                ">longest desc\nTTTTGATTACATTTTGGGGCCCC\n"
+                ">tie\nAAAAGATTACAAAAA\n"
+            )
+            script = (
+                f'set -e\nKMER_FILE="{root}/kmers"\nPART_FILE="{root}/reads"\n'
+                f'RG_OUT="{root}/rough.fa"\nTOP1_OUT="{root}/top1.fa"\n'
+                + rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=True)
+            )
+            shell_command(script, strict=True)
+            self.assertEqual(
+                [name for name, _ in fasta(root / "rough.fa")],
+                ["short", "longest", "tie"],
+            )
+            self.assertEqual(
+                list(fasta(root / "top1.fa")),
+                [("longest", "TTTTGATTACATTTTGGGGCCCC")],
+            )
+            # No-match clears stale top1 and yields empty rough output
+            (root / "kmers").write_text("ZZZZZZZ\n")
+            shell_command(script, strict=True)
+            self.assertEqual((root / "rough.fa").read_text(), "")
+            self.assertFalse((root / "top1.fa").exists())
+
+            # Streaming k-mer counter (no .raw file, no sort)
+            (root / "queries").write_text("GATTACA\nCCCC\nZZZZ\n")
+            count_script = (
+                f'set -e\nQUERY_FILE="{root}/queries"\nPART_FILE="{root}/reads"\n'
+                f'COUNT_FILE="{root}/counts.txt"\n'
+                + rg_count_script("$COUNT_FILE", strict=True)
+            )
+            shell_command(count_script, strict=True)
+            counts = dict(
+                (line.split()[0], int(line.split()[1]))
+                for line in (root / "counts.txt").read_text().splitlines()
+                if line.strip()
+            )
+            self.assertEqual(counts, {"GATTACA": 3, "CCCC": 3})
+            with self.assertRaises(subprocess.CalledProcessError):
+                shell_command(count_script.replace(f'{root}/reads', f'{root}/missing'), strict=True)
+
+    def test_extract_kmers_simple_skips_microsatellite_tail_with_fallback(self):
+        self.assertTrue(is_low_complexity_kmer("AT" * 20 + "A"))
+        self.assertTrue(is_low_complexity_kmer("AC" * 20 + "A"))
+        self.assertTrue(is_low_complexity_kmer("TGTCT" * 8 + "T"))
+        self.assertTrue(is_low_complexity_kmer("A" * 41))
+        self.assertTrue(is_low_complexity_kmer("ACGTACGTNNACGTACGTACGTACGTACGTACGTACGTACG"))
+        self.assertFalse(is_low_complexity_kmer("ACGTACGT"))  # short synthetic k-mer
+        rng = random.Random(42)
+        normal_dna = "".join(rng.choice("ACGT") for _ in range(12000))
+        self.assertFalse(is_low_complexity_kmer(normal_dna[:41]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            finder = object.__new__(FindExtensionReads)
+            finder.roundInput = SimpleNamespace(
+                elongation=SimpleNamespace(
+                    roundDir=directory,
+                    base=SimpleNamespace(flag="left"),
+                )
+            )
+            # 12 kb normal DNA followed by 10 kb (AT)_n microsatellite tail near gap end
+            seed_with_tail = normal_dna + ("AT" * 5000)
+            kmers = finder.extract_kmers_simple(seed_with_tail, kmer_size=41, kmer_num=20, interval=369)
+            self.assertEqual(len(kmers), 20)
+            self.assertTrue(all(not is_low_complexity_kmer(k) for k in kmers))
+
+            # Pure microsatellite seed falls back cleanly instead of returning empty
+            pure_repeat = "AT" * 2000
+            fallback = finder.extract_kmers_simple(pure_repeat, kmer_size=41, kmer_num=10, interval=369)
+            self.assertGreater(len(fallback), 0)
+
+    def test_drop_file_cache_and_content_hash_handle_regular_files(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            sample = Path(directory) / "sample.fa"
+            payload = b">r1\n" + (b"ACGT" * 256) + b"\n"
+            sample.write_bytes(payload)
+            drop_file_cache(sample, min_bytes=0)
+            self.assertEqual(content_hash(sample), hashlib.sha256(payload).hexdigest())
 
 
 class SingleRoundTests(unittest.TestCase):

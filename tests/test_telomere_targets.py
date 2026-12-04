@@ -274,6 +274,8 @@ class BatchSearchTests(unittest.TestCase):
                                         ('support',self.chrom[-11000:]+self.tail)])
         (work/'processed_reads').mkdir()
         reads=write_fasta(work/'processed_reads'/'hifi_reads.fa',[('r',self.chrom)])
+        (work/'hifi_reads_part').mkdir()
+        write_fasta(work/'hifi_reads_part'/'part1.fa',[('r',self.chrom)])
         index=SeqIO.index_db(str(work/'hifi_reads.idx'),[str(reads)],'fasta');index.close()
         (work/'HiFi.reads.stat').write_text('SeedLength 9000\nMaxLength 18000\n')
         item=TelomereExtender('chr.R',work,work,10,41,1,500,max_rounds=2,
