@@ -574,3 +574,28 @@ class TandemSpliceTests(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 5.0)
             self.assertEqual(found, {})
+
+    def test_wing_slice_repetitive_bound_matches_exact_counter(self):
+        from DirectBridge import (
+            REPEAT_TOP_KMER_FRAC,
+            _has_unique_region,
+            _top_kmer_fraction,
+            _wing_slice_is_repetitive,
+        )
+
+        rng = random.Random(2026)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        wings = [
+            dna(12000) + ("TGTCT" * 1200) + dna(4000),
+            "AT" * 6000,  # pure repeat: _has_unique_region is False
+            ("AC" * 1500) + dna(8500) + ("TG" * 2000),
+        ]
+        for wing in wings:
+            has_u = _has_unique_region(wing)
+            for ts in range(0, len(wing) - 2200, 1357):
+                for span in (2100, 4300, 7900):
+                    te = min(len(wing), ts + span)
+                    if te - ts < 2000:
+                        continue
+                    expected = has_u and (_top_kmer_fraction(wing[ts:te]) >= REPEAT_TOP_KMER_FRAC)
+                    self.assertEqual(_wing_slice_is_repetitive(wing, ts, te), expected)
