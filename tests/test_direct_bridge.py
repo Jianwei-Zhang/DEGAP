@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+import DirectBridge as db
+from TandemTail import genomic_unique
 from DirectBridge import (
     batch_plan,
     choose_reads,
@@ -431,10 +433,6 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(next(fasta(self.job / out["integration_sequence"]))[1], insert_truth)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TandemSpliceTests(unittest.TestCase):
     def test_core_cigar_reverse_liftover_unequal_cn_and_preserved_opposite(self):
         from DirectBridge import _replacement_candidates
@@ -599,3 +597,168 @@ class TandemSpliceTests(unittest.TestCase):
                         continue
                     expected = has_u and (_top_kmer_fraction(wing[ts:te]) >= REPEAT_TOP_KMER_FRAC)
                     self.assertEqual(_wing_slice_is_repetitive(wing, ts, te), expected)
+
+
+class LocusProofTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        rng = random.Random(870)
+        self.wings = tuple(''.join(rng.choices('ACGT', k=3010)) for _ in range(2))
+        self.pre = self.root/'processed_reads'; self.pre.mkdir()
+        self.pool = self.pre/'ont_reads.fa'
+        self.span = [3027, 3038]
+        self.baseline = self.root/'baseline.fa'
+        self.set_baseline()
+        self.base = SimpleNamespace(out=self.root, tandem_baseline=self.baseline, gap_span0=self.span,
+                                    chromosome='chr', edge=500, thread=1, seqleft=self.root/'seqleft.fasta',
+                                    seqright=self.root/'seqright.fasta', reads_info={'working_ont':self.pool})
+        for path, wing in zip((self.base.seqleft, self.base.seqright), self.wings):
+            path.write_text('>w\n' + wing + '\n')
+        self.rows = []
+        self.local = {}
+        # Two qualifying molecules, one reverse, with an insertion inside the left alignment.
+        with self.pool.open('wb') as out:
+            for i, length in enumerate([20,20,30,40,50,60,70,80,90,100,120,200]):
+                name = f'm{i}'
+                seq = 'A' * (length - 1) + ('T' if i == 1 else 'A')
+                left, right = self.wings
+                oriented = left[:800]+'C'+left[800:]+seq+right if i < 2 else seq
+                strand = '-' if i == 1 else '+'
+                raw = oriented if strand == '+' else db.rc(oriented)
+                n = len(raw)
+                def forward(a, b):
+                    return [a,b] if strand == '+' else [n-b,n-a]
+                cut = len(left)+1 if i < 2 else 0
+                anchors = []
+                for q, cigar, c in ((forward(0,cut),'800=1I2210=',cut), (forward(cut+length,n),'3010=',cut+length)):
+                    anchors.append(dict(mapq=53,bp=3010,identity=3010/3011 if 'I' in cigar else 1.0,clip=0,clip_mode='exact',strand=strand,
+                                        cigar=cigar,cut=c,target=[0,3010],query=q))
+                a,b = forward(cut,cut+length)
+                self.rows.append(dict(id=name, platform='ont', length=length, seq=seq, sha256=db.sha(seq),start=a,end=b,
+                                      strand=strand,record_offset=out.tell(),molecule_sha256=db.sha(raw),molecule_length=n,anchors=anchors))
+                self.local['ont',name] = raw
+                out.write(f'>{name}\n{raw}\n'.encode())
+
+    def set_baseline(self, extra='', prefix=17):
+        left, right = self.wings
+        text = 'T'*prefix + left + 'N'*11 + right
+        # Wrap lines through probe words to exercise absolute coordinate recovery.
+        self.baseline.write_text('>chr note\n' + '\n'.join(text[i:i+77] for i in range(0,len(text),77)) + '\n' + extra)
+
+    def search(self):
+        return SimpleNamespace(winner=None,status='terminal',families={},max_length=None)
+
+    def standalone(self):
+        search = self.search()
+        with patch.object(db,'scan',return_value={'gap':self.rows}), patch.object(db,'_recruit_polishing_pointers',return_value={}):
+            bridge = db.read_bridge(search,self.base,self.wings)
+        return bridge[1] if bridge else search.diagnostic_bridge
+
+    def test_two_sided_rescue_with_reverse_read_and_cigar(self):
+        evidence = self.standalone()
+        a = evidence['assessment']; proof = a['locus_proof']
+        self.assertEqual((a['decision'],a['best_paired_mapq'],a['severe_dispersion']), ('pass',53,True))
+        self.assertEqual(proof['baseline_sha256'], content_hash(self.baseline))
+        self.assertEqual((proof['policy'],proof['chromosome'],proof['gap_span0']), ('outer-probes-v1','chr',self.span))
+        self.assertEqual([m['molecule_id'] for m in proof['molecules']], ['m0','m1'])
+        for m in proof['molecules']:
+            read = self.local['ont',m['molecule_id']]
+            if m['molecule_id'] == 'm1':
+                read = db.rc(read)
+            self.assertEqual(m['molecule_sha256'],db.sha(read))
+            for side,origin,wing in zip(m['sides'],(17,3038),self.wings):
+                self.assertEqual(side['wing_interval0'],[origin,origin+len(wing)])
+                hits = side['probes']
+                self.assertGreaterEqual(len({p['word'] for p in hits}),3)
+                self.assertGreaterEqual(hits[-1]['oriented_read_start0']-hits[0]['oriented_read_start0'],2000)
+                for p in hits:
+                    t = p['baseline_start0']-origin; q = p['oriented_read_start0']
+                    self.assertEqual(p['word'],wing[t:t+31]); self.assertEqual(read[q:q+31],p['word'])
+                    self.assertEqual(q, t + (int(t >= 800) if origin == 17 else 3031))
+
+    def test_same_locus_reverse_copy_decoy_and_wrong_coordinates(self):
+        left = self.wings[0]
+        for extra,prefix in [(left+'\n',17), (db.rc(left)+'\n',17), ('>decoy\n'+left+'\n',17), ('',18)]:
+            with self.subTest(prefix=prefix,extra=extra[:7]):
+                self.set_baseline(extra,prefix)
+                a = self.standalone()['assessment']
+                self.assertEqual((a['decision'],a['locus_proof']['molecules']), ('diagnostic_only',[]))
+
+    def test_one_verified_molecule_cannot_rescue(self):
+        anchor = self.rows[1]['anchors'][0]
+        for key,value in [('bp',2999),('mapq',49),('identity',.9499),('clip',101),('clip_mode','repeat_tail'),
+                          ('cigar','800X1I2210X')]:
+            with self.subTest(key=key), patch.dict(anchor,{key:value}):
+                evidence = self.standalone()
+                self.assertNotIn('delivered_insert_sha256',evidence)
+                certified = evidence['assessment']['locus_proof']['molecules']
+                self.assertEqual([m['molecule_id'] for m in certified],['m0'])
+
+    def test_batched_preplanned_and_standalone_identical_and_cache_is_bound(self):
+        # Two candidate jobs sharing a baseline, one census; final pass still projects each winner.
+        standalone = self.standalone()
+        other = self.root/'other'; other.mkdir()
+        for p in (self.base.seqleft,self.base.seqright):
+            (other/p.name).write_bytes(p.read_bytes())
+        jobs = [dict(job_name=n,job_dir=d,chromosome='chr',gap_info=dict(start=3028,end=3038))
+                for n,d in [('a',self.root),('b',other)]]
+        with patch.object(db,'scan',return_value={n:self.rows for n in ('a','b')}), \
+             patch.object(db,'_recruit_polishing_pointers',return_value={}), \
+             patch('TandemTail.genomic_unique',wraps=genomic_unique) as census:
+            db.batch_read_plan(jobs,self.root,500,None,1,self.root,baseline=self.baseline)
+            self.assertEqual(census.call_count,1)
+            self.base.read_bridge_plan=self.root/'read-bridge-plan.json'
+            planned = db.read_bridge(self.search(),self.base,self.wings)[1]
+            self.assertEqual(planned,standalone)
+            self.assertEqual(census.call_count,1)
+            with patch.object(self.base, 'tandem_baseline', None):
+                search = self.search()
+                self.assertIsNone(db.read_bridge(search,self.base,self.wings))
+                self.assertIsNone(search.diagnostic_bridge['assessment']['locus_proof'])
+            self.set_baseline('>new\nACGT\n')
+            with self.assertRaisesRegex(ValueError,'census'):
+                db.read_bridge(self.search(),self.base,self.wings)
+
+    def test_family_gap_binds_locus_and_reuses_publication(self):
+        import FamilyGap
+        (self.root/'bridge-locus.json').write_text(json.dumps(dict(
+            gap_span0=self.span, chromosome='chr', internal_islands=True, certify_locus=False)))
+        self.base.MaximumExtensionRound = 0
+        def compare(*args):
+            return []
+        compare.configure_boundaries = lambda *args: None
+        compare.contract = {}
+        context = dict(files={str(self.baseline): content_hash(self.baseline)}, code={}, tools={})
+        del self.base.chromosome, self.base.gap_span0
+        with patch('FamilyGap.MummerOverlap', return_value=compare), patch('FamilyGap.SingleRound'), \
+             patch('FamilyGap.prepare_context', return_value=context), patch.object(db,'scan',return_value={'gap':self.rows}), \
+             patch.object(db,'_recruit_polishing_pointers',return_value={}):
+            out = FamilyGap.run_gap(self.base)
+            self.assertEqual(out.status,'closed')
+            self.assertEqual(out.result,load_result(self.root))
+            a = out.result['bridge']['assessment']
+            self.assertEqual(len(a['locus_proof']['molecules']),2)
+            with patch.object(db, 'read_bridge', side_effect=AssertionError('must reuse manifest')):
+                self.assertEqual(FamilyGap.run_gap(self.base).result,out.result)
+                locus = self.root/'bridge-locus.json'
+                locus.write_text(locus.read_text().replace('"chr"','"different"'))
+                with self.assertRaisesRegex(ValueError,'changed'):
+                    FamilyGap.run_gap(self.base)
+
+    def test_no_census_for_ordinary_pass_but_island_and_explicit_certify(self):
+        self.rows = self.rows[:2]
+        with patch('TandemTail.genomic_unique', wraps=genomic_unique) as census:
+            a = self.standalone()['assessment']
+            self.assertEqual((a['decision'],a['locus_proof']), ('pass',None))
+            census.assert_not_called()
+            for field in ('internal_islands','certify_locus'):
+                setattr(self.base, field, True)
+                a = self.standalone()['assessment']
+                self.assertEqual(len(a['locus_proof']['molecules']),2)
+                delattr(self.base,field)
+            self.assertEqual(census.call_count,2)
+
+
+if __name__ == "__main__":
+    unittest.main()
