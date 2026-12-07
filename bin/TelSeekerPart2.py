@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict
 from multiprocessing import Pool, Value
+from ResourceLeaseClient import set_round_provider
 from Bio import SeqIO
 
 
@@ -591,9 +592,12 @@ def stage_budget(work, threads, ends):
 _stage_grant = None
 
 
-def _init_grant(remaining, slots, total):
+def _init_grant(remaining, slots, total, runtime=None):
+    if runtime:
+        os.environ["DEGAP_SCAN_RUNTIME"] = runtime
     global _stage_grant
     _stage_grant = remaining, slots, total
+    return set_round_provider(_current_threads)
 
 
 def _current_threads(default):
@@ -613,10 +617,22 @@ def _run_end(fn, args):
 
 
 def _map_ends(fn, args, slots, total):
-    if slots == 1 or len(args) <= 1:
-        return [fn(*a) for a in args]
+    if not args:
+        return []
+    slots = max(1, min(total, slots, len(args)))
     remaining = Value('i', len(args))
-    with Pool(processes=slots, initializer=_init_grant, initargs=(remaining, slots, total)) as pool:
+    if slots == 1:
+        global _stage_grant
+        previous = _stage_grant
+        old_provider = _init_grant(remaining, slots, total)
+        try:
+            return [_run_end(fn, a) for a in args]
+        finally:
+            _stage_grant = previous
+            set_round_provider(old_provider)
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(prefix="degap-ends-") as runtime, Pool(
+            processes=slots, initializer=_init_grant, initargs=(remaining, slots, total, runtime)) as pool:
         return pool.starmap(_run_end, [(fn, a) for a in args], chunksize=1)
 
 

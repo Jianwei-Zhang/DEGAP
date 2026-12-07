@@ -5,7 +5,8 @@ import sys
 import re
 import getopt
 import subprocess
-from FamilyTools import shell_command, rg_extract_script, rg_count_script, mapped_bam
+from FamilyTools import shell_command, rg_extract_script, rg_count_script, mapped_bam, run_parallel, batched_rough_inputs, RoughScanError
+from ResourceLeaseClient import BrokerUnavailableError
 import pysam
 import time
 from pysam import AlignmentFile
@@ -178,7 +179,7 @@ class FindExtensionReads(object):
 					self.minimumThresholdExtensionReads = None
 					self.minimumThresholdExtensionReadsID = []
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if self.strict_tools or isinstance(e, (BrokerUnavailableError, RoughScanError)):
 					raise
 				import traceback
 				print(f"Error during initialization: {e}")
@@ -463,7 +464,7 @@ class FindExtensionReads(object):
 				self.ont_extensionReadsNum = 0
 
 		except Exception as e:
-			if getattr(self, "strict_tools", False):
+			if self.strict_tools or isinstance(e, (BrokerUnavailableError, RoughScanError)):
 				raise
 			print(f"Error processing ONT extension reads: {e}")
 			import traceback
@@ -1581,10 +1582,9 @@ class FindExtensionReads(object):
 
 		# 4. 并行执行（与 jellyfish 版本完全一致）
 		thread_num = self.roundInput.elongation.base.thread
-		parallel_cmd = f"parallel --will-cite -j {thread_num} bash {script_path} :::: {parts_list_file}"
 
 		try:
-			subprocess.run(parallel_cmd, shell=True, check=True)
+			run_parallel("rg-count", script_path, parts_list_file, thread_num)
 		except subprocess.CalledProcessError as e:
 			if getattr(self, "strict_tools", False):
 				raise
@@ -1682,17 +1682,19 @@ class FindExtensionReads(object):
 		
 		# Step 1: 第一阶段粗筛提取
 		print(f"[{platform.upper()}] Step 1: 粗筛提取...")
+		compressed = any(str(part).endswith(".gz") for part in parts)
 		stage1_script = os.path.join(output_dir, f"{platform}_stage1.sh")
 		with open(stage1_script, 'w') as f:
 			f.write("#!/bin/bash\n")
 			f.write("set -e\n")
-			f.write("PART_FILE=\"$1\"\n")
+			f.write('PART_FILE="${@: -1}"\n')
 			f.write(f"KMER_FILE=\"{kmer_file}\"\n")
 			f.write(f"OUTPUT_DIR=\"{stage1_dir}\"\n")
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
+			f.write('if [ "$#" -eq 2 ]; then PART_FILE="$1/$BASENAME.raw"; fi\n')
 			f.write("RG_OUT=\"$OUTPUT_DIR/${BASENAME}.rough.fa\"\n")
 			f.write("TOP1_OUT=\"$OUTPUT_DIR/${BASENAME}.top1.fa\"\n")
-			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=self.strict_tools))
+			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=self.strict_tools or compressed))
 		os.chmod(stage1_script, 0o755)
 		
 		parts_file = os.path.join(output_dir, f"{platform}_parts.txt")
@@ -1700,11 +1702,15 @@ class FindExtensionReads(object):
 			for part in parts:
 				f.write(f"{part}\n")
 		
-		parallel_cmd = f"parallel --will-cite -j {thread_num} bash {stage1_script} :::: {parts_file}"
+		from tempfile import TemporaryDirectory
 		start_time = time.time()
 		try:
-			subprocess.run(parallel_cmd, shell=True, check=True)
+			with TemporaryDirectory(dir=output_dir, prefix=".rough-inputs-") as private:
+				batched = self.strict_tools and batched_rough_inputs(platform, parts, kmer_file, private)
+				run_parallel("rg-rough", stage1_script, parts_file, thread_num, private=private if batched else None)
 		except subprocess.CalledProcessError as e:
+			if compressed and not self.strict_tools:
+				raise RoughScanError("Compressed rough-scan source could not be read") from e
 			if getattr(self, "strict_tools", False):
 				raise
 			print(f"[{platform.upper()}] Warning: 第一阶段提取出错: {e}")
@@ -1771,9 +1777,8 @@ class FindExtensionReads(object):
 			for part in valid_stage1_files:
 				f.write(f"{part}\n")
 		
-		parallel_cmd_2 = f"parallel --will-cite -j {thread_num} bash {stage2_script} :::: {stage1_list_file}"
 		try:
-			subprocess.run(parallel_cmd_2, shell=True, check=True)
+			run_parallel("rg-fine", stage2_script, stage1_list_file, thread_num)
 		except subprocess.CalledProcessError as e:
 			if getattr(self, "strict_tools", False):
 				raise
@@ -2090,7 +2095,7 @@ class FindExtensionReads(object):
 			return selected_output
 			
 		except Exception as e:
-			if getattr(self, "strict_tools", False):
+			if self.strict_tools or isinstance(e, (BrokerUnavailableError, RoughScanError)):
 				raise
 			print(f"kmer过滤过程中发生错误: {e}")
 			import traceback

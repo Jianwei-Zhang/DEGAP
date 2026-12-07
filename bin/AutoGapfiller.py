@@ -217,7 +217,8 @@ class AutoGapfiller:
 
         # Step 3.2: Execute gap filling jobs
         print(f"\n[Step 3.2] Executing gap filling jobs...")
-        executor = JobExecutor(self.output_dir, workers=self.args.work)
+        executor = JobExecutor(self.output_dir, workers=self.args.work,
+                               total_cpu=int(self.args.thread or 20) * self.args.work)
         result = executor.execute_jobs()
 
         step_end = datetime.now()

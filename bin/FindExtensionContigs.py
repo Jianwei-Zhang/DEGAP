@@ -14,9 +14,24 @@ import tempfile
 import time
 from pathlib import Path
 from ExtensionConsensus import anchored_consensus
+from ResourceLeaseClient import BrokerClient, BrokerUnavailableError, request, round_threads
+import shlex
 
 class HifiasmExecutionError(RuntimeError):
 	"""A tool error must never become a normal exhausted-family result."""
+
+
+def hifiasm_peak_bytes(inputs):
+	"""Admission estimate, not an RSS measurement. Include both mixed-mode inputs."""
+	import gzip
+	size = 0
+	for path in inputs:
+		if str(path).endswith('.gz'):
+			with gzip.open(path, 'rb') as stream:
+				size += sum(len(block) for block in iter(lambda: stream.read(1 << 20), b''))
+		else:
+			size += os.stat(path).st_size
+	return max((16 << 30) + 12 * size, (6 << 30) + 32 * size)
 
 
 class FindExtensionContigs(object):
@@ -606,14 +621,23 @@ class FindExtensionContigs(object):
 			# 运行 minimap2 all-vs-all 比对
 			# 使用 -N 1 参数：每个query只保留最优比对，大幅减少PAF文件大小
 			paf_output = self.extensionReads.roundInput.elongation.roundDir+'/all_vs_all.paf'
-			thread_num = self.extensionReads.roundInput.elongation.base.thread
+			thread_num = round_threads(self.extensionReads.roundInput.elongation.base.thread)
 			
 			minimap2_cmd = f"minimap2 -x {minimap2_preset} -N 1 -t {thread_num} {filtered_reads_file} {filtered_reads_file} > {paf_output}"
 			
 			print(f"Running minimap2 all-vs-all with -N 1: {minimap2_cmd}")
 			
 			try:
-				result = subprocess.run(minimap2_cmd, shell=True, capture_output=True, text=True)
+				client = BrokerClient.from_env()
+				if client:
+					with open(paf_output, 'wb') as paf:
+						code, _ = client.run_supervised(lambda cpu: ['minimap2', '-x', minimap2_preset,
+							'-N', '1', '-t', str(cpu), filtered_reads_file, filtered_reads_file],
+							req_dict=request('overlap-mapping', paf_output, thread_num,
+								(2 << 30) + 8 * os.stat(filtered_reads_file).st_size), stdout=paf)
+					result = subprocess.CompletedProcess(minimap2_cmd, code, stderr='see native stderr')
+				else:
+					result = subprocess.run(minimap2_cmd, shell=True, capture_output=True, text=True)
 				if result.returncode != 0:
 					print(f"Warning: minimap2 failed: {result.stderr}")
 					raise Exception("minimap2 all-vs-all failed")
@@ -728,7 +752,7 @@ class FindExtensionContigs(object):
 					pass
 				
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if self.strict_tools or isinstance(e, BrokerUnavailableError):
 					raise
 				print(f"Error during minimap2 all-vs-all: {e}")
 				print("Falling back to original MUMmer-based pairwise comparison...")
@@ -1027,7 +1051,11 @@ class FindExtensionContigs(object):
 		hifiasmID=self.hifiasmDir+"/PotentialExtensionContig.asm"
 		self.hifiasmResult=hifiasmID+".p_ctg.fa"
 		# Build hifiasm command based on data type
-		threads = self.extensionReads.roundInput.elongation.base.thread
+		# Real assembler decisions under a different -t need a paired biological
+		# qualification. Scans may lend CPUs without changing this native recipe.
+		elastic = os.environ.get('DEGAP_ELASTIC_HIFIASM') == '1'
+		logical_threads = int(self.extensionReads.roundInput.elongation.base.thread)
+		threads = round_threads(logical_threads) if elastic else logical_threads
 
 		# Convert extension reads FASTA to FASTQ for hifiasm
 		reads_file = self.prepareHifiasmReads()
@@ -1044,28 +1072,18 @@ class FindExtensionContigs(object):
 			return
 
 		assembly_mode = self._assembly_mode()
+		inputs = [str(reads_file)]
+		mode_flags = []
 		if assembly_mode == 'mixed':
-			# Mixed mode: HiFi + Ultra-long ONT
-			# Prepare ONT extension reads FASTQ
-			ont_extension_fastq = self.prepareONTHifiasmReads()
-
-			if ont_extension_fastq and os.path.exists(ont_extension_fastq):
-				self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} --ul {ont_extension_fastq} {reads_file}"
-				print(f"Using Mixed mode for hifiasm assembly with filtered reads:")
-				print(f"  HiFi extension reads: {reads_file}")
-				print(f"  ONT extension reads: {ont_extension_fastq}")
-			else:
-				print("Warning: ONT extension reads not available, falling back to HiFi-only mode")
-				self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} {reads_file}"
-				print("Using HiFi-only mode for hifiasm assembly")
+			ont = self.prepareONTHifiasmReads()
+			if ont and os.path.exists(ont):
+				mode_flags = ['--ul']
+				inputs.insert(0, str(ont))
 		elif assembly_mode == 'ont':
-			# ONT mode: use --ont parameter
-			self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} --ont {reads_file}"
-			print("Using ONT mode for hifiasm assembly")
-		else:
-			# HiFi mode: default mode for HiFi reads
-			self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} {reads_file}"
-			print("Using HiFi mode for hifiasm assembly")
+			mode_flags = ['--ont']
+		def command(cpu):
+			return ['hifiasm', '-i', '-n', '1', '-o', hifiasmID, '-t', str(cpu), *mode_flags, *inputs]
+		self.hifiasmCommand = shlex.join(command(threads))
 		if os.path.exists(self.hifiasmResult)!=True or os.path.getsize(self.hifiasmResult)==0:
 			print(f"Executing hifiasm command: {self.hifiasmCommand}")
 
@@ -1076,8 +1094,8 @@ class FindExtensionContigs(object):
 			print(f"Expected result file: {self.hifiasmResult}")
 
 			# Check input files
-			command_parts = self.hifiasmCommand.split()
-			input_files = [part for part in command_parts if part.endswith(('.fq', '.fastq', '.fq.gz', '.fastq.gz', '.fa', '.fasta'))]
+			client = BrokerClient.from_env()
+			input_files = inputs
 			has_empty_files = False
 			for input_file in input_files:
 				if os.path.exists(input_file):
@@ -1107,8 +1125,8 @@ class FindExtensionContigs(object):
 					print(f"hifiasm found at: {hifiasm_path}")
 
 					# Get hifiasm version and check compatibility
-					version_check = subprocess.run("hifiasm --version", shell=True, capture_output=True, text=True)
-					if version_check.returncode == 0:
+					version_check = None if client else subprocess.run("hifiasm --version", shell=True, capture_output=True, text=True)
+					if version_check and version_check.returncode == 0:
 						version_output = version_check.stdout.strip()
 						print(f"hifiasm version: {version_output}")
 
@@ -1177,14 +1195,21 @@ class FindExtensionContigs(object):
 				start_time = time.time()
 
 				# Execute with timeout and resource limits (reduced to 1 hour)
-				result = subprocess.run(
-					self.hifiasmCommand,
-					shell=True,
-					capture_output=True,
-					text=True,
-					timeout=3600,  # 1 hour timeout (reduced from 2 hours)
-					preexec_fn=set_limits
-				)
+				if client:
+					peak = hifiasm_peak_bytes(inputs)
+					with tempfile.TemporaryFile(mode='w+') as out, tempfile.TemporaryFile(mode='w+') as err:
+						req = request('hifiasm', self.hifiasmDir, threads, peak)
+						if not elastic:
+							req['min_cpu'] = threads
+						code, grant = client.run_supervised(command, req_dict=req,
+							stdout=out, stderr=err, timeout=3600)
+						self.hifiasmCommand = shlex.join(command(grant['cpu']))
+						out.seek(0); err.seek(0)
+						result = subprocess.CompletedProcess(self.hifiasmCommand, code, out.read(), err.read())
+				else:
+					result = subprocess.run(self.hifiasmCommand, shell=True, capture_output=True, text=True,
+						timeout=3600, preexec_fn=set_limits)
+
 				# Persist stdout/stderr
 				try:
 					with open(os.path.join(self.hifiasmDir, 'hifiasm.stdout.log'), 'w') as so:
@@ -1303,7 +1328,7 @@ class FindExtensionContigs(object):
 				except Exception:
 					pass
 
-			except HifiasmExecutionError:
+			except (HifiasmExecutionError, BrokerUnavailableError):
 				raise
 			except Exception as e:
 				if getattr(self, "strict_tools", False):

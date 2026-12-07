@@ -1,5 +1,12 @@
 """Checked legacy-tool execution for the extension-family adapters only."""
 import os
+import gzip
+import hashlib
+import json
+import re
+import time
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 import shlex
 import subprocess
@@ -32,6 +39,13 @@ def drop_file_cache(path, *, min_bytes=_FADVISE_MIN_BYTES):
 
 def _stream_file_nocache(path, *, chunk_bytes=_STREAM_CHUNK_BYTES, evict_bytes=_FADVISE_WINDOW_BYTES):
     """Stream a file to stdout while rolling-evicting clean read cache."""
+    if str(path).endswith('.gz'):
+        if os.path.getsize(path) == 0:
+            raise EOFError('Empty file is not a gzip stream')
+        with gzip.open(path, 'rb') as source:
+            for block in iter(lambda: source.read(chunk_bytes), b''):
+                sys.stdout.buffer.write(block)
+        return 0
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError as exc:
@@ -84,7 +98,46 @@ def _stream_part_command():
     return f'{py} {helper} stream-part "$PART_FILE"'
 
 
+def run_parallel(stage, script, manifest, threads, *, private=None):
+    from ResourceLeaseClient import BrokerClient, request, round_threads
+    client = BrokerClient.from_env()
+    threads = round_threads(threads)
+    def argv(cpu):
+        print(f"[grant] {stage}: parallel -j {cpu} manifest={manifest}", flush=True)
+        return ['parallel', '--will-cite', '-j', str(cpu), 'bash', str(script),
+                *([str(private)] if private else []), '::::', str(manifest)]
+    if client is None:
+        subprocess.run(argv(threads), check=True)
+    else:
+        with open(manifest) as paths:
+            readers = min(threads, sum(1 for _ in paths))
+        # One streaming Python/rg/awk pipeline per admitted shard, not one
+        # genome-sized allocation. No scheduler or memory-per-core assumption.
+        peak = (64 + 128 * readers) << 20
+        code, _ = client.run_supervised(argv, req_dict=request(stage, manifest, threads, peak))
+        if code:
+            raise subprocess.CalledProcessError(code, stage)
+
+
 def shell_command(command, strict=False):
+    # Bind mapper threads at launch, not in the sealed logical BAM command.
+    match = re.match(r"^minimap2 -t (\d+)\b", command)
+    if match:
+        from ResourceLeaseClient import BrokerClient, request, round_threads
+        threads = round_threads(int(match[1]))
+        client = BrokerClient.from_env()
+        def bound(cpu):
+            print(f"[grant] minimap2 -t {cpu}", flush=True)
+            return command[:match.start(1)] + str(cpu) + command[match.end(1):]
+        if client:
+            reference = shlex.split(command.split(' | ', 1)[0])[-2]
+            peak = (2 << 30) + 8 * os.stat(reference).st_size
+            code, _ = client.run_supervised(lambda cpu: ['bash', '-o', 'pipefail', '-c', bound(cpu)],
+                req_dict=request('minimap2', command.split('>')[-1].strip(), threads, peak))
+            if code and strict:
+                raise subprocess.CalledProcessError(code, command)
+            return code
+        command = bound(threads)
     if strict:
         # A successful samtools/redirect must not hide failed minimap2 upstream.
         return subprocess.run(["bash", "-o", "pipefail", "-c", command], check=True).returncode
@@ -234,7 +287,199 @@ def mapped_bam(command, bam_path, inputs):
     return 0
 
 
+class RoughScanError(IOError):
+    """An unreadable source is not a valid no-hit result, even in legacy mode."""
+
+
+def _manifest(parts):
+    rows = []
+    for name in parts:
+        path = Path(name).resolve(strict=True)
+        st = path.stat()
+        rows.append((Path(name).name, str(path), st.st_dev, st.st_ino, st.st_size,
+                     st.st_mtime_ns, st.st_ctime_ns))
+    return rows
+
+
+class _RoughRouter:
+    """Aho-Corasick over literal, case-sensitive DNA bytes; output bits are requests.
+
+    Failure transitions include suffix outputs (including overlapping words).
+    No Python regex alternation / per-request search on chromosome-sized pools.
+    """
+    alphabet = b'ACGTNacgtn'
+    width = len(alphabet) + 1  # every other byte resets to root
+    symbols = bytes.maketrans(alphabet, bytes(range(len(alphabet))))
+
+    def __init__(self, words):
+        from array import array
+        from collections import deque
+        width = self.width
+        empty = array('I', [0]) * width
+        edges = array('I', empty)
+        hits = [0]
+        for owner, patterns in enumerate(words):
+            for pattern in patterns:
+                state = 0
+                for symbol in pattern.translate(self.symbols):
+                    edge = state * width + symbol
+                    if not edges[edge]:
+                        edges[edge] = len(hits)
+                        edges.extend(empty)
+                        hits.append(0)
+                    state = edges[edge]
+                hits[state] |= 1 << owner
+        fail = array('I', [0]) * len(hits)
+        queue = deque(state for state in edges[:width] if state)
+        while queue:
+            state = queue.popleft()
+            for symbol in range(width - 1):
+                edge = state * width + symbol
+                child = edges[edge]
+                back = edges[fail[state] * width + symbol]
+                if child:
+                    fail[child] = back
+                    hits[child] |= hits[back]
+                    queue.append(child)
+                else:
+                    edges[edge] = back
+        self.edges, self.hits = edges, hits
+        self.encode = bytes(self.alphabet.index(c) if c in self.alphabet else width-1 for c in range(256))
+        self.all = (1 << len(words)) - 1
+
+    def owners(self, text):
+        state = result = 0
+        edges, hits, width = self.edges, self.hits, self.width
+        for symbol in text.translate(self.encode):
+            state = edges[state * width + symbol]
+            result |= hits[state]
+            if result == self.all:
+                break
+        return result
+
+
+def _rough_wave(manifest, requests):
+    """Only route canonical records. rg still decides rough hits and longest ties."""
+    words = []
+    for req in requests:
+        data = Path(req['patterns']).read_bytes()
+        if hashlib.sha256(data).hexdigest() != req['pattern_sha256']:
+            raise RoughScanError('Rough patterns changed before dispatch')
+        words.append(data.splitlines())
+    if any(not pats or any(not re.fullmatch(b'[ACGTNacgtn]+', p) for p in pats) for pats in words):
+        return False
+    # Bound automaton scratch before allocation. Oversized waves use rg.
+    if sum(map(len, {p for pats in words for p in pats})) > 1_000_000:
+        return False
+    router = _RoughRouter(words)
+    for basename, path, *_ in manifest:
+        with ExitStack() as stack:
+            buffers = [stack.enter_context((Path(req['private']) / (basename+'.raw')).open('wb')) for req in requests]
+            opener = gzip.open if basename.endswith('.gz') else open
+            if opener is gzip.open and os.path.getsize(path) == 0:
+                raise EOFError('Empty file is not a gzip stream')
+            source = stack.enter_context(opener(path, 'rb'))
+            # An unterminated/malformed line must not allocate a whole shard.
+            # Oversized intact records take the original reader, never a prefix.
+            for header in iter(lambda: source.readline(64 << 10), b''):
+                seq = source.readline(4 << 20)
+                # Header hits have line-context semantics, potentially reaching
+                # back into a previous record. Do not approximate this case.
+                if (not re.fullmatch(rb'>[!-~][ -~]*\n', header) or router.owners(header) or
+                        not re.fullmatch(rb'[A-Za-z]+\n', seq)):
+                    return False
+                owners = router.owners(seq)
+                while owners:
+                    bit = owners & -owners
+                    out = buffers[bit.bit_length()-1]
+                    out.write(header)
+                    out.write(seq)
+                    owners ^= bit
+        if not basename.endswith('.gz'):
+            drop_file_cache(path)
+    return True
+
+
+def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
+    """Cross-exec rendezvous scoped to one parent pool and exact ordered manifest.
+
+    A leader holds a per-wave flock until every private spool is closed. If it
+    dies, waiters acquire that lock but see no completion, never partial hits.
+    No family, broker or platform lock is held during the disk pass.
+    """
+    import fcntl
+    root = os.environ.get('DEGAP_SCAN_RUNTIME')
+    if not root or os.environ.get('RIPGREP_CONFIG_PATH') or os.environ.get('DEGAP_DISABLE_BATCH_SCAN'):
+        return False
+    manifest = _manifest(parts)
+    if len({row[0] for row in manifest}) != len(manifest):
+        return False
+    key = hashlib.sha256(json.dumps([platform, manifest]).encode()).hexdigest()
+    queue = Path(root) / key
+    queue.mkdir(exist_ok=True)
+    if Path(patterns).stat().st_size > 1 << 20:
+        return False
+    pattern_hash = hashlib.sha256(Path(patterns).read_bytes()).hexdigest()
+    req = dict(patterns=os.path.abspath(patterns), private=os.path.abspath(private),
+               pattern_sha256=pattern_hash)
+    with ExitStack() as stack:
+        with (queue/'lock').open('a') as mutex:
+            fcntl.flock(mutex, fcntl.LOCK_EX)
+            pointer = queue/'open'
+            now = time.monotonic()
+            wave = Path(pointer.read_text()) if pointer.exists() else None
+            leader = wave is None or now >= float((wave/'deadline').read_text())
+            if leader:
+                wave = Path(tempfile.mkdtemp(dir=queue))
+                deadline = now + window
+                (wave/'deadline').write_text(str(deadline))
+            gate = stack.enter_context((wave/'owner').open('a'))
+            if leader:
+                fcntl.flock(gate, fcntl.LOCK_EX)
+                pointer.write_text(str(wave))
+            with (wave/'requests').open('a') as out:
+                out.write(json.dumps(req)+'\n')
+        if leader:
+            time.sleep(max(0, deadline-time.monotonic()))
+            with (queue/'lock').open('a') as mutex:
+                fcntl.flock(mutex, fcntl.LOCK_EX)
+                if pointer.exists() and pointer.read_text() == str(wave):
+                    pointer.unlink()
+                requests = [json.loads(line) for line in (wave/'requests').read_text().splitlines()]
+            success = False
+            if len(requests) > 1:
+                from ResourceLeaseClient import BrokerClient, request
+                client = BrokerClient.from_env()
+                if client is None:
+                    success = _rough_wave(manifest, requests)
+                else:
+                    (wave/'manifest').write_text(json.dumps(manifest))
+                    code, _ = client.run_supervised([sys.executable, __file__, 'route-wave', str(wave)],
+                        req_dict=request('rg-route', wave.name, 1))
+                    if code:
+                        raise RoughScanError('Shared rough-scan process failed')
+                    success = json.loads((wave/'routed').read_text())
+            if _manifest(parts) != manifest:
+                raise IOError('Prepared read manifest changed during rough scan')
+            (wave/'result').write_text(json.dumps(success))
+        else:
+            fcntl.flock(gate, fcntl.LOCK_SH)
+        if not (wave/'result').exists():
+            raise IOError('Rough scan leader failed; private buffers are not complete')
+        if not leader and _manifest(parts) != manifest:
+            raise RoughScanError('Prepared read manifest changed while waiting')
+        if hashlib.sha256(Path(patterns).read_bytes()).hexdigest() != pattern_hash:
+            raise RoughScanError('Rough patterns changed while waiting')
+        return json.loads((wave/'result').read_text())
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "stream-part":
         raise SystemExit(_stream_file_nocache(sys.argv[2]))
-    raise SystemExit("Usage: FamilyTools.py stream-part <path>")
+    if len(sys.argv) == 3 and sys.argv[1] == 'route-wave':
+        wave = Path(sys.argv[2])
+        requests = [json.loads(row) for row in (wave/'requests').read_text().splitlines()]
+        routed = _rough_wave(json.loads((wave/'manifest').read_text()), requests)
+        (wave/'routed').write_text(json.dumps(routed))
+        raise SystemExit(0)
+    raise SystemExit("Usage: FamilyTools.py (stream-part|route-wave) <path>")

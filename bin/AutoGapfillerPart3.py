@@ -672,7 +672,7 @@ class GapFillingAnalyzer:
 class JobExecutor:
     """执行 gap filling 任务的并行管理器"""
 
-    def __init__(self, output_dir, workers=4):
+    def __init__(self, output_dir, workers=4, total_cpu=None):
         """
         初始化任务执行器
 
@@ -682,6 +682,7 @@ class JobExecutor:
         """
         self.main_output_dir = Path(output_dir)
         self.gap_filling_dir = self.main_output_dir / "03.gap_filling"
+        self.total_cpu = total_cpu
         self.workers = workers
 
         # 读取 job 配置
@@ -819,6 +820,22 @@ class JobExecutor:
                 print(f"  Removed right job from job list")
                 break
 
+    def _worker_env(self):
+        env = os.environ.copy()
+        if getattr(self, 'runtime_dir', None):
+            if self.workers > 1:
+                env['DEGAP_SCAN_RUNTIME'] = self.runtime_dir
+            if self.total_cpu:
+                env['DEGAP_GAP_BUDGET'] = str(Path(self.runtime_dir) / 'budget')
+        return env
+
+    def _publish_remaining(self, remaining):
+        if self.total_cpu:
+            path = Path(self.runtime_dir) / 'budget'
+            pending = path.with_suffix('.next')
+            pending.write_text(f'{self.total_cpu} {self.workers} {remaining}')
+            os.replace(pending, path)
+
     def _run_single_job(self, job_info):
         """
         执行单个 gapfiller 任务
@@ -845,6 +862,7 @@ class JobExecutor:
             result = subprocess.run(
                 ['bash', str(run_script)],
                 cwd=str(job_dir),
+                env=self._worker_env(),
                 capture_output=True,
                 text=True,
                 timeout=None  # 不设置超时
@@ -1045,7 +1063,9 @@ class JobExecutor:
             jobs_by_gap[gap_key][direction] = job_info
 
         # 使用 ProcessPoolExecutor 并行执行
-        with ProcessPoolExecutor(max_workers=self.workers) as executor:
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(prefix='degap-gaps-') as self.runtime_dir, ProcessPoolExecutor(max_workers=self.workers) as executor:
+            self._publish_remaining(len(jobs_by_gap))
             # 跟踪每个 gap 的状态
             gap_status = {}  # gap_key -> {'left_done': bool, 'left_success': bool}
 
@@ -1173,6 +1193,7 @@ class JobExecutor:
                                 right_future = executor.submit(self._run_single_job, right_job_info)
                                 active_futures[right_future] = right_job_info
 
+                    self._publish_remaining(len(active_futures))
                     # 只处理一个完成的任务后就跳出，重新检查 active_futures
                     break
 
@@ -1306,7 +1327,7 @@ Note: This script requires preprocessing and gap detection to be completed first
         print("\n" + "="*60)
         print("STEP 2: Executing gap filling jobs")
         print("="*60)
-        executor = JobExecutor(args.output, workers=args.work)
+        executor = JobExecutor(args.output, workers=args.work, total_cpu=int(args.thread or 20) * args.work)
         exec_result = executor.execute_jobs()
 
         # Final summary
