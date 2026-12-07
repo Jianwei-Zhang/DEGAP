@@ -570,8 +570,86 @@ class SubtractionTests(unittest.TestCase):
 
         # Restoring stat and mutating the depth-filtered source must also fail closed on resume.
         stat_path.write_text(saved_stat)
-        filtered.write_text(">r1\nTTTT\n>r2\n" + "A" * 500 + "\n")
+        filtered.write_text("".join([">r1\nTTTT\n>r2\n", "A" * 500, "\n"]))
         with self.assertRaisesRegex(ValueError, "missing or changed"):
             ReadsPreprocessor(out_dir, filterDepthHifi=3.0).process(
                 hifi_reads=[str(raw)], routing={"kmer_filter": False}
             )
+
+    @unittest.skipUnless(shutil.which("seqkit"), "requires seqkit")
+    def test_pre_subtracted_external_manifest_preserves_parent_stats_and_polishing_in_children(self):
+        import runpy
+        import AutoGapfillerPart1
+        import AutoGapfillerPart3
+        import DirectBridge
+        import GapFiller
+
+        # Produce a real pre-subtracted residual pool + read-subtraction.json where the longest
+        # read (10,000 bp) is subtracted and only shorter reads remain in filtered_hifi.fa.
+        parent = self.root / "full_parent_b1.fa"
+        parent.write_text(">drop_long\n" + "A" * 10000 + "\n>keep_short\n" + "C" * 400 + "\n")
+        paf_file = self.root / "b1.paf"
+        paf_file.write_text(self.row("drop_long", lo=400000, tp="P"))
+        sub_dir = self.root / "pre_sub"
+        with self.mapper(1, paf_path=paf_file):
+            filtered = Path(sub.run(parent, self.baseline, "hifi", sub_dir, mode="auto"))
+        manifest = sub_dir / "read-subtraction.json"
+        self.assertTrue(manifest.is_file())
+
+        work = self.root / "cgat_pre_sub_run"
+        pre = AutoGapfillerPart1.ReadsPreprocessor(work)
+        pre.process(
+            prepared_hifi_fasta=str(filtered),
+            prepared_hifi_manifest=str(manifest),
+            routing={"kmer_filter": False, "read_subtraction": "off", "baseline": str(self.baseline)},
+        )
+        stat_path = pre.output_dir / "HiFi.reads.stat"
+        orig_stat = stat_path.read_text()
+        self.assertIn("MaxLength\t10000", orig_stat)
+
+        # AutoGapfillerPart2 + AutoGapfillerPart3 must pass pools=[filtered] and polishing_pools=[full_parent].
+        import AutoGapfillerPart2
+        gap_genome = self.root / "gap_genome_b1.fa"
+        gap_genome.write_text(">chr1\n" + "A" * 500 + "N" * 50 + "C" * 500 + "\n")
+        AutoGapfillerPart2.GapDetector(str(gap_genome), str(work)).detect()
+        mgr = AutoGapfillerPart3.JobManager(
+            work,
+            degap_params={
+                "hifi": [str(filtered)],
+                "kmer_filter": False,
+                "read_subtraction": "off",
+                "thread": 1,
+                "edge": 500,
+                "MaximumExtensionLength": 5000,
+                "MaximumExtensionRound": 1,
+            },
+        )
+        captured = {}
+        def fake_batch_read_plan(*args, **kwargs):
+            captured.update(kwargs)
+        with patch.object(DirectBridge, "batch_read_plan", side_effect=fake_batch_read_plan):
+            mgr.setup_jobs()
+        self.assertEqual(len(captured.get("pools") or ()), 1)
+        self.assertEqual(Path(captured["pools"][0][1]).resolve(), filtered.resolve())
+        self.assertEqual(Path(captured["polishing_pools"][0][1]).resolve(), parent.resolve())
+
+        # Child DEGAP.py (no --prepared-* args) must inherit full parent stats and NEVER clobber symlinked stat!
+        job_dir = Path(mgr.job_dirs[0]["job_dir"])
+        child_argv = [
+            "DEGAP.py", "--mode", "gapfiller", "--hifi", str(filtered),
+            "--seqleft", str(job_dir / "seqleft.fasta"),
+            "--seqright", str(job_dir / "seqright.fasta"),
+            "--no-kmer-filter", "--read-subtraction", "off",
+            "--MaximumExtensionRound", "0", "--remove", "3", "-t", "1", "-o", str(job_dir),
+        ]
+        with patch.object(sys, "argv", child_argv), patch.object(GapFiller, "GapFiller", autospec=True):
+            runpy.run_path(str(Path(sub.__file__).with_name("DEGAP.py")))
+        self.assertEqual(stat_path.read_text(), orig_stat)
+
+        # Resume must still succeed cleanly after child ran!
+        resumed = AutoGapfillerPart1.ReadsPreprocessor(work).process(
+            prepared_hifi_fasta=str(filtered),
+            prepared_hifi_manifest=str(manifest),
+            routing={"kmer_filter": False, "read_subtraction": "off", "baseline": str(self.baseline)},
+        )
+        self.assertTrue(resumed["skipped"])
