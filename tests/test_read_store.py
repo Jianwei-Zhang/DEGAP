@@ -139,3 +139,58 @@ class ReadStoreTests(unittest.TestCase):
                 self.assertFalse(list(root.glob("*_reads_part")))
         self.assertEqual(outputs[0], outputs[1])
         self.assertEqual(outputs[0][0]["total_reads"], 8)
+
+    def test_bare_cr_rejected_explicitly(self):
+        self.fa.write_bytes(b">a\rAC\r>b\rGT\r")
+        with self.assertRaisesRegex(ValueError, "Bare carriage return"):
+            FaiReadStore(self.fa, directory=self.index)
+        with self.assertRaisesRegex(ValueError, "Bare carriage return"):
+            list(iter_fasta_range(self.fa, 0, self.fa.stat().st_size))
+        self.fa.write_bytes(b">a\nAC\rGT\n")
+        with self.assertRaisesRegex(ValueError, "Bare carriage return"):
+            FaiReadStore(self.fa, directory=self.index)
+        with self.assertRaisesRegex(ValueError, "Bare carriage return"):
+            list(iter_fasta_range(self.fa, 0, self.fa.stat().st_size))
+
+    def test_in_place_same_size_restored_mtime_and_symlink_repoint_fail_closed(self):
+        self.fa.write_bytes(b">a\nAC\n>b\nGT\n")
+        with FaiReadStore(self.fa, directory=self.index) as store:
+            self.assertEqual(str(store["a"].seq), "AC")  # cached
+            stamp = self.fa.stat()
+            self.fa.write_bytes(b">a\nTT\n>b\nAA\n")
+            os.utime(self.fa, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            with self.assertRaises(ValueError):
+                store["a"]  # cached lookup must fail closed
+            with self.assertRaises(ValueError):
+                store["b"]  # uncached lookup must fail closed
+            with self.assertRaises(ValueError):
+                store.record_length("a")
+        # Symlink repointing must also fail via lstat fence.
+        other = self.root / "other.fa"
+        other.write_bytes(b">a\nGG\n>b\nCC\n")
+        link = self.root / "alias.fa"
+        link.symlink_to(self.fa)
+        with FaiReadStore(link, directory=self.index) as store:
+            self.assertEqual(str(store["a"].seq), "TT")
+            link.unlink()
+            link.symlink_to(other)
+            with self.assertRaises(ValueError):
+                store["a"]
+
+    def test_forged_fai_over_irregular_wrapping_rejected(self):
+        self.fa.write_bytes(b">a\nAAA\nC\nGGG\nT\n")
+        fai = Path(str(self.fa) + ".fai")
+        # Forged 2-base/3-byte FAI matches first/last record boundaries but violates interior 3/1/3/1 wrapping.
+        fai.write_text("a\t8\t3\t2\t3\n")
+        with self.assertRaisesRegex(ValueError, "line geometry"):
+            FaiReadStore(self.fa)
+        # Without the forged FAI, irregular wrapping falls back to exact per-record spans and publishes no FAI.
+        fai.unlink()
+        with FaiReadStore(self.fa, directory=self.index) as store:
+            self.assertEqual(str(store["a"].seq), "AAACGGGT")
+        self.assertFalse((self.index / "library.fa.fai").exists())
+        # Forged 1-line FAI claiming 7 bases over embedded newline is also rejected.
+        self.fa.write_bytes(b">a\nAAA\nGGG\n")
+        fai.write_text("a\t7\t3\t7\t8\n")
+        with self.assertRaisesRegex(ValueError, "sequence content"):
+            FaiReadStore(self.fa)

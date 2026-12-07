@@ -26,7 +26,7 @@ from GapFillDefaults import add_options, resolve_defaults
 def generate_stats_with_seqkit(input_file, output_file):
 	try:
 		# 直接调用 seqkit（不检查是否安装，不做本地检测）
-		cmd = ['seqkit', 'stats', input_file, '-T']  # TSV 输出：file\tformat\ttype\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len
+		cmd = ['seqkit', 'stats', str(input_file), '-T']  # TSV 输出：file\tformat\ttype\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len
 		result = subprocess.run(cmd, capture_output=True, text=True, check=True)
 		lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
 		if len(lines) < 2:
@@ -735,7 +735,7 @@ else:
 # Resolve each platform independently: stats belong to the parent, offsets and
 # rough-scan shards belong to the effective pool. Never rewrite a prepared alias.
 from GapFillDefaults import use_kmers
-from ReadStore import open_store
+from ReadStore import fasta_stats, open_store, read_stats_file, stats_match_parent
 from ReadSubtraction import route
 from AutoGapfillerPart1 import ReadsPreprocessor
 
@@ -743,14 +743,25 @@ routing['baseline'] = routing.get('tandem_baseline') or routing.get('genome') or
 platforms = ('hifi', 'ont') if data_type == 'mixed' else (data_type,)
 parents = {'hifi': final_hifi_fa, 'ont': final_ont_fa or final_hifi_fa}
 stats, policy, handles, paths, effective = {}, {}, {}, {}, {}
+prepared_dir = Path(out).absolute() / 'processed_reads'
 for kind in platforms:
     label = 'HiFi' if kind == 'hifi' else 'ONT'
     parent = parents[kind]
     stats_parent = external.get(kind, {}).get('parent_fasta', parent)
     stat = Path(out)/(label+'.reads.stat')
-    if not stat.is_file() or not stat.stat().st_size:
+    stats_index_dir = (
+        prepared_dir
+        if Path(stats_parent).absolute().parent == prepared_dir and not prepared_dir.is_symlink()
+        else None
+    )
+    expected_stats = fasta_stats(stats_parent, directory=stats_index_dir)
+    loaded_stats = read_stats_file(stat) if stat.is_file() and stat.stat().st_size else None
+    if not stats_match_parent(loaded_stats, expected_stats):
         generate_stats_with_seqkit(stats_parent, stat)
-    stats[kind] = dict(line.rstrip().split('\t') for line in stat.read_text().splitlines() if line)
+        loaded_stats = read_stats_file(stat)
+        if not stats_match_parent(loaded_stats, expected_stats):
+            raise ValueError(f"Generated {label} statistics mismatch full parent library")
+    stats[kind] = loaded_stats
     pool = str(route(routing, parent, kind, out, int(float(stats[kind]['SeedLength']))))
     effective[kind] = pool
     original_reads_info['working_'+kind] = pool

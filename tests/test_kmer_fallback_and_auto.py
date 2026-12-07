@@ -100,3 +100,61 @@ class AdaptiveTests(unittest.TestCase):
             self.assertEqual(
                 options, vars(p.parse_args([v for pair in format_options(options) for v in pair]))
             )
+
+    def test_missing_bound_working_pool_raises_instead_of_parent_fallback(self):
+        f = self.finder
+        processed = self.root / "processed_reads"
+        processed.mkdir()
+        (processed / "hifi_reads.fa").write_text(">h\nACGT\n")
+        (processed / "ont_reads.fa").write_text(">o\nACGT\n")
+        f.roundInput.elongation.base.out = str(self.root)
+        f.roundInput.elongation.base.reads_info = {
+            "working_hifi": str(self.root / "read-subtraction/hifi/filtered_hifi.fa"),
+            "working_ont": str(self.root / "read-subtraction/ont/filtered_ont.fa"),
+        }
+        for platform in ("hifi", "ont"):
+            with self.subTest(platform=platform):
+                with self.assertRaises(FileNotFoundError):
+                    f._get_reads_path(platform)
+                with self.assertRaises(FileNotFoundError):
+                    f._candidate_pool(None, platform)
+
+    def test_tool_io_errors_propagate_outside_family_mode(self):
+        f = self.finder
+        f.strict_tools = False
+        f.roundInput.elongation.base.edge = 20
+        f.roundInput.elongation.base.kmer_filter = False
+        f.roundInput.elongation.base.out = str(self.root)
+        f.roundInput.elongation.base.reads_info = {
+            "working_hifi": str(self.full),
+            "working_ont": str(self.full),
+        }
+        bam = self.root / "aln.bam"
+        bam.write_bytes(b"")
+        f.potentialExtensionReadsAln = str(bam)
+
+        # Direct fine-filter probe: samFilter OSError must NOT become 0 outside family mode.
+        for platform in ("hifi", "ont"):
+            with patch.object(f, "samFilter", side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    f._test_params_quick(str(bam), platform, 0, 500, 10)
+            with patch.object(f, "samFilter", side_effect=subprocess.CalledProcessError(1, "samtools")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    f._test_params_quick(str(bam), platform, 0, 500, 10)
+
+        # minimumExtensionReads: extensionFinder OSError must propagate outside family mode.
+        with (
+            patch.object(f, "samFilter", return_value=["r1"]),
+            patch.object(f, "extensionFinder", side_effect=OSError("bam read error")),
+        ):
+            (self.root / "hifi.minimumThresholdReads.left.bam").write_bytes(b"")
+            with self.assertRaises(OSError):
+                f.minimumExtensionReads()
+
+        # processONTExtensionReads: binary-search samFilter OSError must propagate outside family mode.
+        with (
+            patch.object(f, "_single_process_minimap2", return_value=(str(bam), "cmd", "ok")),
+            patch.object(f, "samFilter", side_effect=[["r1"], OSError("ont filter io error")]),
+        ):
+            with self.assertRaises(OSError):
+                f.processONTExtensionReads()

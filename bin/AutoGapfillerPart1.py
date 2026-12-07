@@ -114,9 +114,37 @@ class ReadsPreprocessor:
             if 'parts' in info:
                 ExternalReads.bind(self.output_dir / f'{kind}_reads_part', info['parts'])
         if config is not None:
+            from ReadStore import fasta_stats, read_stats_file, stats_match_parent
+            from ReadSubtraction import verify_parts
             for kind, parent in prepared.items():
+                label = 'HiFi' if kind == 'hifi' else 'ONT'
+                stats_parent = external.get(kind, {}).get('parent_fasta', parent)
+                saved_stats = config.get(kind + '_stats')
+                stats_file = self.output_dir / f"{label}.reads.stat"
+                if saved_stats or routing.get('read_subtraction', 'off') != 'off' or stats_file.exists():
+                    expected = fasta_stats(stats_parent, directory=self._parent_stats_index_dir(stats_parent))
+                    if not stats_match_parent(saved_stats, expected):
+                        raise ValueError(f"Saved {label} statistics mismatch full parent library")
+                    if stats_file.exists() and not stats_match_parent(read_stats_file(stats_file), expected):
+                        raise ValueError(f"Saved {label}.reads.stat mismatches full parent library")
                 if routing.get('read_subtraction','off') != 'off':
-                    route(routing, parent, kind, self.output_dir, config[kind+'_stats']['SeedLength'])
+                    pool = Path(route(routing, parent, kind, self.output_dir, config[kind+'_stats']['SeedLength']))
+                else:
+                    pool = Path(config.get(kind + '_fasta') or parent)
+                recorded_parts = config.get(kind + '_reads_part')
+                parts_required = bool(recorded_parts) or (
+                    'routing' in input_contract
+                    and pool.is_file()
+                    and pool.stat().st_size > 0
+                    and use_kmers(routing, pool)
+                )
+                if parts_required:
+                    parts_dir = Path(recorded_parts) if recorded_parts else (self.output_dir / f"{kind}_reads_part")
+                    shards = sorted(parts_dir.glob('*.fa*')) if parts_dir.is_dir() else []
+                    if not shards or any(not shard.is_file() or shard.stat().st_size <= 0 for shard in shards):
+                        raise ValueError(f"Missing or empty required {kind} reads parts: {parts_dir}")
+                    if routing.get('read_subtraction') == 'auto':
+                        verify_parts(pool, parts_dir)
             print(f"Using verified preprocessing: {config_file}")
             return {
                 'data_type': config.get('data_type'),
@@ -190,6 +218,13 @@ class ReadsPreprocessor:
         if os.environ.get('DEGAP_LEGACY_INDEX_DB')=='1' or (self.output_dir/(label.lower()+'_reads.idx')).exists():
             open_store(fasta_file, self.output_dir, label.lower()).close()
 
+    def _parent_stats_index_dir(self, fasta_file):
+        fasta = Path(fasta_file).absolute()
+        processed = self.processed_dir.absolute()
+        if fasta.parent == processed and not processed.is_symlink():
+            return processed
+        return None
+
     def _generate_stats(self, fasta_file, label):
         """
         生成reads统计信息
@@ -201,12 +236,18 @@ class ReadsPreprocessor:
         Returns:
             dict: 统计信息字典
         """
+        from ReadStore import fasta_stats, stats_match_parent
+
         stats_file = self.output_dir / f"{label}.reads.stat"
+        expected = fasta_stats(fasta_file, directory=self._parent_stats_index_dir(fasta_file))
         
-        # 检查是否已存在
+        # 检查是否已存在且与完整母库一致
         if stats_file.exists() and stats_file.stat().st_size > 0:
-            print(f"  ✓ {label} statistics file already exists: {stats_file}")
-            return self._read_stats_file(stats_file)
+            existing = self._read_stats_file(stats_file)
+            if stats_match_parent(existing, expected):
+                print(f"  ✓ {label} statistics file already exists: {stats_file}")
+                return existing
+            print(f"  ⚠ Existing {label} statistics file mismatches parent library; recomputing: {stats_file}")
         
         print(f"  Generating {label} statistics with seqkit stats...")
         
@@ -247,6 +288,9 @@ class ReadsPreprocessor:
                 'SeedLength': seed_len
             }
             
+            if not stats_match_parent(stats, expected):
+                raise ValueError(f"Computed {label} statistics mismatch full parent library")
+
             # 保存统计文件
             self._write_stats_file(stats_file, stats)
             

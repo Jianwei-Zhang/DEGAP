@@ -1,9 +1,9 @@
 """Experimental whole-library routing; shadow never changes the evidence pool."""
 
+from array import array
 from bisect import bisect_left
 from collections import Counter
 from contextlib import ExitStack
-from itertools import groupby
 import gzip
 import json
 import math
@@ -20,6 +20,33 @@ from ReadStore import FaiReadStore, iter_fasta_range
 
 SCHEMA = "degap.read-subtraction.v1"
 BIN = 10_000
+EXPECTED_TAG_TYPES = {"tp": "A", "s1": "i", "s2": "i", "dv": "f", "cm": "i", "rl": "i"}
+_MAX_SAFE_S1 = (1 << 62) - 1
+_PRIM_OK = 0
+_PRIM_CLIPPED = 1
+_PRIM_INDEL = 2
+_PRIM_MAPQ = 3
+_PRIM_CHAIN = 4
+_PRIM_DIVERGENCE = 5
+_PRIM_CHR_END = 6
+_PRIM_GAP = 7
+_PRIM_DEPTH = 8
+_PRIM_REASONS = (
+    "interior",
+    "clipped",
+    "indel",
+    "mapq",
+    "chain_competition",
+    "divergence",
+    "chromosome_end",
+    "gap",
+    "depth",
+)
+_FLAG_SEEN = 1
+_FLAG_BAD_COORD = 2
+_FLAG_SPLIT_OR_AMBIG = 4
+_FLAG_BAD_TAG = 8
+_FLAG_SEC_BAD_S1 = 16
 
 
 def targets(path):
@@ -53,17 +80,83 @@ def targets(path):
     return lengths, gaps
 
 
+def _is_exact_int(value):
+    return type(value) is int
+
+
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _tag_type_ok(r, key):
+    tag_types = r.get("tag_types")
+    if tag_types is None:
+        return True
+    return key not in tag_types or tag_types[key] == EXPECTED_TAG_TYPES[key]
+
+
+def _record_tp(r):
+    if not _tag_type_ok(r, "tp"):
+        return None
+    tp = r["tags"].get("tp")
+    return tp if isinstance(tp, str) and tp in ("P", "S") else None
+
+
+def _record_tags_valid(r):
+    if r.get("tag_invalid"):
+        return False
+    tags = r["tags"]
+    for key in ("tp", "s1", "s2", "dv", "cm", "rl"):
+        if key in tags and not _tag_type_ok(r, key):
+            return False
+    for key in ("cm", "rl"):
+        if key in tags and (not _is_exact_int(tags[key]) or tags[key] < 0):
+            return False
+    return True
+
+
 def paf(path):
     with open(path) as stream:
         for line in stream:
-            f = line.rstrip().split("\t")
+            if not line.strip():
+                continue
+            f = line.rstrip("\r\n").split("\t")
+            if len(f) < 12:
+                raise ValueError("Truncated PAF line")
             q, ql, qs, qe, strand, t, tl, ts, te, _, _, mq = f[:12]
             tags = {}
+            tag_types = {}
+            tag_invalid = False
             for tag in f[12:]:
-                k, typ, v = tag.split(":", 2)
+                parts = tag.split(":", 2)
+                if len(parts) != 3:
+                    tag_invalid = True
+                    continue
+                k, typ, v = parts
                 if k in tags:
                     raise ValueError("Duplicate PAF tag: " + k)
-                tags[k] = int(v) if typ == "i" else float(v) if typ == "f" else v
+                tag_types[k] = typ
+                if typ == "i":
+                    try:
+                        tags[k] = int(v)
+                    except ValueError:
+                        tags[k] = v
+                        tag_invalid = True
+                elif typ == "f":
+                    try:
+                        tags[k] = float(v)
+                    except ValueError:
+                        tags[k] = v
+                        tag_invalid = True
+                elif typ == "A":
+                    tags[k] = v
+                    if len(v) != 1:
+                        tag_invalid = True
+                elif typ in ("Z", "H", "B"):
+                    tags[k] = v
+                else:
+                    tags[k] = v
+                    tag_invalid = True
             yield dict(
                 q=q,
                 ql=int(ql),
@@ -76,6 +169,8 @@ def paf(path):
                 te=int(te),
                 mq=int(mq),
                 tags=tags,
+                tag_types=tag_types,
+                tag_invalid=tag_invalid,
             )
 
 
@@ -104,20 +199,20 @@ def _weighted_median(histogram):
     return 0.0
 
 
-def context(baseline, alignments):
-    lengths, gaps = targets(baseline)
+def context(baseline, alignments, *, baseline_targets=None):
+    lengths, gaps = baseline_targets if baseline_targets is not None else targets(baseline)
     bins = {t: [0] * ((n + BIN - 1) // BIN) for t, n in lengths.items()}
     dvs = Counter()
     for r in paf(alignments):
         if not _valid(r, lengths):
             raise ValueError("Invalid alignment coordinates/target: " + r["q"])
-        if r["tags"].get("tp") != "P":
+        if _record_tp(r) != "P":
             continue
         t, lo, hi = r["t"], r["ts"], r["te"]
         for i in range(lo // BIN, (hi - 1) // BIN + 1):
             bins[t][i] += min(hi, (i + 1) * BIN) - max(lo, i * BIN)
         dv = r["tags"].get("dv")
-        if dv is not None and 0 <= dv <= 1:
+        if _tag_type_ok(r, "dv") and _is_finite_number(dv) and 0 <= dv <= 1:
             dvs[dv] += 1
     for t, depths in bins.items():
         for i, n in enumerate(depths):
@@ -173,6 +268,152 @@ def thresholds(platform, ctx, seed_len, edge, min_gap_dist, motif, tel_n=100, te
     )
 
 
+def _eval_primary_code(r, n, ctx, limits):
+    tag = r["tags"]
+    aligned = r["qe"] - r["qs"]
+    t, lo, hi = r["t"], r["ts"], r["te"]
+    if aligned / n < limits["coverage"] or max(r["qs"], n - r["qe"]) > limits["clip"]:
+        return _PRIM_CLIPPED
+    if abs(aligned - (hi - lo)) > limits["indel"]:
+        return _PRIM_INDEL
+    if not limits["mapq"] <= r["mq"] < 255:
+        return _PRIM_MAPQ
+    s1, s2 = tag.get("s1"), tag.get("s2")
+    if (
+        not (_is_exact_int(s1) and _is_exact_int(s2))
+        or s1 <= 0
+        or s1 > _MAX_SAFE_S1
+        or not 0 <= s2 <= limits["score_ratio"] * s1
+    ):
+        return _PRIM_CHAIN
+    dv = tag.get("dv")
+    if not (_is_finite_number(dv) and 0 <= dv <= limits["divergence"]):
+        return _PRIM_DIVERGENCE
+    dist = max(limits["min_distance"], limits["seed_len"] + limits["edge"] + 50000 + n)
+    if min(lo, r["tl"] - hi) < dist:
+        return _PRIM_CHR_END
+    gaps = ctx["gaps"][t]
+    i = bisect_left(gaps, (hi + dist,))
+    if i and gaps[i - 1][1] > lo - dist:
+        return _PRIM_GAP
+    if any(ctx["protected"][t][lo // BIN : (hi - 1) // BIN + 1]):
+        return _PRIM_DEPTH
+    return _PRIM_OK
+
+
+def _has_telomere_motif(seq, limits):
+    if not limits["motif"]:
+        return False
+    from TelSeekerPart1 import (
+        _strand_patterns,
+        _exact_units,
+        _one_mismatch_units,
+        classify_read_by_terminal_telomere,
+    )
+
+    motif = limits["motif"].upper()
+    if classify_read_by_terminal_telomere(seq, motif, limits["tel_n"], limits["tel_r"], limits["tel_mm"])[
+        "passed"
+    ]:
+        return True
+    # An interstitial tract may contain either orientation or imperfect units.
+    # Retain even a pair of units separated by one damaged unit.
+    upper = seq.upper()
+    matcher = _one_mismatch_units if limits["tel_mm"] else _exact_units
+    for patterns in _strand_patterns(motif):
+        previous = -len(seq) - len(motif) - 1
+        for hit in matcher(patterns, len(motif)).finditer(upper):
+            if hit.start() - previous <= len(motif):
+                return True
+            previous = hit.end()
+    return False
+
+
+class PAFAccumulator:
+    """Bounded O(1)-per-read streaming state for arbitrary/interleaved PAF ordering."""
+
+    def __init__(self, read_lengths, ctx, limits):
+        n = len(read_lengths)
+        self._ordinal = {key: i for i, key in enumerate(read_lengths)}
+        self._lengths = array("Q", read_lengths.values())
+        self._ctx = ctx
+        self._limits = limits
+        self._prim_count = bytearray(n)
+        self._sec_count = bytearray(n)
+        self._flags = bytearray(n)
+        self._prim_fail = bytearray(n)
+        self._prim_s1 = array("q", [-1]) * n
+        self._max_sec_s1 = array("q", [-1]) * n
+
+    def add(self, r):
+        idx = self._ordinal.get(r["q"])
+        if idx is None:
+            raise ValueError("PAF query missing from parent library: " + r["q"])
+        self._flags[idx] |= _FLAG_SEEN
+        n = self._lengths[idx]
+        if r["ql"] != n or not _valid(r, self._ctx["lengths"]):
+            self._flags[idx] |= _FLAG_BAD_COORD
+            return
+        if "SA" in r["tags"]:
+            self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+        tp = _record_tp(r)
+        if tp is None:
+            self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+        if not _record_tags_valid(r):
+            self._flags[idx] |= _FLAG_BAD_TAG
+        if tp == "P":
+            if self._prim_count[idx] == 0:
+                self._prim_count[idx] = 1
+                self._prim_fail[idx] = _eval_primary_code(r, n, self._ctx, self._limits)
+                s1 = r["tags"].get("s1")
+                if _is_exact_int(s1) and 0 < s1 <= _MAX_SAFE_S1:
+                    self._prim_s1[idx] = s1
+            else:
+                self._prim_count[idx] = 2
+                self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+        elif tp == "S":
+            if self._sec_count[idx] <= self._limits["max_secondaries"]:
+                self._sec_count[idx] += 1
+            if self._sec_count[idx] > self._limits["max_secondaries"]:
+                self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+            if "dv" in r["tags"] and not _is_finite_number(r["tags"]["dv"]):
+                self._flags[idx] |= _FLAG_BAD_TAG
+            s_s1 = r["tags"].get("s1")
+            if not _is_exact_int(s_s1) or not 0 <= s_s1 <= _MAX_SAFE_S1:
+                self._flags[idx] |= _FLAG_SEC_BAD_S1
+            elif s_s1 > self._max_sec_s1[idx]:
+                self._max_sec_s1[idx] = s_s1
+
+    def verdict(self, key_or_idx, seq):
+        idx = self._ordinal[key_or_idx] if isinstance(key_or_idx, str) else key_or_idx
+        flags = self._flags[idx]
+        if not (flags & _FLAG_SEEN):
+            return False, "unmapped"
+        if flags & _FLAG_BAD_COORD:
+            return False, "length_or_coordinates"
+        if (
+            (flags & _FLAG_SPLIT_OR_AMBIG)
+            or self._prim_count[idx] != 1
+            or self._sec_count[idx] > self._limits["max_secondaries"]
+        ):
+            return False, "split_or_ambiguous"
+        if flags & _FLAG_BAD_TAG:
+            return False, "invalid_tags"
+        pf = self._prim_fail[idx]
+        if 1 <= pf <= _PRIM_CHAIN:
+            return False, _PRIM_REASONS[pf]
+        if (flags & _FLAG_SEC_BAD_S1) or (
+            self._sec_count[idx] > 0
+            and self._max_sec_s1[idx] >= self._limits["score_ratio"] * self._prim_s1[idx]
+        ):
+            return False, "chain_competition"
+        if pf != _PRIM_OK:
+            return False, _PRIM_REASONS[pf]
+        if _has_telomere_motif(seq, self._limits):
+            return False, "telomere_motif"
+        return True, "interior"
+
+
 def is_safely_interior_explained(read_id, seq, records, ctx, limits, index_parts=1):
     """Return (decision, first failed predicate). Unavailable evidence never votes yes."""
     if index_parts != 1:
@@ -182,63 +423,111 @@ def is_safely_interior_explained(read_id, seq, records, ctx, limits, index_parts
     n = len(seq)
     if any(r["q"] != read_id or r["ql"] != n or not _valid(r, ctx["lengths"]) for r in records):
         return False, "length_or_coordinates"
-    prim = [r for r in records if r["tags"].get("tp") == "P"]
-    sec = [r for r in records if r["tags"].get("tp") == "S"]
+    prim = [r for r in records if _record_tp(r) == "P"]
+    sec = [r for r in records if _record_tp(r) == "S"]
     if (
         len(prim) != 1
-        or len(sec) > 5
+        or len(sec) > limits["max_secondaries"]
         or len(records) != 1 + len(sec)
         or any("SA" in r["tags"] for r in records)
     ):
         return False, "split_or_ambiguous"
-    r = prim[0]
-    tag = r["tags"]
-    aligned = r["qe"] - r["qs"]
-    t, lo, hi = r["t"], r["ts"], r["te"]
-    if aligned / n < limits["coverage"] or max(r["qs"], n - r["qe"]) > limits["clip"]:
-        return False, "clipped"
-    if abs(aligned - (hi - lo)) > limits["indel"]:
-        return False, "indel"
-    if not limits["mapq"] <= r["mq"] < 255:
-        return False, "mapq"
-    s1, s2 = tag.get("s1", 0), tag.get("s2", -1)
-    if s1 <= 0 or not 0 <= s2 <= 0.8 * s1 or any(not 0 <= s["tags"].get("s1", -1) < 0.8 * s1 for s in sec):
+    if any(not _record_tags_valid(r) for r in records) or any(
+        "dv" in s["tags"] and not _is_finite_number(s["tags"]["dv"]) for s in sec
+    ):
+        return False, "invalid_tags"
+    pf = _eval_primary_code(prim[0], n, ctx, limits)
+    if 1 <= pf <= _PRIM_CHAIN:
+        return False, _PRIM_REASONS[pf]
+    s1 = prim[0]["tags"]["s1"]
+    if any(
+        not _is_exact_int(s["tags"].get("s1")) or not 0 <= s["tags"]["s1"] < limits["score_ratio"] * s1
+        for s in sec
+    ):
         return False, "chain_competition"
-    if not 0 <= tag.get("dv", -1) <= limits["divergence"]:
-        return False, "divergence"
-    dist = max(limits["min_distance"], limits["seed_len"] + limits["edge"] + 50000 + n)
-    if min(lo, r["tl"] - hi) < dist:
-        return False, "chromosome_end"
-    gaps = ctx["gaps"][t]
-    i = bisect_left(gaps, (hi + dist,))
-    if i and gaps[i - 1][1] > lo - dist:
-        return False, "gap"
-    if any(ctx["protected"][t][lo // BIN : (hi - 1) // BIN + 1]):
-        return False, "depth"
-    if limits["motif"]:
-        from TelSeekerPart1 import (
-            _strand_patterns,
-            _exact_units,
-            _one_mismatch_units,
-            classify_read_by_terminal_telomere,
-        )
-
-        motif = limits["motif"].upper()
-        if classify_read_by_terminal_telomere(seq, motif, limits["tel_n"], limits["tel_r"], limits["tel_mm"])[
-            "passed"
-        ]:
-            return False, "telomere_motif"
-        # An interstitial tract may contain either orientation or imperfect units.
-        # Retain even a pair of units separated by one damaged unit.
-        upper = seq.upper()
-        matcher = _one_mismatch_units if limits["tel_mm"] else _exact_units
-        for patterns in _strand_patterns(motif):
-            previous = -len(seq) - len(motif) - 1
-            for hit in matcher(patterns, len(motif)).finditer(upper):
-                if hit.start() - previous <= len(motif):
-                    return False, "telomere_motif"
-                previous = hit.end()
+    if pf != _PRIM_OK:
+        return False, _PRIM_REASONS[pf]
+    if _has_telomere_motif(seq, limits):
+        return False, "telomere_motif"
     return True, "interior"
+
+
+def _verify_single_part_diagnostics(stderr_text, expected_seqs, expected_bp):
+    """Verify minimap2 stderr proves exactly one complete index covering the full baseline."""
+    load_lines = 0
+    load_seqs = []
+    stat_header_lines = 0
+    stat_seqs = []
+    stat_length_lines = 0
+    stat_bp = []
+    idx_gen_collected = 0
+    idx_gen_sorted = 0
+    mid_occ_lines = 0
+    contradictory = False
+
+    for raw in stderr_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if re.search(r"\bloaded/built\b.*\bindex\b|\bindex\s+for\s+\d+\s+target\s+sequence", line, re.I):
+            load_lines += 1
+            m = re.search(r"\bfor\s+(\d+)\s+target\s+sequence", line, re.I)
+            if m:
+                load_seqs.append(int(m.group(1)))
+            else:
+                contradictory = True
+            continue
+        if re.search(r"\[M::mm_idx_gen\b", line):
+            if "collected minimizers" in line:
+                idx_gen_collected += 1
+            elif "sorted minimizers" in line:
+                idx_gen_sorted += 1
+            continue
+        if re.search(r"\[M::mm_mapopt_update\b", line) and "mid_occ" in line:
+            mid_occ_lines += 1
+            continue
+        if "mm_idx_stat" in line:
+            m_hdr = re.search(r"\bkmer\s+size:\s*\d+.*?#seq:\s*(\d+)\b", line)
+            m_len = re.search(r"\btotal\s+length:\s*(\d+)\b", line)
+            if m_hdr and not m_len:
+                stat_header_lines += 1
+                stat_seqs.append(int(m_hdr.group(1)))
+            elif m_len and not m_hdr:
+                stat_length_lines += 1
+                stat_bp.append(int(m_len.group(1)))
+            elif m_hdr and m_len:
+                stat_header_lines += 1
+                stat_seqs.append(int(m_hdr.group(1)))
+                stat_length_lines += 1
+                stat_bp.append(int(m_len.group(1)))
+            else:
+                contradictory = True
+
+    observed_parts = max(
+        load_lines,
+        stat_header_lines,
+        stat_length_lines,
+        idx_gen_collected,
+        idx_gen_sorted,
+        mid_occ_lines,
+    )
+    single_part_ok = (
+        not contradictory
+        and observed_parts == 1
+        and load_lines == 1
+        and load_seqs == [expected_seqs]
+        and stat_header_lines == 1
+        and stat_seqs == [expected_seqs]
+        and stat_length_lines == 1
+        and stat_bp == [expected_bp]
+        and idx_gen_collected <= 1
+        and idx_gen_sorted <= 1
+        and mid_occ_lines <= 1
+    )
+    if single_part_ok:
+        return True, 1, None
+    reason = "multipart_index_detected" if observed_parts != 1 else "index_inventory_mismatch"
+    return False, observed_parts, reason
 
 
 def artifact(path, final=None):
@@ -343,41 +632,44 @@ def run(
             str(parent),
         ]
         alignments = tmp / "whole.paf"
+        baseline_lengths, baseline_gaps = targets(baseline)
         with alignments.open("wb") as out, (tmp / "mapper.log").open("w+b") as log:
             subprocess.run(argv, stdout=out, stderr=log, check=True)
             log.seek(0)
-            lines = log.read().decode()
-        parts = max(
-            len(re.findall(r"loaded/built the index for \d+ target sequence", lines)),
-            len(re.findall(r"^\[M::mm_idx_stat[^\]]*\] kmer size:", lines, re.M)),
+            lines = log.read().decode("utf-8", errors="replace")
+        single_part_ok, parts, fail_closed_reason = _verify_single_part_diagnostics(
+            lines, len(baseline_lengths), sum(baseline_lengths.values())
         )
-        # Per-part alignments have no global uniqueness evidence. Do not even
-        # parse them as a depth profile (or assume grouping by parent order).
+        # Per-part or unverified-inventory alignments have no global uniqueness
+        # evidence. Do not parse them as a depth profile or authorize subtraction.
         ctx = (
-            context(baseline, alignments)
-            if parts == 1
+            context(baseline, alignments, baseline_targets=(baseline_lengths, baseline_gaps))
+            if single_part_ok
             else dict(summary={}, dv_summary={"count": 0}, ont_dv=0.025)
         )
         lim = thresholds(platform, ctx, seed_len, edge, min_gap_dist, motif, tel_n, tel_r, tel_mm)
-        groups = groupby(paf(alignments), lambda r: r["q"]) if parts == 1 else iter(())
-        group = next(groups, None)
         reasons = Counter()
         total = total_bp = sub = sub_bp = 0
         output = publish / ("filtered_" + platform + ".fa")
         audit = publish / "subtracted_ids.txt.gz"
         with ExitStack() as stack:
             store = stack.enter_context(FaiReadStore(parent, directory=tmp))
+            accumulator = None
+            if single_part_ok:
+                read_lengths = {key: row[3] for key, row in store._rows.items()}
+                accumulator = PAFAccumulator(read_lengths, ctx, lim)
+                for rec in paf(alignments):
+                    accumulator.add(rec)
             dest = stack.enter_context(output.open("w")) if mode == "auto" else None
             audit_stream = stack.enter_context(audit.open("wb"))
             ids = stack.enter_context(gzip.GzipFile(filename="", fileobj=audit_stream, mode="wb", mtime=0))
             for key, desc, seq in iter_fasta_range(parent, 0, parent.stat().st_size):
                 if len(seq) != store.record_length(key):
                     raise ValueError("Parent index length mismatch: " + key)
-                records = []
-                if group and group[0] == key:
-                    records = list(group[1])
-                    group = next(groups, None)
-                yes, why = is_safely_interior_explained(key, seq, records, ctx, lim, parts)
+                if single_part_ok:
+                    yes, why = accumulator.verdict(key, seq)
+                else:
+                    yes, why = False, fail_closed_reason
                 total += 1
                 total_bp += len(seq)
                 if yes:
@@ -388,8 +680,8 @@ def run(
                     reasons[why] += 1
                     if dest:
                         dest.write(">" + desc + "\n" + seq + "\n")
-            if group or total != len(store):
-                raise ValueError("PAF not grouped in parent order or inconsistent library")
+            if total != len(store):
+                raise ValueError("Inconsistent parent library size during subtraction")
         if mode == "auto":
             with FaiReadStore(output, directory=publish):
                 pass
@@ -418,7 +710,7 @@ def run(
             baseline_fasta=baseline_info,
             minimap2=dict(path=mapper, version=version, argv=argv, sha256=content_hash(mapper)),
             index_parts=parts,
-            fail_closed_reason=None if parts == 1 else "multipart_index_detected",
+            fail_closed_reason=fail_closed_reason,
             thresholds=lim,
             depth_summary=ctx["summary"],
             dv_summary=ctx["dv_summary"],

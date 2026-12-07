@@ -97,6 +97,33 @@ class RetentionTests(unittest.TestCase):
                 pipeline.args = SimpleNamespace(**args, setup_only=setup, remove=level)
                 self.assertEqual(pipeline._build_degap_params()["remove"], level if setup else max(level, 2))
 
+    def test_read_subtraction_retention_levels(self):
+        for level in (1, 2, 3):
+            with self.subTest(level=level):
+                root, job, pre = self.fixture()
+                outside = root.parent / 'external_sub'
+                outside.mkdir(exist_ok=True)
+                ext_keep = outside / 'keep.paf'
+                ext_keep.write_text('external')
+                for kind in ('hifi', 'ont'):
+                    sub_dir = pre / 'read-subtraction' / kind
+                    sub_dir.mkdir(parents=True)
+                    (sub_dir / f'filtered_{kind}.fa').write_text('>r\nACGT\n')
+                    (sub_dir / f'filtered_{kind}.fa.fai').write_text('r\t4\t3\t4\t5\n')
+                    (sub_dir / 'whole.paf').write_text('paf\n')
+                    (sub_dir / 'read-subtraction.json').write_text('{"schema":"degap.read-subtraction.v1"}\n')
+                    (sub_dir / 'subtracted_ids.txt.gz').write_bytes(b'gz')
+                    (sub_dir / 'ext_link').symlink_to(outside)
+                clean_auto(root, level)
+                for kind in ('hifi', 'ont'):
+                    sub_dir = pre / 'read-subtraction' / kind
+                    self.assertEqual((sub_dir / f'filtered_{kind}.fa').exists(), level != 1)
+                    self.assertEqual((sub_dir / f'filtered_{kind}.fa.fai').exists(), level != 1)
+                    self.assertEqual((sub_dir / 'whole.paf').exists(), level == 3)
+                    self.assertTrue((sub_dir / 'read-subtraction.json').is_file())
+                    self.assertTrue((sub_dir / 'subtracted_ids.txt.gz').is_file())
+                self.assertEqual(ext_keep.read_text(), 'external')
+
 
 class TelSeekerRetentionTests(unittest.TestCase):
     def test_verified_publication_before_cleanup_no_external_traversal(self):

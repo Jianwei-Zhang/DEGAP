@@ -101,12 +101,28 @@ class SubtractionTests(unittest.TestCase):
         self.paf.write_text("")
         self.assertTrue(sub.context(self.baseline, self.paf)["protected"]["short"][0])
 
-    def mapper(self, parts):
+    def mapper(self, parts=1, *, stderr=None, paf_path=None):
         path = self.root / "minimap2"
+        paf_file = paf_path or self.paf
+        if stderr is None:
+            lengths, _ = sub.targets(self.baseline)
+            n_seq = len(lengths)
+            total_bp = sum(lengths.values())
+            block = (
+                f'echo "[M::main] loaded/built the index for {n_seq} target sequence(s)" >&2\n'
+                f'echo "[M::mm_idx_stat] kmer size: 19; skip: 19; is_hpc: 0; #seq: {n_seq}" >&2\n'
+                f'echo "[M::mm_idx_stat::0.001*1.00] distinct minimizers: 10 (0.00% are singletons); '
+                f'average occurrences: 1.000; average spacing: 10.000; total length: {total_bp}" >&2\n'
+            )
+            stderr_script = block * parts
+        else:
+            err_file = self.root / "fake_minimap2.stderr"
+            err_file.write_text(stderr)
+            stderr_script = f'cat "{err_file}" >&2\n'
         path.write_text(
             '#!/bin/sh\nif [ "$1" = --version ]; then echo fixture; exit 0; fi\n'
-            + 'echo "[M::main] loaded/built the index for 1 target sequence(s)" >&2\n' * parts
-            + f'cat "{self.paf}"\n'
+            + stderr_script
+            + f'cat "{paf_file}"\n'
         )
         path.chmod(0o755)
         return patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
@@ -311,4 +327,209 @@ class SubtractionTests(unittest.TestCase):
         self.assertNotIn(">inside", shard.read_text())
         shard.write_text(shard.read_text().replace("AAA", "GGG"))
         with self.assertRaisesRegex(ValueError, "parts"):
+            pre.process(prepared_hifi_fasta=self.parent, routing=opts)
+
+    def test_strict_single_part_diagnostics_and_inventory_verification(self):
+        # Synthetic two-load stderr where second omits "the" + one matching idx_stat header.
+        two_loads_no_the = (
+            "[M::main] loaded/built the index for 1 target sequence(s)\n"
+            "[M::mm_idx_stat] kmer size: 19; skip: 19; is_hpc: 0; #seq: 1\n"
+            "[M::mm_idx_stat::0.001*1.00] distinct minimizers: 10; total length: 800000\n"
+            "[M::main] loaded/built index for 1 target sequence(s)\n"
+        )
+        cases = [
+            ("two_loads_omits_the", two_loads_no_the, 2, "multipart_index_detected"),
+            (
+                "mismatched_bp",
+                "[M::main] loaded/built the index for 1 target sequence(s)\n"
+                "[M::mm_idx_stat] kmer size: 19; skip: 19; is_hpc: 0; #seq: 1\n"
+                "[M::mm_idx_stat::0.001*1.00] distinct minimizers: 10; total length: 799999\n",
+                1,
+                "index_inventory_mismatch",
+            ),
+            (
+                "mismatched_seq_count",
+                "[M::main] loaded/built the index for 2 target sequence(s)\n"
+                "[M::mm_idx_stat] kmer size: 19; skip: 19; is_hpc: 0; #seq: 2\n"
+                "[M::mm_idx_stat::0.001*1.00] distinct minimizers: 10; total length: 800000\n",
+                1,
+                "index_inventory_mismatch",
+            ),
+            (
+                "missing_idx_stat",
+                "[M::main] loaded/built the index for 1 target sequence(s)\n",
+                1,
+                "index_inventory_mismatch",
+            ),
+        ]
+        for label, stderr_text, want_parts, want_reason in cases:
+            with self.subTest(label=label):
+                dest = self.root / ("diag_" + label)
+                with self.mapper(stderr=stderr_text):
+                    out = Path(sub.run(self.parent, self.baseline, "hifi", dest, mode="auto"))
+                data = json.loads((dest / "read-subtraction.json").read_text())
+                self.assertEqual(data["index_parts"], want_parts)
+                self.assertEqual(data["fail_closed_reason"], want_reason)
+                self.assertEqual(data["counts"]["subtracted"], 0)
+                with FaiReadStore(out) as store:
+                    self.assertEqual(list(store), ["keep-z", "inside", "keep-a"])
+
+    def test_strict_paf_tag_types_and_finite_scores(self):
+        bad_rows = [
+            ("tp_wrong_type", self.row().replace("tp:A:P", "tp:Z:P")),
+            ("s1_float_type", self.row().replace("s1:i:1000", "s1:f:1000")),
+            ("s1_inf", self.row().replace("s1:i:1000", "s1:f:inf")),
+            ("s1_non_int", self.row().replace("s1:i:1000", "s1:i:1000.5")),
+            ("s2_float_type", self.row().replace("s2:i:0", "s2:f:0.0")),
+            ("dv_inf", self.row(dv="inf")),
+            ("dv_nan", self.row(dv="nan")),
+            ("dv_wrong_type", self.row().replace("dv:f:0.001", "dv:Z:0.001")),
+            ("cm_wrong_type", self.row().rstrip("\n") + "\tcm:Z:10\n"),
+            ("rl_wrong_type", self.row().rstrip("\n") + "\trl:f:10.0\n"),
+        ]
+        for label, text in bad_rows:
+            with self.subTest(label=label):
+                paf_file = self.root / f"bad_{label}.paf"
+                paf_file.write_text(text)
+                recs = list(sub.paf(paf_file))
+                self.assertFalse(self.decision(records=recs)[0])
+                dest = self.root / f"bad_run_{label}"
+                with self.mapper(1, paf_path=paf_file):
+                    sub.run(self.parent, self.baseline, "hifi", dest, mode="auto")
+                data = json.loads((dest / "read-subtraction.json").read_text())
+                self.assertEqual(data["counts"]["subtracted"], 0)
+
+    def test_arbitrary_interleaved_paf_order_and_bounded_memory_secondaries(self):
+        parent = self.root / "interleaved_parent.fa"
+        parent.write_text(
+            ">keep_a\n" + "C" * 10000 + "\n>drop_b\n" + "C" * 10000 + "\n>keep_unmapped\nACG\n"
+        )
+        a_prim = self.row("keep_a", lo=350000, tp="P")
+        a_sec = self.row("keep_a", lo=450000, tp="S").replace("s1:i:1000", "s1:i:850")
+        b_prim = self.row("drop_b", lo=400000, tp="P")
+        contiguous = self.root / "contiguous.paf"
+        contiguous.write_text(a_prim + a_sec + b_prim)
+        interleaved = self.root / "interleaved.paf"
+        interleaved.write_text(a_prim + b_prim + a_sec)
+        reversed_interleaved = self.root / "reversed_interleaved.paf"
+        reversed_interleaved.write_text(a_sec + b_prim + a_prim)
+
+        receipts = {}
+        pools = {}
+        for name, paf_file in [
+            ("contiguous", contiguous),
+            ("interleaved", interleaved),
+            ("reversed_interleaved", reversed_interleaved),
+        ]:
+            dest = self.root / ("order_" + name)
+            with self.mapper(1, paf_path=paf_file):
+                out = Path(sub.run(parent, self.baseline, "hifi", dest, mode="auto"))
+            receipts[name] = json.loads((dest / "read-subtraction.json").read_text())["counts"]
+            pools[name] = out.read_text()
+        self.assertEqual(receipts["interleaved"], receipts["contiguous"])
+        self.assertEqual(receipts["reversed_interleaved"], receipts["contiguous"])
+        self.assertEqual(pools["interleaved"], pools["contiguous"])
+        self.assertEqual(pools["reversed_interleaved"], pools["contiguous"])
+        self.assertEqual(receipts["interleaved"]["subtracted"], 1)
+        self.assertEqual(receipts["interleaved"]["retention_reasons"], {"chain_competition": 1, "unmapped": 1})
+
+        # Anomalous read with 10,000 interleaved secondary hits stays O(1) per read.
+        many_sec = self.root / "many_sec.paf"
+        low_sec = self.row("keep_a", lo=450000, tp="S").replace("s1:i:1000", "s1:i:100")
+        with many_sec.open("w") as handle:
+            handle.write(a_prim)
+            for _ in range(5000):
+                handle.write(low_sec)
+            handle.write(b_prim)
+            for _ in range(5000):
+                handle.write(low_sec)
+        ctx = sub.context(self.baseline, many_sec)
+        lim = sub.thresholds("hifi", ctx, 1000, 500, None, None)
+        acc = sub.PAFAccumulator({"keep_a": 10000, "drop_b": 10000, "keep_unmapped": 3}, ctx, lim)
+        for rec in sub.paf(many_sec):
+            acc.add(rec)
+        self.assertEqual(len(acc._sec_count), 3)
+        self.assertLessEqual(acc._sec_count[0], lim["max_secondaries"] + 1)
+        self.assertEqual(acc.verdict("keep_a", "C" * 10000), (False, "split_or_ambiguous"))
+        self.assertEqual(acc.verdict("drop_b", "C" * 10000), (True, "interior"))
+        self.assertEqual(acc.verdict("keep_unmapped", "ACG"), (False, "unmapped"))
+
+    @unittest.skipUnless(shutil.which("seqkit"), "requires seqkit")
+    def test_preseeded_bogus_stats_recomputed_and_pinned_to_full_parent(self):
+        from AutoGapfillerPart1 import ReadsPreprocessor
+
+        exp = ReadsPreprocessor(self.root / "bogus_stat")
+        (exp.output_dir / "HiFi.reads.stat").write_text("Number\t1\nTolalLenth\t2\nMaxLength\t2\nSeedLength\t1\n")
+        opts = dict(read_subtraction="auto", kmer_mode="auto", baseline=str(self.baseline))
+        with self.mapper(1):
+            result = exp.process(prepared_hifi_fasta=self.parent, routing=opts)
+        self.assertEqual(result["hifi_stats"]["MaxLength"], 10000)
+        self.assertEqual(result["hifi_stats"]["SeedLength"], 20000)
+        self.assertEqual(result["hifi_stats"]["Number"], 3)
+        receipt = json.loads((exp.output_dir / "read-subtraction/hifi/read-subtraction.json").read_text())
+        self.assertEqual(receipt["options"]["seed_len"], 20000)
+        # Tampering with saved stats after publication must fail resume.
+        (exp.output_dir / "HiFi.reads.stat").write_text("Number\t1\nTolalLenth\t2\nMaxLength\t2\nSeedLength\t1\n")
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            exp.process(prepared_hifi_fasta=self.parent, routing=opts)
+
+    @unittest.skipUnless(shutil.which("seqkit"), "requires seqkit")
+    def test_standalone_degap_recomputes_preseeded_bogus_stats(self):
+        import runpy
+        import TelSeeker
+
+        root = self.root / "degap_bogus"
+        root.mkdir()
+        (root / "ONT.reads.stat").write_text("Number\t1\nTolalLenth\t2\nMaxLength\t2\nSeedLength\t1\n")
+        argv = [
+            "DEGAP.py",
+            "--mode",
+            "telseeker",
+            "--genome",
+            str(self.baseline),
+            "--motif",
+            "TTAGGG",
+            "--target_ends",
+            "chr.R",
+            "--prepared-ont-fasta",
+            str(self.parent),
+            "--read-subtraction",
+            "auto",
+            "--kmer-mode",
+            "auto",
+            "--remove",
+            "3",
+            "-t",
+            "1",
+            "-o",
+            str(root),
+        ]
+        with (
+            self.mapper(1),
+            patch.object(sys, "argv", argv),
+            patch.object(TelSeeker.TelSeeker, "run", autospec=True) as call,
+        ):
+            runpy.run_path(str(Path(sub.__file__).with_name("DEGAP.py")))
+        runner = call.call_args.args[0]
+        self.assertEqual(runner.maxReadsLen, 10000)
+        receipt = json.loads((root / "read-subtraction/ont/read-subtraction.json").read_text())
+        self.assertEqual(receipt["options"]["seed_len"], 20000)
+
+    @unittest.skipUnless(shutil.which("seqkit"), "requires native seqkit split")
+    def test_resume_rejects_deleted_required_reads_part(self):
+        from AutoGapfillerPart1 import ReadsPreprocessor
+
+        pre = ReadsPreprocessor(self.root / "resume_parts")
+        opts = dict(
+            read_subtraction="auto", kmer_mode="auto", kmer_auto_max_gb=0, baseline=str(self.baseline)
+        )
+        with self.mapper(1):
+            pre.process(prepared_hifi_fasta=self.parent, routing=opts)
+        parts = pre.output_dir / "hifi_reads_part"
+        self.assertTrue(any(parts.glob("*.fa*")))
+        shutil.rmtree(parts)
+        with self.assertRaisesRegex(ValueError, "Missing or empty required hifi reads parts"):
+            pre.process(prepared_hifi_fasta=self.parent, routing=opts)
+        parts.mkdir()
+        with self.assertRaisesRegex(ValueError, "Missing or empty required hifi reads parts"):
             pre.process(prepared_hifi_fasta=self.parent, routing=opts)

@@ -14,6 +14,8 @@ import Bio
 from Bio import SeqIO
 from collections import defaultdict
 
+_PROPAGATED_TOOL_ERRORS = (OSError, subprocess.SubprocessError, BrokerUnavailableError, RoughScanError)
+
 # Keep the single longest FASTA record (including multi-line wrapped records)
 # in O(1) RAM without loading/sorting the entire chunk via seqkit sort.
 TOP_READ_COMMAND = (
@@ -120,7 +122,7 @@ class FindExtensionReads(object):
 				os.makedirs(self.roundInput.elongation.roundDir)
 				print(f"Created output directory: {self.roundInput.elongation.roundDir}")
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				print(f"Failed to create output directory: {e}")
 
@@ -179,7 +181,7 @@ class FindExtensionReads(object):
 					self.minimumThresholdExtensionReads = None
 					self.minimumThresholdExtensionReadsID = []
 			except Exception as e:
-				if self.strict_tools or isinstance(e, (OSError, subprocess.SubprocessError, BrokerUnavailableError, RoughScanError)):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				import traceback
 				print(f"Error during initialization: {e}")
@@ -245,7 +247,7 @@ class FindExtensionReads(object):
 						print(f"Info: No extension reads found even after binary search relaxation. This is normal for some gaps.")
 					
 				except Exception as e:
-					if getattr(self, "strict_tools", False):
+					if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 						raise
 					import traceback
 					print(f"Error in binary search extension reads: {e}")
@@ -438,7 +440,7 @@ class FindExtensionReads(object):
 					self.ont_extensionReadsNum = 0
 					
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				print(f"Error in ONT binary search: {e}")
 				import traceback
@@ -446,7 +448,7 @@ class FindExtensionReads(object):
 				self.ont_extensionReadsNum = 0
 
 		except Exception as e:
-			if self.strict_tools or isinstance(e, (OSError, subprocess.SubprocessError, BrokerUnavailableError, RoughScanError)):
+			if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 				raise
 			print(f"Error processing ONT extension reads: {e}")
 			import traceback
@@ -559,7 +561,7 @@ class FindExtensionReads(object):
 			return len(ext_reads) if ext_reads else 0
 			
 		except Exception as e:
-			if getattr(self, "strict_tools", False):
+			if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 				raise
 			print(f"[_test_params_quick] Error: {e}")
 			return 0
@@ -755,7 +757,7 @@ class FindExtensionReads(object):
 			)
 			print(f"Found {len(self.minimumThresholdExtensionReadsID)} minimum threshold extension reads")
 		except Exception as e:
-			if getattr(self, "strict_tools", False):
+			if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 				raise
 			print(f"Error finding minimum threshold extension reads: {str(e)}")
 			traceback.print_exc()
@@ -819,7 +821,7 @@ class FindExtensionReads(object):
 					print(f"[extensionFinder] Successfully loaded readsDict from FASTA file")
 				print(f"[extensionFinder] ReadsDict type: {type(readsDict).__name__}, contains {len(readsDict)} entries")
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				print(f"[extensionFinder] Error loading readsDict: {str(e)}")
 				import traceback
@@ -2223,11 +2225,12 @@ class FindExtensionReads(object):
 			# 首先尝试从 reads_info 获取 working 文件路径（如果有）
 			if hasattr(self.roundInput.elongation.base, 'reads_info'):
 				reads_info = self.roundInput.elongation.base.reads_info
-				if isinstance(reads_info, dict) and 'working_hifi' in reads_info:
+				if isinstance(reads_info, dict) and reads_info.get('working_hifi'):
 					working_hifi_path = reads_info['working_hifi']
-					if working_hifi_path and os.path.exists(working_hifi_path):
-						print(f"Using working HiFi file from reads_info: {working_hifi_path}")
-						return os.path.abspath(working_hifi_path)
+					if not os.path.isfile(working_hifi_path):
+						raise FileNotFoundError(f"Configured working HiFi reads file not found: {working_hifi_path}")
+					print(f"Using working HiFi file from reads_info: {working_hifi_path}")
+					return os.path.abspath(working_hifi_path)
 			
 			# 查找 HiFi processed 文件（后缀可能是 .fa 或 .fasta）
 			if os.path.exists(processed_reads_dir):
@@ -2278,11 +2281,12 @@ class FindExtensionReads(object):
 			# 首先尝试从 reads_info 获取 working 文件路径（如果有）
 			if hasattr(self.roundInput.elongation.base, 'reads_info'):
 				reads_info = self.roundInput.elongation.base.reads_info
-				if isinstance(reads_info, dict) and 'working_ont' in reads_info:
+				if isinstance(reads_info, dict) and reads_info.get('working_ont'):
 					working_ont_path = reads_info['working_ont']
-					if working_ont_path and os.path.exists(working_ont_path):
-						print(f"Using working ONT file from reads_info: {working_ont_path}")
-						return os.path.abspath(working_ont_path)
+					if not os.path.isfile(working_ont_path):
+						raise FileNotFoundError(f"Configured working ONT reads file not found: {working_ont_path}")
+					print(f"Using working ONT file from reads_info: {working_ont_path}")
+					return os.path.abspath(working_ont_path)
 			
 			# 查找 ONT processed 文件
 			if os.path.exists(processed_reads_dir):
