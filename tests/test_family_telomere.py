@@ -257,6 +257,29 @@ class TelomereFamilyTests(unittest.TestCase):
         fa.write_text(f">cand\n{flank}{tel_r}{flank}\n")
         self.assertIsNone(detect_assembled_terminal_telomere(fa, "R", "TTTAGGG"))
 
+        # Degenerate plant telomere (interspersed TTAGGG / TTTCGGG variants every 16 copies)
+        # accepted at physical R and L tips, rejected on wrong strand or away from tip (>200 bp)
+        deg_r = (("TTTAGGG" * 16) + "TTAGGG" + ("TTTAGGG" * 12) + "TTTCGGG") * 4
+        deg_l = (("CCCTAAA" * 16) + "CCCTAA" + ("CCCTAAA" * 12) + "CCCGAAA") * 4
+        fa.write_text(f">cand\n{flank}{deg_r}\n")
+        hit_deg_r = detect_assembled_terminal_telomere(fa, "R", "TTTAGGG")
+        self.assertIsNotNone(hit_deg_r)
+        self.assertGreaterEqual(hit_deg_r["canonical_motif_bp"], 500)
+        self.assertGreaterEqual(hit_deg_r["motif_density"], 0.60)
+
+        fa.write_text(f">cand\n{deg_l}{flank}\n")
+        hit_deg_l = detect_assembled_terminal_telomere(fa, "L", "TTTAGGG")
+        self.assertIsNotNone(hit_deg_l)
+        self.assertGreaterEqual(hit_deg_l["canonical_motif_bp"], 500)
+
+        # Wrong strand degenerate rejected
+        fa.write_text(f">cand\n{flank}{deg_l}\n")
+        self.assertIsNone(detect_assembled_terminal_telomere(fa, "R", "TTTAGGG"))
+
+        # Degenerate subtelomeric ITS >200 bp inside the 2000 bp window rejected
+        fa.write_text(f">cand\n{flank}{deg_r}{'ACGT' * 100}\n")
+        self.assertIsNone(detect_assembled_terminal_telomere(fa, "R", "TTTAGGG"))
+
     def test_assembled_telomere_stops_early_and_preserves_telo_read_priority(self):
         # Case 1: _check_connection returns None, round 1 assembles >= 500 bp oriented telomere
         item = self.extender("R", rounds=3, length=10000)
