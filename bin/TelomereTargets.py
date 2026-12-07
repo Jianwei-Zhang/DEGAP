@@ -1060,8 +1060,25 @@ def _align_stages(aligner, thread_options, directory, native_ref, pool, query, o
                     lift_delta(delta, expected, query, pool, offset, window_len, ref_len)
                     if content_hash(expected) != content_hash(lifted):
                         raise ValueError('Cached lifted delta changed')
+        elif lifted.is_file() and (directory/'delta-filter.json').exists():
+            # Preserve an already-verified lifted delta so resuming a later stage
+            # (e.g. show-coords) does not bump its mtime_ns and invalidate delta-filter's receipt.
+            with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                expected = Path(tmp)/'lifted.delta'
+                lift_delta(delta, expected, query, pool, offset, window_len, ref_len)
+                if content_hash(expected) != content_hash(lifted):
+                    raise ValueError('Cached lifted delta changed')
         else:
-            lift_delta(delta, lifted, query, pool, offset, window_len, ref_len)
+            pending_lifted = lifted.with_name(lifted.name + '.pending')
+            try:
+                lift_delta(delta, pending_lifted, query, pool, offset, window_len, ref_len)
+                os.replace(pending_lifted, lifted)
+            finally:
+                if pending_lifted.exists():
+                    try:
+                        pending_lifted.unlink()
+                    except OSError:
+                        pass
         delta = lifted
     stage(directory, "delta-filter", [aligner.tools["delta-filter"],"-m",str(delta)], [delta], filtered)
     stage(directory, "coords", [aligner.tools["show-coords"],"-TrHcl",str(filtered)], [filtered], coords)

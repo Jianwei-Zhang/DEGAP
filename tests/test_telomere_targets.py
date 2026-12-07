@@ -481,6 +481,64 @@ class NativeSpeedTests(unittest.TestCase):
                 if t.extension_limit: self.assertEqual(receipt,new)
             finally:t.close()
 
+    def test_admit_alignment_resumes_interrupted_coords_with_large_lifted_delta(self):
+        """Round-3 #2: Retrying after exit 17 at show-coords preserves verified >1 MiB lifted delta."""
+        from FamilyOverlap import MummerOverlap
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / "batch"; d.mkdir()
+            ref = d / "ref.fa"; ref.write_text(">chromosome\n" + "ACGT" * 20 + "\n")
+            full_q = d / "full.fa"; full_q.write_text(">chromosome\n" + "ACGT" * 25 + "\n")
+            pool = d / "pool.fa"; pool.write_text(">q1\nACGTACGT\n")
+            fail_flag = root / "fail_coords"
+            fail_flag.touch()
+            log = root / "calls.log"
+            nucmer_sh = root / "nucmer"
+            nucmer_sh.write_text(f"""#!/usr/bin/env python3
+import sys, pathlib
+pathlib.Path("{log}").open("a").write("nucmer\\n")
+p = sys.argv[sys.argv.index("-p") + 1]
+lines = ["{ref} {pool}\\n", "NUCMER\\n", ">chromosome q1 80 8\\n"]
+lines.append("1 8 1 8 0 0 0\\n0\\n" * 70000)
+pathlib.Path(p + ".delta").write_text("".join(lines))
+"""); nucmer_sh.chmod(0o755)
+            df_sh = root / "delta-filter"
+            df_sh.write_text(f"""#!/bin/sh
+echo delta-filter >> "{log}"
+cat "$2"
+"""); df_sh.chmod(0o755)
+            sc_sh = root / "show-coords"
+            sc_sh.write_text(f"""#!/bin/sh
+echo show-coords >> "{log}"
+if [ -f "{fail_flag}" ]; then exit 17; fi
+echo coords
+"""); sc_sh.chmod(0o755)
+            aligner = MummerOverlap(d, 10, tools={
+                "nucmer": str(nucmer_sh), "delta-filter": str(df_sh), "show-coords": str(sc_sh)
+            })
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                T._admit_alignment(aligner, [], d, ref, pool, full_q, 20, 80, 100)
+            self.assertEqual(ctx.exception.returncode, 17)
+            lifted = d / "alignment.full-coordinates.delta"
+            self.assertGreater(lifted.stat().st_size, 1024 * 1024)
+            lifted_mtime_before = lifted.stat().st_mtime_ns
+            self.assertTrue((d / "nucmer.json").is_file())
+            self.assertTrue((d / "delta-filter.json").is_file())
+            self.assertFalse((d / "coords.json").exists())
+
+            # Retry after fixing show-coords: must preserve lifted delta and reuse nucmer + delta-filter!
+            fail_flag.unlink()
+            T._admit_alignment(aligner, [], d, ref, pool, full_q, 20, 80, 100)
+            self.assertEqual(lifted.stat().st_mtime_ns, lifted_mtime_before)
+            self.assertTrue((d / "coords.json").is_file())
+            self.assertEqual(log.read_text().splitlines(), ["nucmer", "delta-filter", "show-coords", "show-coords"])
+
+            # Negative control: genuinely modifying lifted delta before retry must fail closed!
+            (d / "coords.json").unlink()
+            lifted.write_bytes(lifted.read_bytes()[:-2] + b"9\n")
+            with self.assertRaisesRegex(ValueError, "Cached lifted delta changed"):
+                T._admit_alignment(aligner, [], d, ref, pool, full_q, 20, 80, 100)
+
 
 if __name__=='__main__':
     unittest.main()

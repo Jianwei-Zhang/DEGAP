@@ -110,10 +110,21 @@ class CheckedToolTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), original_bytes)
             self.assertFalse(list(root.glob("*.pending")))
 
-            # Finding #9c: opaque unstaged command is rejected BEFORE execution
-            with patch.object(FamilyTools, "shell_command", side_effect=AssertionError("must not run opaque cmd")):
-                with self.assertRaisesRegex(ValueError, "atomically staged"):
+            # Finding #9c: opaque unstaged command, compound chains, and multi-target commands are rejected BEFORE execution
+            with patch.object(FamilyTools, "shell_command", side_effect=AssertionError("must not run unsafe cmd")):
+                with self.assertRaisesRegex(ValueError, "atomic staging|atomically staged"):
                     FamilyTools.mapped_bam("opaque_tool_without_output_flag", root / "opaque.bam", [source])
+                q_ex = shlex.quote(str(existing))
+                for unsafe_cmd in (
+                    f"samtools view -bo {q_ex} in.sam && truncate -s 4 {q_ex} && false",
+                    f"samtools view -bo {q_ex} in.sam; truncate -s 4 {q_ex}",
+                    f"samtools view -bo {q_ex} in.sam || true",
+                    f"samtools view -bo {q_ex} $(echo in.sam)",
+                    f"samtools view -bo {q_ex} in.sam | tee {q_ex}",
+                ):
+                    with self.subTest(unsafe_cmd=unsafe_cmd), self.assertRaises(ValueError):
+                        FamilyTools.mapped_bam(unsafe_cmd, existing, [source])
+            self.assertEqual(existing.read_bytes(), original_bytes)
 
     def test_required_mummer_input_failure_propagates(self):
         with self.assertRaises(FileNotFoundError):

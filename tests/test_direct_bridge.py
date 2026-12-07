@@ -555,6 +555,39 @@ class TandemSpliceTests(unittest.TestCase):
             manifest=json.loads((root/'bridge-input.json').read_text());self.assertIsNone(manifest['winner']);plan,=manifest['tandem_alternatives'];self.assertEqual(replay(plan,left,right,pool,base,500),query)
 
     @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_native_batch_tandem_alternative_replays_on_ge_1mib_baseline(self):
+        """Round-3 #3: Exported source.baseline_sha256 replays on >=1 MiB baseline and rejects mutated baseline."""
+        from DirectBridge import batch_plan
+        from evaluate_tandem_plan import replay
+
+        rng = random.Random(762)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        core = dna(7000) + "C"
+        right = "G" + dna(7000)
+        left = core + "TA" * 3800
+        query = core + "TA" * 300 + dna(2000) + right
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pool = root / "donor.fa"
+            base = root / "genome_1mib.fa"
+            pool.write_text(">m\n" + query + "\n")
+            # Pad baseline over 1 MiB with an all-N decoy contig
+            base.write_text(">chr\n" + left + "N" * 100 + right + "\n>pad\n" + "N" * 1_050_000 + "\n")
+            self.assertGreater(base.stat().st_size, 1024 * 1024)
+            (root / "seqleft.fasta").write_text(">l\n" + left + "\n")
+            (root / "seqright.fasta").write_text(">r\n" + right + "\n")
+            wins = batch_plan([dict(job_name="g", job_dir=root)], pool, 500, 100000, 1, root, baseline=base)
+            self.assertFalse(wins)
+            manifest = json.loads((root / "bridge-input.json").read_text())
+            self.assertIsNone(manifest["winner"])
+            plan, = manifest["tandem_alternatives"]
+            self.assertEqual(replay(plan, left, right, pool, base, 500), query)
+            # Negative control: modifying the baseline must fail replay closed!
+            base.write_text(base.read_text() + ">extra\nACGT\n")
+            with self.assertRaisesRegex(ValueError, "Original assembly digest mismatch"):
+                replay(plan, left, right, pool, base, 500)
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
     def test_pure_satellite_wing_does_not_livelock_screen(self):
         import time
 

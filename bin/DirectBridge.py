@@ -3223,7 +3223,7 @@ def scan(
                     found[gap].append(next(iter(pairs.values())))
     if pending:
         from TandemTail import genomic_unique, placed, seal
-        from FamilyTools import fast_file_fingerprint
+        from FamilyTools import content_hash
 
         words = {
             w
@@ -3233,7 +3233,7 @@ def scan(
             for _, w in a["probes"]
         }
         unique = genomic_unique(baseline, words)
-        baseline_hash = fast_file_fingerprint(baseline)
+        baseline_hash = content_hash(baseline)
         for gap, plans in pending.items():
             for plan in plans.values():
                 anchors = plan["source"]["anchors"]

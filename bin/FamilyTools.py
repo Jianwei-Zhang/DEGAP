@@ -305,24 +305,94 @@ def _mapped_bam_stamp(bam):
     return ["stat", st.st_size, st.st_mtime_ns]
 
 
+def _reject_unsafe_bam_shell_syntax(command):
+    """Allow only a single pipeline (|) and output redirection (> / 1>); reject compound chains & subshells."""
+    quote = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            elif ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "("):
+                raise ValueError("Unsupported shell substitution in mapping command")
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch in (";", "\n", "\r", "`", "(", ")"):
+            raise ValueError("Unsupported compound or subshell syntax in mapping command")
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            raise ValueError("Unsupported command substitution in mapping command")
+        if ch == "&":
+            raise ValueError("Unsupported compound/background operator in mapping command")
+        if ch == "|" and i + 1 < n and command[i + 1] == "|":
+            raise ValueError("Unsupported compound || operator in mapping command")
+        if ch == ">" and i + 1 < n and command[i + 1] in (">", "("):
+            raise ValueError("Unsupported append or process substitution in mapping command")
+        if ch == "<" and i + 1 < n and command[i + 1] == "(":
+            raise ValueError("Unsupported process substitution in mapping command")
+        i += 1
+    if quote is not None:
+        raise ValueError("Unterminated quote in mapping command")
+
+
 def _stage_bam_command(command, bam, pending):
-    """Rewrite a shell redirect or -o/-bo/--output BAM target to a quoted pending path."""
+    """Rewrite a single mapper/samtools pipeline target (> / -o / -bo / --output) to a quoted pending path."""
+    _reject_unsafe_bam_shell_syntax(command)
     bam_str = str(bam)
+    bam_norm = os.path.normpath(bam_str)
+    bam_resolved = str(bam.resolve())
+    # Reject commands referencing the final BAM path more than once (e.g. tee or post-steps).
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"Invalid mapping command quoting: {exc}") from exc
+    refs = 0
+    for tok in tokens:
+        candidate = tok
+        if candidate.startswith("--output="):
+            candidate = candidate.split("=", 1)[1]
+        elif candidate.startswith("1>"):
+            candidate = candidate[2:]
+        elif candidate.startswith(">"):
+            candidate = candidate[1:]
+        if not candidate:
+            continue
+        if (
+            candidate == bam_str
+            or os.path.normpath(candidate) == bam_norm
+            or (os.path.isabs(candidate) and str(Path(candidate).resolve()) == bam_resolved)
+        ):
+            refs += 1
+    if refs != 1:
+        raise ValueError(f"Mapping command must reference target BAM exactly once for atomic staging: {bam}")
     variants = sorted({shlex.quote(bam_str), f"'{bam_str}'", f'"{bam_str}"', bam_str}, key=len, reverse=True)
     target_alt = "|".join(re.escape(v) for v in variants)
     quoted_pending = shlex.quote(str(pending))
     patterns = (
-        re.compile(r'(^|[\s|;&])(1?>\s*)(' + target_alt + r')(?=$|[\s|;&])'),
-        re.compile(r'(^|[\s|;&])(-[A-Za-z]*o\s+|--output(?:\s+|=))(' + target_alt + r')(?=$|[\s|;&])'),
+        re.compile(r'(^|[\s|])(1?>\s*)(' + target_alt + r')(?=$|[\s|])'),
+        re.compile(r'(^|[\s|])(-[A-Za-z]*o\s+|--output(?:\s+|=))(' + target_alt + r')(?=$|[\s|])'),
     )
-    for pat in patterns:
-        matches = list(pat.finditer(command))
-        if len(matches) == 1:
-            m = matches[0]
-            return command[:m.start(3)] + quoted_pending + command[m.end(3):]
-        if len(matches) > 1:
-            raise ValueError(f"Ambiguous BAM output targets in mapping command: {bam}")
-    raise ValueError(f"Mapping command cannot be atomically staged to {bam}")
+    matches = [(pat, m) for pat in patterns for m in pat.finditer(command)]
+    if len(matches) != 1:
+        raise ValueError(f"Mapping command cannot be atomically staged to {bam}")
+    _, m = matches[0]
+    staged = command[:m.start(3)] + quoted_pending + command[m.end(3):]
+    if bam_str in staged:
+        raise ValueError(f"Mapping command still references final BAM after staging: {bam}")
+    return staged
 
 
 def mapped_bam(command, bam_path, inputs, *, mapper=False):
