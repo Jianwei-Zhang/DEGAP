@@ -6,6 +6,10 @@ import json
 import re
 import time
 import tempfile
+import shutil
+import fcntl
+import uuid
+from contextlib import contextmanager
 from contextlib import ExitStack
 from pathlib import Path
 import shlex
@@ -92,6 +96,12 @@ def _stream_file_nocache(path, *, chunk_bytes=_STREAM_CHUNK_BYTES, evict_bytes=_
     return 0
 
 
+# Versioned scientific reader: v1 (6443902b) treated compressed bytes as
+# text. v2 inflates .gz and checks the trailer, including in unbatched mode.
+# Reduction v2 follows the input manifest, not filesystem creation order.
+SCAN_POLICY = 'gzip-stream-v2/manifest-reduction-v2'
+
+
 def _stream_part_command():
     py = shlex.quote(sys.executable)
     helper = shlex.quote(str(Path(__file__).resolve()))
@@ -119,25 +129,36 @@ def run_parallel(stage, script, manifest, threads, *, private=None):
             raise subprocess.CalledProcessError(code, stage)
 
 
+def mapper_command(command, strict=False):
+    # Production mapper callers enter here explicitly. Never fall through on
+    # an invalid or unsupported native flag, even in local execution.
+    from ResourceLeaseClient import BrokerClient, cli_threads, round_threads, request
+    match = re.match(r'^\s*(?:[^\s]*/)?minimap2\s+-t\s+(\S+)\s+', command)
+    if not match:
+        raise ValueError('Unsupported mapper command or missing thread count')
+    threads = round_threads(cli_threads(match[1]))
+    def bound(cpu):
+        return command[:match.start(1)] + str(cpu) + command[match.end(1):]
+    client = BrokerClient.from_env()
+    if client:
+        reference = shlex.split(command.split(' | ', 1)[0])[-2]
+        peak = (2 << 30) + 8 * os.stat(reference).st_size
+        code, _ = client.run_supervised(lambda cpu: ['bash', '-o', 'pipefail', '-c', bound(cpu)],
+            req_dict=request('minimap2', command.split('>')[-1].strip(), threads, peak))
+        if code and strict:
+            raise subprocess.CalledProcessError(code, command)
+        return code
+    return _shell(bound(threads), strict)
+
+
 def shell_command(command, strict=False):
-    # Bind mapper threads at launch, not in the sealed logical BAM command.
-    match = re.match(r"^minimap2 -t (\d+)\b", command)
-    if match:
-        from ResourceLeaseClient import BrokerClient, request, round_threads
-        threads = round_threads(int(match[1]))
-        client = BrokerClient.from_env()
-        def bound(cpu):
-            print(f"[grant] minimap2 -t {cpu}", flush=True)
-            return command[:match.start(1)] + str(cpu) + command[match.end(1):]
-        if client:
-            reference = shlex.split(command.split(' | ', 1)[0])[-2]
-            peak = (2 << 30) + 8 * os.stat(reference).st_size
-            code, _ = client.run_supervised(lambda cpu: ['bash', '-o', 'pipefail', '-c', bound(cpu)],
-                req_dict=request('minimap2', command.split('>')[-1].strip(), threads, peak))
-            if code and strict:
-                raise subprocess.CalledProcessError(code, command)
-            return code
-        command = bound(threads)
+    # Compatibility entry point for legacy callers.
+    if re.match(r'^\s*(?:[^\s]*/)?minimap2(?:\s|$)', command):
+        return mapper_command(command, strict)
+    return _shell(command, strict)
+
+
+def _shell(command, strict):
     if strict:
         # A successful samtools/redirect must not hide failed minimap2 upstream.
         return subprocess.run(["bash", "-o", "pipefail", "-c", command], check=True).returncode
@@ -257,7 +278,11 @@ def _read_hash(path):
     return digest.hexdigest()
 
 
-def mapped_bam(command, bam_path, inputs):
+def mapped_mapper_bam(command, bam_path, inputs):
+    return mapped_bam(command, bam_path, inputs, mapper=True)
+
+
+def mapped_bam(command, bam_path, inputs, *, mapper=False):
     """A completed minimap2/samtools pipeline survives later reads-filter faults."""
     import shutil
     from pathlib import Path
@@ -280,7 +305,7 @@ def mapped_bam(command, bam_path, inputs):
                 receipt.get("sha256") != content_hash(bam)):
             raise ValueError(f"Completed mapping changed: {bam}")
         return 0
-    shell_command(command, strict=True)
+    (mapper_command if mapper else shell_command)(command, strict=True)
     with pysam.AlignmentFile(str(bam), "rb") as alignment:
         alignment.check_truncation()
     atomic_json(receipt_path, {"identity": identity, "sha256": content_hash(bam)})
@@ -358,8 +383,11 @@ class _RoughRouter:
         return result
 
 
-def _rough_wave(manifest, requests):
+def _rough_wave(manifest, requests, scratch=None):
     """Only route canonical records. rg still decides rough hits and longest ties."""
+    if len(requests) > MAX_MEMBERS or sum(Path(r['patterns']).stat().st_size for r in requests) > MAX_PATTERNS:
+        return False
+    remaining = scratch if scratch is not None else MAX_SPOOL
     words = []
     for req in requests:
         data = Path(req['patterns']).read_bytes()
@@ -372,6 +400,8 @@ def _rough_wave(manifest, requests):
     if sum(map(len, {p for pats in words for p in pats})) > 1_000_000:
         return False
     router = _RoughRouter(words)
+    runtime = os.environ.get("DEGAP_SCAN_RUNTIME")
+    cancel = Path(runtime)/"cancel" if runtime else None
     for basename, path, *_ in manifest:
         with ExitStack() as stack:
             buffers = [stack.enter_context((Path(req['private']) / (basename+'.raw')).open('wb')) for req in requests]
@@ -381,7 +411,9 @@ def _rough_wave(manifest, requests):
             source = stack.enter_context(opener(path, 'rb'))
             # An unterminated/malformed line must not allocate a whole shard.
             # Oversized intact records take the original reader, never a prefix.
-            for header in iter(lambda: source.readline(64 << 10), b''):
+            for index, header in enumerate(iter(lambda: source.readline(64 << 10), b'')):
+                if cancel and index % 1024 == 0 and cancel.exists():
+                    raise RoughScanError('Batch scan cancelled')
                 seq = source.readline(4 << 20)
                 # Header hits have line-context semantics, potentially reaching
                 # back into a previous record. Do not approximate this case.
@@ -389,6 +421,9 @@ def _rough_wave(manifest, requests):
                         not re.fullmatch(rb'[A-Za-z]+\n', seq)):
                     return False
                 owners = router.owners(seq)
+                remaining -= owners.bit_count() * (len(header) + len(seq))
+                if remaining < 0:
+                    return False  # incomplete spools are never consumed
                 while owners:
                     bit = owners & -owners
                     out = buffers[bit.bit_length()-1]
@@ -400,77 +435,158 @@ def _rough_wave(manifest, requests):
     return True
 
 
-def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
-    """Cross-exec rendezvous scoped to one parent pool and exact ordered manifest.
+MAX_MEMBERS = 16
+MAX_PATTERNS = 1 << 20
+MAX_SPOOL = 4 << 30
 
-    A leader holds a per-wave flock until every private spool is closed. If it
-    dies, waiters acquire that lock but see no completion, never partial hits.
-    No family, broker or platform lock is held during the disk pass.
-    """
-    import fcntl
+
+def _publish(path, data):
+    tmp = path.with_name('.' + uuid.uuid4().hex)
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+@contextmanager
+def _lock(path, timeout=1.0):
+    with path.open('a') as handle:
+        until = time.monotonic()+timeout
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise TimeoutError('Rough scan coordination lock unavailable')
+                time.sleep(.02)
+        yield
+
+
+def _collect_waves(queue):
+    # Called under the queue mutex. Snapshot owners, consumers and the actual
+    # route writer each pin a lock (including when SIGSTOPed).
+    for wave in queue.glob('wave-*'):
+        try:
+            with ExitStack() as locks:
+                for pin in wave.glob('*.pin'):
+                    locks.enter_context(_lock(pin, 0))
+                pointer = queue/'open'
+                if pointer.exists() and pointer.read_text() == wave.name:
+                    pointer.unlink()
+                shutil.rmtree(wave)
+        except TimeoutError:
+            continue
+
+
+def _pid_epoch(pid):
+    if sys.platform.startswith('linux'):
+        try:
+            row = Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+            return None if row[0] in ('Z','X','T','t') else row[19]
+        except FileNotFoundError:
+            return None
+    result = subprocess.run(['/bin/ps','-p',str(pid),'-o','stat=','-o','lstart='],
+                            capture_output=True, text=True, timeout=2)
+    fields = result.stdout.split(None,1)
+    return fields[1].strip() if len(fields)==2 and fields[0][0] not in 'TXZ' else None
+
+
+def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
     root = os.environ.get('DEGAP_SCAN_RUNTIME')
     if not root or os.environ.get('RIPGREP_CONFIG_PATH') or os.environ.get('DEGAP_DISABLE_BATCH_SCAN'):
         return False
     manifest = _manifest(parts)
     if len({row[0] for row in manifest}) != len(manifest):
         return False
-    key = hashlib.sha256(json.dumps([platform, manifest]).encode()).hexdigest()
-    queue = Path(root) / key
-    queue.mkdir(exist_ok=True)
-    if Path(patterns).stat().st_size > 1 << 20:
+    with Path(patterns).open('rb') as stream:
+        data = stream.read(MAX_PATTERNS+1)
+    if len(data) > MAX_PATTERNS:
         return False
-    pattern_hash = hashlib.sha256(Path(patterns).read_bytes()).hexdigest()
-    req = dict(patterns=os.path.abspath(patterns), private=os.path.abspath(private),
-               pattern_sha256=pattern_hash)
-    with ExitStack() as stack:
-        with (queue/'lock').open('a') as mutex:
-            fcntl.flock(mutex, fcntl.LOCK_EX)
-            pointer = queue/'open'
-            now = time.monotonic()
-            wave = Path(pointer.read_text()) if pointer.exists() else None
-            leader = wave is None or now >= float((wave/'deadline').read_text())
-            if leader:
-                wave = Path(tempfile.mkdtemp(dir=queue))
-                deadline = now + window
-                (wave/'deadline').write_text(str(deadline))
-            gate = stack.enter_context((wave/'owner').open('a'))
-            if leader:
-                fcntl.flock(gate, fcntl.LOCK_EX)
-                pointer.write_text(str(wave))
-            with (wave/'requests').open('a') as out:
-                out.write(json.dumps(req)+'\n')
-        if leader:
-            time.sleep(max(0, deadline-time.monotonic()))
-            with (queue/'lock').open('a') as mutex:
-                fcntl.flock(mutex, fcntl.LOCK_EX)
-                if pointer.exists() and pointer.read_text() == str(wave):
-                    pointer.unlink()
-                requests = [json.loads(line) for line in (wave/'requests').read_text().splitlines()]
-            success = False
-            if len(requests) > 1:
-                from ResourceLeaseClient import BrokerClient, request
-                client = BrokerClient.from_env()
-                if client is None:
-                    success = _rough_wave(manifest, requests)
+    key = hashlib.sha256(json.dumps([platform, manifest]).encode()).hexdigest()
+    queue = Path(root)/key
+    queue.mkdir(exist_ok=True)
+    pointer = queue/'open'
+    member = uuid.uuid4().hex
+    try:
+        with ExitStack() as lifetime:
+            with _lock(queue/'lock'):
+                _collect_waves(queue)
+                wave = queue/pointer.read_text() if pointer.exists() else None
+                now = time.monotonic()
+                leader = wave is None or now >= json.loads((wave/'owner').read_text())['deadline']
+                if leader:
+                    wave = Path(tempfile.mkdtemp(prefix='wave-',dir=queue))
+                    owner = dict(pid=os.getpid(), epoch=_pid_epoch(os.getpid()), deadline=now+window)
+                    _publish(wave/'owner',json.dumps(owner).encode())
+                    _publish(pointer,wave.name.encode())
                 else:
-                    (wave/'manifest').write_text(json.dumps(manifest))
-                    code, _ = client.run_supervised([sys.executable, __file__, 'route-wave', str(wave)],
-                        req_dict=request('rg-route', wave.name, 1))
-                    if code:
-                        raise RoughScanError('Shared rough-scan process failed')
-                    success = json.loads((wave/'routed').read_text())
-            if _manifest(parts) != manifest:
-                raise IOError('Prepared read manifest changed during rough scan')
-            (wave/'result').write_text(json.dumps(success))
-        else:
-            fcntl.flock(gate, fcntl.LOCK_SH)
-        if not (wave/'result').exists():
-            raise IOError('Rough scan leader failed; private buffers are not complete')
-        if not leader and _manifest(parts) != manifest:
-            raise RoughScanError('Prepared read manifest changed while waiting')
-        if hashlib.sha256(Path(patterns).read_bytes()).hexdigest() != pattern_hash:
-            raise RoughScanError('Rough patterns changed while waiting')
-        return json.loads((wave/'result').read_text())
+                    owner = json.loads((wave/'owner').read_text())
+                if len(list(wave.glob('*.req'))) >= MAX_MEMBERS:
+                    return False
+                dest = wave/member
+                dest.mkdir()
+                lifetime.enter_context(_lock(wave/(member+'.pin')))
+                snapshot = dest/'patterns'
+                _publish(snapshot,data)
+                req = dict(patterns=str(snapshot),private=str(dest),pattern_sha256=hashlib.sha256(data).hexdigest())
+                _publish(wave/(member+'.req'),json.dumps(req).encode())
+            if leader:
+                time.sleep(max(0,owner['deadline']-time.monotonic()))
+                with _lock(queue/'lock'):
+                    if pointer.exists() and pointer.read_text()==wave.name:
+                        pointer.unlink()
+                    requests = [json.loads(p.read_text()) for p in wave.glob('*.req')]
+                try:
+                    routed = False
+                    if len(requests)>1:
+                        from ResourceLeaseClient import BrokerClient, request
+                        client = BrokerClient.from_env()
+                        scratch = min(MAX_SPOOL, shutil.disk_usage(wave).free//4)
+                        if not any(row[0].endswith('.gz') for row in manifest):
+                            scratch = min(scratch, sum(row[4] for row in manifest) * len(requests))
+                        if client is None:
+                            routed = _rough_wave(manifest, requests, scratch)
+                        else:
+                            _publish(wave/'plan',json.dumps([manifest,requests,scratch]).encode())
+                            reservation = dict(request('rg-route',wave.name,1), scratch_bytes=2*scratch)  # includes cross-device copies
+                            code, _ = client.run_supervised([sys.executable,__file__,'route-wave',str(wave)], req_dict=reservation)
+                            if code:
+                                raise RoughScanError('Shared rough scan failed')
+                            routed = json.loads((wave/'routed').read_text())
+                    if _manifest(parts) != manifest:
+                        raise RoughScanError('Input manifest changed')
+                    _publish(wave/'result',json.dumps(routed).encode())
+                except BaseException:
+                    _publish(wave/'error',b'Rough scan failed')
+                    raise
+            else:
+                while not (wave/'result').exists():
+                    if (Path(root)/'cancel').exists() or (wave/'error').exists() or _pid_epoch(owner['pid']) != owner['epoch']:
+                        raise RoughScanError('Rough scan leader unavailable')
+                    if time.monotonic() > owner['deadline']+1800:
+                        raise TimeoutError('Rough scan wave deadline exceeded')
+                    time.sleep(.03)
+            if _manifest(parts) != manifest or Path(patterns).read_bytes() != data:
+                raise RoughScanError('Rough scan request changed')
+            if not json.loads((wave/'result').read_text()):
+                return False
+            for basename, *_ in manifest:
+                src = dest/(basename+'.raw')
+                dst = Path(private)/src.name
+                # Only its owner writes the private directory, after verified
+                # completion. Cross-filesystem copies never expose a partial file.
+                tmp = dst.with_name('.'+uuid.uuid4().hex)
+                try:
+                    try:
+                        os.link(src,tmp)
+                    except OSError:
+                        shutil.copyfile(src,tmp)
+                    os.replace(tmp,dst)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            return True
+    finally:
+        with _lock(queue/'lock'):
+            _collect_waves(queue)
 
 
 if __name__ == "__main__":
@@ -478,8 +594,9 @@ if __name__ == "__main__":
         raise SystemExit(_stream_file_nocache(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == 'route-wave':
         wave = Path(sys.argv[2])
-        requests = [json.loads(row) for row in (wave/'requests').read_text().splitlines()]
-        routed = _rough_wave(json.loads((wave/'manifest').read_text()), requests)
-        (wave/'routed').write_text(json.dumps(routed))
+        with _lock(wave/'writer.pin'):
+            manifest,requests,scratch = json.loads((wave/'plan').read_text())
+            routed = _rough_wave(manifest, requests, scratch)
+            _publish(wave/'routed',json.dumps(routed).encode())
         raise SystemExit(0)
     raise SystemExit("Usage: FamilyTools.py (stream-part|route-wave) <path>")

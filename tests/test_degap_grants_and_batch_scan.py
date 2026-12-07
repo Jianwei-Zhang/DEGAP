@@ -3,6 +3,10 @@ import gzip
 import json
 import os
 import random
+import time
+import signal
+import shutil
+import importlib.util
 from pathlib import Path
 import socketserver
 import subprocess
@@ -23,6 +27,14 @@ from FindExtensionContigs import FindExtensionContigs, hifiasm_peak_bytes
 import FindExtensionReads as reads
 from AutoGapfillerPart3 import JobExecutor
 import TelSeekerPart2 as tel
+
+
+def until(predicate, timeout=5):
+    end = time.monotonic()+timeout
+    while not predicate():
+        if time.monotonic() >= end:
+            raise AssertionError('fixture watchdog expired')
+        time.sleep(.015)
 
 
 class Broker(socketserver.UnixStreamServer):
@@ -99,6 +111,83 @@ class GrantTests(unittest.TestCase):
         with self.assertRaises(BrokerUnavailableError):
             self.client.acquire(request('hifiasm','retry',2,6<<30))
 
+    def test_setup_rejections_before_admission(self):
+        req = request('fixture','preflight',1)
+        for kwargs,error in [({'cwd':self.root/'absent'}, FileNotFoundError),
+                             ({'stdout':subprocess.PIPE}, ValueError), ({'stderr':subprocess.PIPE}, ValueError)]:
+            with self.assertRaises(error):
+                self.client.run_supervised([sys.executable,'-c','print("x"*100000)'], req_dict=req, **kwargs)
+        with patch('ResourceLeaseClient.subprocess.Popen', side_effect=OSError('spawn failed')):
+            with self.assertRaisesRegex(OSError,'spawn failed'):
+                self.client.run_supervised(['true'], req_dict=req)
+        self.assertEqual(self.server.events,[])
+
+    def test_authoritative_sigchld_ignored_exit(self):
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            code,_ = self.client.run_supervised(['sh','-c','exit 7'],req_dict=request('fixture','exit',1))
+            self.assertEqual(code,7)
+        finally:
+            signal.signal(signal.SIGCHLD, previous)
+        self.assertFalse(self.server.live)
+
+    def test_owner_death_after_started(self):
+        marker = self.root/'native'
+        cmd = ['sh','-c',f'sleep 30 & echo $! > {marker}; wait']
+        env = dict(os.environ, PYTHONPATH=str(Path(tools.__file__).parent))
+        proc = subprocess.Popen([sys.executable,'-c',f'from ResourceLeaseClient import *; BrokerClient.from_env().run_supervised({cmd!r},req_dict=request("x","y",1))'], env=env)
+        try:
+            until(lambda: marker.exists() and marker.stat().st_size)
+            child = Path('/proc', marker.read_text().strip())
+            proc.kill(); proc.wait()
+            until(lambda: not self.server.live)
+            self.assertFalse(child.exists())
+        finally:
+            proc.kill(); proc.wait()
+
+    def test_stopped_guardian_timeout(self):
+        for stop in ('registered','protocol'):
+            marker = self.root/stop
+            with ThreadPoolExecutor(1) as pool:
+                f = pool.submit(self.client.run_supervised,['sh','-c',f'sleep 30 & echo $! > {marker}; wait'], req_dict=request('fixture',stop,1),timeout=.4)
+                until(lambda: marker.exists() and marker.stat().st_size)
+                pid = next(iter(self.server.live.values()))['pid']
+                if stop == 'protocol':
+                    pid = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[1])
+                os.kill(pid,signal.SIGSTOP)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    f.result(timeout=8)
+            self.assertFalse(Path('/proc',marker.read_text().strip()).exists())
+            self.assertFalse(self.server.live)
+
+    def test_invalid_threads_do_not_launch(self):
+        from ResourceLeaseClient import set_round_provider
+        for count in (0,-1,True,1.5,'2'):
+            with self.assertRaises(ValueError):
+                tools.run_parallel('fixture','script','manifest',count)
+        with patch.dict(os.environ, CGAT_RESOURCE_BROKER=str(self.root/'absent')):
+            with self.assertRaises(ValueError):
+                tools.shell_command('minimap2 -t -1 ref query',True)
+        previous = set_round_provider(lambda _:0)
+        try:
+            with self.assertRaises(ValueError): round_threads(1)
+        finally: set_round_provider(previous)
+        for value in ('0 4 1','4 0 1','4 4 -1'):
+            budget = self.root/'budget'; budget.write_text(value)
+            with patch.dict(os.environ,DEGAP_GAP_BUDGET=str(budget)), self.assertRaises(ValueError): round_threads(4)
+        self.assertFalse(self.server.events)
+
+    def test_fixed_argv_requires_full_grant(self):
+        grant = self.server.dispatch
+        def deny_over_cpu(msg):
+            if msg['op']=='request' and msg['min_cpu']>1:
+                return {'status':'unsupported','reason':'exceeds_job_cap'}
+            return grant(msg)
+        marker = self.root/'fixed'
+        with patch.object(self.server,'dispatch',side_effect=deny_over_cpu), self.assertRaises(BrokerUnavailableError):
+            self.client.run_supervised(['touch',marker],req_dict=request('fixture','fixed',8))
+        self.assertFalse(marker.exists())
+
     def test_failure_timeout_and_orphan_group_reap(self):
         for suffix, timeout, expected in [('exit 3', None, 3), ('sleep 60', .4, None)]:
             cmd = ['bash','-c',f'sleep 60 & echo $! > {self.root}/descendant; {suffix}']
@@ -159,6 +248,12 @@ pathlib.Path(str(out)+'.p_ctg.gfa').write_text('S\\tfixture\\tACGT\\n')
             with patch.dict(os.environ, DEGAP_ELASTIC_HIFIASM='1'):
                 self.assertIn('--ul', assemble('mixed'))
             self.assertIn(' -t 1 ',(self.root/'mixed/hifiasm/PotentialExtensionContig.args').read_text())
+            launch = json.loads((self.root/'mixed/hifiasm/launch.json').read_text())['launch']
+            self.assertEqual(launch['policy'],'elastic')
+            self.assertEqual(launch['grant']['cpu'],1)
+            self.assertEqual(launch['executed_argv'][0],str(native))
+            with self.assertRaisesRegex(ValueError, 'Incompatible cached assembler'):
+                assemble('mixed')
         stages = [r for op,r in self.server.events if op=='request']
         self.assertEqual([r['stage'] for r in stages], ['hifiasm','scan','hifiasm','hifiasm'])
         self.assertEqual(stages[-1]['peak_bytes'], hifiasm_peak_bytes([fa,ont]))
@@ -196,11 +291,28 @@ pathlib.Path(str(out)+'.p_ctg.gfa').write_text('S\\tfixture\\tACGT\\n')
         _admit_alignment(*args)
         first = {p.name:p.read_bytes() for p in directory.glob('*.json')}
         self.assertEqual(len(first),3)
-        with patch.dict(os.environ, {}, clear=True):
+        self.server.deny = 'request'
+        _admit_alignment(*args)  # valid cache even with broker denying every request
+        (directory/'alignment.coords').write_text('changed')
+        with self.assertRaises(ValueError):
             _admit_alignment(*args)
         self.assertEqual(first,{p.name:p.read_bytes() for p in directory.glob('*.json')})
         grants = [r for op,r in self.server.events if op=='request']
         self.assertEqual([(r['stage'],r['desired_cpu']) for r in grants],[('tel-alignment',1)])
+
+    def test_family_stage_identity_fences_policy_not_headroom(self):
+        from FamilyRound import SingleRound
+        from ExtensionFamilies import fingerprint
+        def run(factory):
+            runner = SingleRound(NS(), context={'logical_threads':4})
+            self.assertEqual(len(runner.context['launch_helper']),64)
+            return runner._stage(self.root,'assembly',fingerprint(runner.context),factory)
+        with patch.dict(os.environ,DEGAP_ELASTIC_HIFIASM='1'):
+            self.assertEqual(run(lambda _: {'fixture':'elastic'}), {'fixture':'elastic'})
+            with patch.dict(os.environ,DEGAP_GAP_BUDGET='new-headroom-not-a-scientific-input'):
+                self.assertEqual(run(lambda _: self.fail('unexpected recomputation')), {'fixture':'elastic'})
+        with patch.dict(os.environ,DEGAP_ELASTIC_HIFIASM='0'), self.assertRaisesRegex(ValueError,'Stage inputs changed'):
+            run(lambda _: self.fail('incompatible assembly accepted'))
 
     def test_gap_and_endpoint_launch_boundaries(self):
         executor = JobExecutor.__new__(JobExecutor)
@@ -317,6 +429,52 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         return actual
 
+    def test_pinned_plain_baseline_and_versioned_gzip(self):
+        # Run the actual release reader and complete plain-format filter, not a
+        # second copy of the new reference. One shard has no ordering ambiguity.
+        repo = Path(tools.__file__).resolve().parents[1]
+        def load(name, module):
+            path = self.root/(module+'.py')
+            path.write_bytes(subprocess.check_output(['git','show',f'6443902b:bin/{name}.py'],cwd=repo))
+            spec = importlib.util.spec_from_file_location(module,path)
+            obj = importlib.util.module_from_spec(spec); spec.loader.exec_module(obj)
+            return obj
+        old_tools = load('FamilyTools','pinned_tools')
+        with patch.dict(sys.modules,FamilyTools=old_tools):
+            old = load('FindExtensionReads','pinned_reads')
+        plain = self.root/'plain.fa'; plain.write_bytes(b'>dup\nACACGTGT\n>other\nATATGTGT\n')
+        self.parts = [plain]
+        with patch.object(reads, 'FindExtensionReads', old.FindExtensionReads):
+            before = self.pipeline('pin',0)
+        current = self.pipeline('plain',0)
+        self.assertEqual(before,current)
+        gz = self.root/'plain.fa.gz'; gz.write_bytes(gzip.compress(plain.read_bytes())); self.parts=[gz]
+        with patch.object(reads, 'FindExtensionReads', old.FindExtensionReads):
+            compressed_pin = self.pipeline('gzip-pin',0)
+        gzip_aware = self.pipeline('gzip-aware',0)
+        self.assertNotEqual(compressed_pin[1],current[1])
+        self.assertEqual(gzip_aware[1:],current[1:])
+
+    def test_manifest_order_with_reclaimed_real_parallel(self):
+        with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+            d = Path(tmp); runtime=d/'runtime'; runtime.mkdir()
+            parts=[]
+            for name,seq in [('a','ACGTA'),('b','ACGTC')]:
+                path=d/(name+'.fa');path.write_text(f'>dup\n{seq}\n');parts.append(path)
+            hook = d/'delay'; hook.write_text('if [[ "$0" == */hifi_stage1.sh && "${@: -1}" == */a.fa ]]; then sleep .35; fi\n')
+            budget = d/'budget';budget.write_text('2 2 1')
+            def run(name):
+                out=d/name;out.mkdir();pat=out/'p';pat.write_text('ACGT\n')
+                obj=reads.FindExtensionReads.__new__(reads.FindExtensionReads);obj.strict_tools=True
+                obj.roundInput=NS(elongation=NS(base=NS(thread=1),roundDir=str(out)))
+                result=obj._run_kmer_filter_for_platform('','left',parts,'hifi',str(out),pat,['GGGG'],1)
+                return Path(result[0]).read_bytes()
+            with patch.dict(os.environ,BASH_ENV=str(hook)):
+                one=run('one')
+                with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(runtime), DEGAP_GAP_BUDGET=str(budget)), ThreadPoolExecutor(2) as pool:
+                    two=list(pool.map(run,['two','three']))
+            self.assertEqual([one,*two],[b'>dup\nACGTA\n']*3)
+
     def test_literal_router_suffixes_overlaps_and_case(self):
         words = [[b'ACAC',b'gta'],[b'CAC',b'ATAT'],[b'AC',b'ATAT'],[b'CACAC']]
         router = tools._RoughRouter(words)
@@ -344,12 +502,12 @@ class ScanTests(unittest.TestCase):
     def test_multiline_falls_back(self):
         self.parts[1].write_bytes(b'>multiline\nATAT\nACAC\n')
         self.paired()
-        self.assertEqual([p.read_text() for p in self.runtime.rglob('result')], ['false'])
+        self.assertFalse(list(self.runtime.rglob('wave-*')))  # consumed waves are reclaimed
 
     def test_header_match_replays_original_line_context(self):
         self.parts[1].write_bytes(b'>previous\nCCCC\n>header-ACAC\nGTGT\n')
         self.paired()
-        self.assertEqual([p.read_text() for p in self.runtime.rglob('result')], ['false'])
+        self.assertFalse(list(self.runtime.rglob('wave-*')))  # consumed waves are reclaimed
 
     def test_disabled_filter_maps_the_full_platform_input(self):
         obj = reads.FindExtensionReads.__new__(reads.FindExtensionReads)
@@ -397,3 +555,77 @@ class ScanTests(unittest.TestCase):
             for f in futures:
                 with self.assertRaises((OSError,EOFError)):
                     f.result(timeout=10)
+
+
+class InterruptionTests(unittest.TestCase):
+    def wave(self, fault):
+        ctx = multiprocessing.get_context('fork')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); runtime=root/'waves'; runtime.mkdir()
+            source=root/'part.fa'; source.write_text('>read\nACGT\n')
+            def participant(index):
+                private=root/str(index); private.mkdir(); pattern=private/'p';pattern.write_text('ACGT\n')
+                os.environ['DEGAP_SCAN_RUNTIME']=str(runtime)
+                try:
+                    result=tools.batched_rough_inputs('hifi',[source],pattern,private,window=.7)
+                    (root/f'{index}.result').write_text(str(result))
+                except OSError:
+                    (root/f'{index}.result').write_text('error')
+            a,b=[ctx.Process(target=participant,args=(i,)) for i in (0,1)]
+            a.start()
+            try:
+                until(lambda:len(list(runtime.rglob('*.req')))==1)
+                b.start();until(lambda:len(list(runtime.rglob('*.req')))==2)
+                if fault=='stopped':
+                    os.kill(a.pid,signal.SIGSTOP); b.join(1.5)
+                    self.assertFalse(b.is_alive()); self.assertEqual((root/'1.result').read_text(),'error')
+                    os.kill(a.pid,signal.SIGCONT)
+                elif fault=='killed':
+                    b.kill();b.join();self.assertFalse((root/'1/part.fa.raw').exists())
+                else:
+                    shutil.rmtree(root/'1')  # snapshot survives; producer never writes to this path
+                a.join(4);b.join(2)
+                self.assertFalse(a.is_alive() or b.is_alive());self.assertEqual((root/'0.result').read_text(),'True')
+                self.assertEqual((root/'0/part.fa.raw').read_bytes(),source.read_bytes())
+                self.assertFalse(list(runtime.rglob('wave-*')))
+                if fault=='withdrawn': self.assertEqual((root/'1.result').read_text(),'error')
+            finally:
+                for p in (a,b):
+                    if p.pid and p.is_alive(): p.kill();p.join()
+
+    def test_stopped_wave_leader(self): self.wave('stopped')
+    def test_dead_wave_follower(self): self.wave('killed')
+    def test_withdrawn_wave_follower(self): self.wave('withdrawn')
+
+    def test_bounded_wave_fanout_and_spool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);part=root/'part';part.write_text('>r\nACGT\n');p=root/'p';p.write_bytes(b'ACGT\n')
+            req=dict(patterns=str(p), private=str(root),pattern_sha256=tools.hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertFalse(tools._rough_wave(tools._manifest([part]),[req],scratch=2))
+            self.assertFalse(tools._rough_wave(tools._manifest([part]),[{}]*(tools.MAX_MEMBERS+1)))
+
+    def test_abrupt_gap_worker_shell_is_drained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);d=root/'03.gap_filling'/'job';d.mkdir(parents=True)
+            (d/'run.sh').write_text('echo $$ > child; kill -KILL "$PPID"; sleep .6; touch orphan-output\n')
+            (d.parent/'job_manager_config.json').write_text(json.dumps(dict(jobs=[dict(chromosome='chr',gap_id=1,
+                direction='bidirectional',job_name='job',job_dir=str(d))])))
+            with self.assertRaisesRegex(RuntimeError,'Broken worker pool'):
+                JobExecutor(root,workers=1,total_cpu=1).execute_jobs()
+            self.assertFalse(Path('/proc',(d/'child').read_text().strip()).exists());time.sleep(.65)
+            self.assertFalse((d/'orphan-output').exists())
+
+    def test_abrupt_tel_worker_cancels_other_group_and_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);running=root/'running';later=root/'admitted'
+            def endpoint(i):
+                if i==0:
+                    until(lambda:running.exists() and running.stat().st_size); os._exit(7)
+                if i==1:
+                    subprocess.run(['sh','-c',f'echo $$ > {running}; exec sleep 15'],check=True)
+                else: later.touch()
+            start=time.monotonic()
+            with self.assertRaisesRegex(RuntimeError,'Broken worker pool'):
+                tel._map_ends(endpoint,[(0,),(1,),(2,)],2,4)
+            self.assertLess(time.monotonic()-start,5)
+            self.assertFalse(Path('/proc', running.read_text().strip()).exists());self.assertFalse(later.exists())

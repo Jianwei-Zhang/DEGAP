@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 from ExtensionConsensus import anchored_consensus
-from ResourceLeaseClient import BrokerClient, BrokerUnavailableError, request, round_threads
+from ResourceLeaseClient import cli_threads, assembly_policy, BrokerClient, BrokerUnavailableError, request, round_threads
 import shlex
 
 class HifiasmExecutionError(RuntimeError):
@@ -1053,8 +1053,8 @@ class FindExtensionContigs(object):
 		# Build hifiasm command based on data type
 		# Real assembler decisions under a different -t need a paired biological
 		# qualification. Scans may lend CPUs without changing this native recipe.
-		elastic = os.environ.get('DEGAP_ELASTIC_HIFIASM') == '1'
-		logical_threads = int(self.extensionReads.roundInput.elongation.base.thread)
+		elastic = assembly_policy() == 'elastic'
+		logical_threads = cli_threads(self.extensionReads.roundInput.elongation.base.thread)
 		threads = round_threads(logical_threads) if elastic else logical_threads
 
 		# Convert extension reads FASTA to FASTQ for hifiasm
@@ -1084,7 +1084,24 @@ class FindExtensionContigs(object):
 		def command(cpu):
 			return ['hifiasm', '-i', '-n', '1', '-o', hifiasmID, '-t', str(cpu), *mode_flags, *inputs]
 		self.hifiasmCommand = shlex.join(command(threads))
-		if os.path.exists(self.hifiasmResult)!=True or os.path.getsize(self.hifiasmResult)==0:
+		from ExtensionFamilies import atomic_json, fingerprint, read_json
+		from FamilyTools import content_hash
+		import ResourceLeaseClient
+		binding = dict(policy=assembly_policy(), logical_threads=logical_threads,
+		               helper=content_hash(ResourceLeaseClient.__file__), inputs=[content_hash(p) for p in inputs]) if all(Path(p).is_file() for p in inputs) else None
+		receipt_file = Path(self.hifiasmDir) / 'launch.json'
+		cached = Path(self.hifiasmResult).is_file() and Path(self.hifiasmResult).stat().st_size > 0
+		if cached:
+			receipt = read_json(receipt_file) if receipt_file.exists() else {}
+			if (binding is None or receipt.get('binding') != binding or receipt.get('digest') != fingerprint(receipt.get('launch'))
+			    or receipt.get('fasta') != content_hash(self.hifiasmResult)):
+				raise ValueError('Incompatible cached assembler recipe or artifact; use a new workspace')
+			self.assembly_launch = receipt['launch']
+			actual = self.assembly_launch['grant']['cpu']
+			if self.assembly_launch['argv'] != command(actual) or (not elastic and actual != logical_threads):
+				raise ValueError('Invalid cached assembler command')
+			self.hifiasmCommand = shlex.join(self.assembly_launch['argv'])
+		if not cached:
 			print(f"Executing hifiasm command: {self.hifiasmCommand}")
 
 			# Pre-execution checks
@@ -1210,6 +1227,9 @@ class FindExtensionContigs(object):
 					result = subprocess.run(self.hifiasmCommand, shell=True, capture_output=True, text=True,
 						timeout=3600, preexec_fn=set_limits)
 
+				self.assembly_launch = dict(policy=assembly_policy(), argv=shlex.split(self.hifiasmCommand),
+					executed_argv=grant["argv"] if client else shlex.split(self.hifiasmCommand),
+					grant={k: grant[k] for k in ("cpu", "peak_bytes", "lease_id")} if client else {"cpu":threads})
 				# Persist stdout/stderr
 				try:
 					with open(os.path.join(self.hifiasmDir, 'hifiasm.stdout.log'), 'w') as so:
@@ -1375,6 +1395,8 @@ class FindExtensionContigs(object):
 		if not os.path.exists(self.hifiasmResultInput):
 			raise HifiasmExecutionError("hifiasm produced no primary-contig GFA: " + self.hifiasmResultInput)
 
+		if cached and receipt.get('gfa') != content_hash(self.hifiasmResultInput):
+			raise ValueError('Cached assembler GFA changed')
 		try:
 			file1=open(self.hifiasmResultInput,'r')
 			file2=open(self.hifiasmResult,'w')
@@ -1396,6 +1418,10 @@ class FindExtensionContigs(object):
 			file1.close()
 			file2.close()
 			self.hifiasmResultDict=hifiasmResultDict
+			if not cached and hasattr(self,'assembly_launch'):
+				atomic_json(receipt_file, dict(binding=binding, launch=self.assembly_launch,
+				                               digest=fingerprint(self.assembly_launch), gfa=content_hash(self.hifiasmResultInput),
+				                               fasta=content_hash(self.hifiasmResult)))
 			print(f"Successfully processed hifiasm result file with {len(hifiasmResultDict)} contigs")
 
 		except Exception as e:

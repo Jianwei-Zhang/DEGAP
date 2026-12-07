@@ -5,7 +5,7 @@ import sys
 import re
 import getopt
 import subprocess
-from FamilyTools import shell_command, rg_extract_script, rg_count_script, mapped_bam, run_parallel, batched_rough_inputs, RoughScanError
+from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, RoughScanError
 from ResourceLeaseClient import BrokerUnavailableError
 import pysam
 import time
@@ -387,7 +387,7 @@ class FindExtensionReads(object):
 			if self.strict_tools:
 				result = mapped_bam(minimap_cmd, ont_potential_aln, [ont_input_sequence, ont_reads_to_use])
 			else:
-				result = shell_command(minimap_cmd, False)
+				result = mapper_command(minimap_cmd, False)
 
 			# Check return code and retry if failed (matches v1 behavior)
 			if result != 0:
@@ -395,7 +395,7 @@ class FindExtensionReads(object):
 				while result != 0:
 					print(f"ONT minimap2 command execution failed, return code: {result}")
 					print(f"Retry {minimaptag} of ONT minimap2 command...")
-					result = shell_command(minimap_cmd, self.strict_tools)
+					result = mapper_command(minimap_cmd, self.strict_tools)
 					minimaptag += 1
 					if minimaptag >= 3:
 						print("ONT minimap2 cannot do proper alignment!!!")
@@ -1593,7 +1593,7 @@ class FindExtensionReads(object):
 
 		# 5. 合并结果 - 先统计每个序列（kmer或rc）的总频次
 		seq_counts = defaultdict(int)  # 存储每个序列的总频次
-		count_files = glob.glob(os.path.join(temp_count_dir, "*.counts"))
+		count_files = [os.path.join(temp_count_dir, os.path.basename(p) + ".counts") for p in parts_list]
 
 		print(f"  处理完成，合并{len(count_files)}个统计文件...")
 
@@ -1716,7 +1716,7 @@ class FindExtensionReads(object):
 			print(f"[{platform.upper()}] Warning: 第一阶段提取出错: {e}")
 			return None, 0, 0, 0, 0
 		
-		stage1_files = glob.glob(f"{stage1_dir}/*.rough.fa")
+		stage1_files = [os.path.join(stage1_dir, os.path.basename(p) + ".rough.fa") for p in parts]
 		valid_stage1_files = [f for f in stage1_files if os.path.getsize(f) > 0]
 		print(f"[{platform.upper()}] 粗筛完成: {len(valid_stage1_files)} 个有效文件，耗时 {time.time() - start_time:.2f}秒")
 		
@@ -1788,8 +1788,8 @@ class FindExtensionReads(object):
 		print(f"[{platform.upper()}] Step 4: 归并结果...")
 		output_file = os.path.join(output_dir, f"{platform}.kmer.Reads.{flag}.fa")
 		
-		final_files = glob.glob(f"{stage2_dir}/*.final.fa")
-		top1_files = glob.glob(f"{stage1_dir}/*.top1.fa")
+		final_files = [os.path.join(stage2_dir, os.path.basename(p) + ".final.fa") for p in valid_stage1_files]
+		top1_files = [os.path.join(stage1_dir, os.path.basename(p) + ".top1.fa") for p in parts]
 		
 		read_count = 0
 		top1_count = 0
@@ -1810,7 +1810,7 @@ class FindExtensionReads(object):
 			
 			# 归并 top1 补充（去重）
 			for top1_file in top1_files:
-				if os.path.getsize(top1_file) == 0:
+				if not os.path.exists(top1_file) or os.path.getsize(top1_file) == 0:
 					continue
 				with open(top1_file, 'r') as f:
 					current_lines = []
@@ -1977,8 +1977,8 @@ class FindExtensionReads(object):
 		hifi_reads_part_dir = os.path.join(base_out_dir, "hifi_reads_part")
 		ont_reads_part_dir = os.path.join(base_out_dir, "ont_reads_part")
 		
-		hifi_parts = glob.glob(f"{hifi_reads_part_dir}/*.fa*") if os.path.exists(hifi_reads_part_dir) else []
-		ont_parts = glob.glob(f"{ont_reads_part_dir}/*.fa*") if os.path.exists(ont_reads_part_dir) else []
+		hifi_parts = sorted(glob.glob(f"{hifi_reads_part_dir}/*.fa*")) if os.path.exists(hifi_reads_part_dir) else []
+		ont_parts = sorted(glob.glob(f"{ont_reads_part_dir}/*.fa*")) if os.path.exists(ont_reads_part_dir) else []
 		
 		print(f"找到HiFi分片: {len(hifi_parts)}个")
 		print(f"找到ONT分片: {len(ont_parts)}个")
@@ -2408,7 +2408,7 @@ class FindExtensionReads(object):
 			print(f"Executing command: {commandline}")
 			start_time = time.time()
 
-			output = shell_command(commandline, self.strict_tools)
+			output = mapper_command(commandline, self.strict_tools)
 			minimaptag = 1
 
 			# Retry up to 3 times if failed (matches v1 behavior)
@@ -2416,7 +2416,7 @@ class FindExtensionReads(object):
 				while output != 0:
 					print(f"minimap2 command execution failed, return code: {output}")
 					print(f"Retry {minimaptag} of minimap2 command...")
-					output = shell_command(commandline, self.strict_tools)
+					output = mapper_command(commandline, self.strict_tools)
 					minimaptag += 1
 					if minimaptag >= 3:
 						print("minimap2 cannot do proper alignment!!!")
