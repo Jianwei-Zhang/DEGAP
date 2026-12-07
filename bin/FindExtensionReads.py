@@ -5,7 +5,7 @@ import sys
 import re
 import getopt
 import subprocess
-from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, RoughScanError
+from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError
 from ResourceLeaseClient import BrokerUnavailableError
 import pysam
 import time
@@ -1691,7 +1691,8 @@ class FindExtensionReads(object):
 			f.write(f"KMER_FILE=\"{kmer_file}\"\n")
 			f.write(f"OUTPUT_DIR=\"{stage1_dir}\"\n")
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
-			f.write('if [ "$#" -eq 2 ]; then PART_FILE="$1/$BASENAME.raw"; fi\n')
+			f.write('if [ "$#" -eq 2 ]; then PART_FILE="$1/$BASENAME.raw"; '
+			        'elif [ "$#" -eq 3 ] && [ "$1" = "--replay-output" ]; then OUTPUT_DIR="$2"; fi\n')
 			f.write("RG_OUT=\"$OUTPUT_DIR/${BASENAME}.rough.fa\"\n")
 			f.write("TOP1_OUT=\"$OUTPUT_DIR/${BASENAME}.top1.fa\"\n")
 			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=self.strict_tools or compressed))
@@ -1706,8 +1707,19 @@ class FindExtensionReads(object):
 		start_time = time.time()
 		try:
 			with TemporaryDirectory(dir=output_dir, prefix=".rough-inputs-") as private:
-				batched = self.strict_tools and batched_rough_inputs(platform, parts, kmer_file, private)
-				run_parallel("rg-rough", stage1_script, parts_file, thread_num, private=private if batched else None)
+				plan = self.strict_tools and batched_rough_inputs(platform, parts, kmer_file, private)
+				if isinstance(plan, DetachedRoughReplay):
+					staged = os.path.join(private, 'outputs')
+					os.mkdir(staged)
+					try:
+						run_parallel("rg-rough", stage1_script, parts_file, thread_num,
+						             script_args=('--replay-output', staged), validate_inputs=plan.validate)
+					finally:
+						plan.validate(parts_file)  # Includes failed and empty scans; never publish partial output.
+					os.replace(staged, stage1_dir)
+				else:
+					run_parallel("rg-rough", stage1_script, parts_file, thread_num,
+					             private=private if plan else None)
 		except subprocess.CalledProcessError as e:
 			if compressed and not self.strict_tools:
 				raise RoughScanError("Compressed rough-scan source could not be read") from e

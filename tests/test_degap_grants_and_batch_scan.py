@@ -94,16 +94,21 @@ class Broker(socketserver.UnixStreamServer):
         return dict(status='ok')
 
 
+def start_broker(test):
+    path = test.root/'broker'
+    server = Broker(path)
+    thread = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=.01)); thread.start()
+    test.addCleanup(server.server_close); test.addCleanup(thread.join); test.addCleanup(server.shutdown)
+    env = patch.dict(os.environ, CGAT_RESOURCE_BROKER=str(path), CGAT_RESOURCE_TOKEN='test-only', CGAT_RESOURCE_SCOPE='test:run')
+    env.start(); test.addCleanup(env.stop)
+    return server
+
+
 class GrantTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        path = self.root/'broker'
-        self.server = Broker(path)
-        thread = threading.Thread(target=self.server.serve_forever, kwargs=dict(poll_interval=.01)); thread.start()
-        self.addCleanup(self.server.server_close); self.addCleanup(thread.join); self.addCleanup(self.server.shutdown)
-        env = patch.dict(os.environ, CGAT_RESOURCE_BROKER=str(path), CGAT_RESOURCE_TOKEN='test-only', CGAT_RESOURCE_SCOPE='test:run')
-        env.start(); self.addCleanup(env.stop)
+        self.server = start_broker(self)
         self.client = BrokerClient.from_env()
 
     def test_admission_failure_never_executes(self):
@@ -617,7 +622,7 @@ class ScanTests(unittest.TestCase):
             return route(*args)
         def observe(*args):
             result = tools.batched_rough_inputs(*args)
-            self.assertFalse(result)
+            self.assertIsInstance(result, tools.DetachedRoughReplay)
             self.assertFalse(list(Path(args[3]).iterdir()), 'partial spools published')
             detached.set()
             return result
@@ -630,6 +635,84 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(self.pipeline('follower', 1), expected)
             self.assertTrue(leader.result(timeout=5))
         self.assertFalse(list(self.runtime.rglob('wave-*')))
+
+    def test_detached_replay_held_slot_binds_original_inputs(self):
+        expected = self.pipeline('reference', 1)
+        self.assertEqual(expected[1], b'>dup second\nATATATAT\n>interior\nGTGTATAT\n')
+        server = start_broker(self)
+        client = BrokerClient.from_env()
+        word = self.root/'leader.words'; word.write_text('ACAC\n')
+        marker = self.root/'native-started'
+        hook = self.root/'bash-env'
+        hook.write_text(f'if [[ "$0" == */hifi_stage1.sh ]]; then touch "{marker}"; fi\n')
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                route_queued, rough_queued = threading.Event(), threading.Event()
+                leader_out = self.root/f'leader-{changed}'; leader_out.mkdir()
+                release = self.root/f'release-{changed}'
+                follower = threading.local()
+                clock = NS(sleep=time.sleep, monotonic=lambda: time.monotonic() +
+                           (1801 if getattr(follower, 'active', False) and route_queued.is_set() else 0))
+                def dispatch(msg):
+                    reply = Broker.dispatch(server, msg)
+                    if reply['status'] == 'queued':
+                        {'rg-route': route_queued, 'rg-rough': rough_queued}[msg['stage']].set()
+                    return reply
+                def replay():
+                    follower.active = True
+                    return self.pipeline(f'replay-{changed}', 1)
+                marker.unlink(missing_ok=True)
+                with patch.object(server, 'dispatch', dispatch), patch.object(tools, 'time', clock), \
+                        patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(self.runtime), BASH_ENV=str(hook)), \
+                        ThreadPoolExecutor(3) as pool:
+                    holder = pool.submit(client.run_supervised,
+                                         ['sh','-c',f'while [ ! -f {release} ]; do sleep .05; done'],
+                                         req_dict=request('holder','fixture',1,24<<30), timeout=15)
+                    try:
+                        until(lambda: client.status()['active_leases'] == 1)
+                        leader = pool.submit(tools.batched_rough_inputs, 'hifi', self.parts, word, leader_out)
+                        until(lambda: list(self.runtime.rglob('*.req')))
+                        reader = pool.submit(replay)
+                        self.assertTrue(rough_queued.wait(6) and route_queued.is_set())
+                        if changed:
+                            shard = self.parts[1]; original = shard.read_bytes()
+                            shard.write_bytes(original.replace(b'ATAT', b'CCCC'))
+                        release.touch()
+                        if changed:
+                            with self.assertRaisesRegex(tools.RoughScanError, 'Detached rough scan input changed'):
+                                reader.result(6)
+                            with self.assertRaises(tools.RoughScanError):
+                                leader.result(6)
+                            self.assertFalse(list(leader_out.iterdir()))
+                            out = self.root/'replay-True-1'
+                            self.assertFalse(list((out/'temp_hifi_stage1').iterdir()))
+                            self.assertFalse(list(out.glob('.rough-inputs-*')))
+                            self.assertFalse(marker.exists(), 'rebound native scan was launched')
+                        else:
+                            self.assertEqual(reader.result(8), expected)
+                            self.assertTrue(leader.result(6) and marker.exists())
+                        self.assertEqual(holder.result(6)[0], 0)
+                        self.assertEqual(client.status()['active_leases'], 0)
+                    finally:
+                        release.touch()
+
+    def test_detached_empty_scan_revalidates_before_publication(self):
+        # Native scan really emits empty files. Change only the request pattern
+        # after native exit, before the caller can publish or decide no-hit.
+        self.parts = [self.parts[2]]
+        def detached(platform, parts, words, private):
+            return tools.DetachedRoughReplay(tuple(tools._manifest(parts)), words, words.read_bytes())
+        def finish(stage, script, manifest, threads, **kwargs):
+            tools.run_parallel(stage, script, manifest, threads, **kwargs)
+            outputs = list(Path(kwargs['script_args'][1]).glob('*.rough.fa'))
+            self.assertEqual([p.read_bytes() for p in outputs], [b''])
+            (Path(manifest).parent/'words').write_text('CCCC\n')
+        with patch.object(reads, 'batched_rough_inputs', detached), patch.object(reads, 'run_parallel', finish):
+            with self.assertRaisesRegex(tools.RoughScanError, 'Detached rough scan input changed'):
+                self.pipeline('empty', 1)
+        out = self.root/'empty-1'
+        self.assertFalse(list((out/'temp_hifi_stage1').iterdir()))
+        self.assertFalse(list(out.glob('.rough-inputs-*')))
 
     def test_corrupt_gzip_fails_all_waiters_and_reference(self):
         self.parts[0].write_bytes(self.parts[0].read_bytes()[:-5])

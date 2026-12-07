@@ -9,6 +9,7 @@ import tempfile
 import shutil
 import fcntl
 import uuid
+from dataclasses import dataclass
 from contextlib import contextmanager
 from contextlib import ExitStack
 from pathlib import Path
@@ -108,14 +109,16 @@ def _stream_part_command():
     return f'{py} {helper} stream-part "$PART_FILE"'
 
 
-def run_parallel(stage, script, manifest, threads, *, private=None):
+def run_parallel(stage, script, manifest, threads, *, private=None, script_args=(), validate_inputs=None):
     from ResourceLeaseClient import BrokerClient, request, round_threads
     client = BrokerClient.from_env()
     threads = round_threads(threads)
     def argv(cpu):
+        if validate_inputs is not None:
+            validate_inputs(manifest)  # For managed jobs the argv binder runs after admission.
         print(f"[grant] {stage}: parallel -j {cpu} manifest={manifest}", flush=True)
         return ['parallel', '--will-cite', '-j', str(cpu), 'bash', str(script),
-                *([str(private)] if private else []), '::::', str(manifest)]
+                *([str(private)] if private else []), *script_args, '::::', str(manifest)]
     if client is None:
         subprocess.run(argv(threads), check=True)
     else:
@@ -326,6 +329,25 @@ def _manifest(parts):
     return rows
 
 
+@dataclass(frozen=True)
+class DetachedRoughReplay:
+    """The original wave request, not a new snapshot taken after admission."""
+    manifest: tuple
+    patterns: Path
+    pattern_bytes: bytes
+
+    def validate(self, parts_file):
+        # Validate the ordered path list GNU parallel actually consumes.
+        try:
+            with open(parts_file) as paths, self.patterns.open('rb') as words:
+                manifest = tuple(_manifest(line.rstrip('\n') for line in paths))
+                data = words.read(len(self.pattern_bytes) + 1)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RoughScanError('Detached rough scan input unavailable') from exc
+        if manifest != self.manifest or data != self.pattern_bytes:
+            raise RoughScanError('Detached rough scan input changed')
+
+
 class _RoughRouter:
     """Aho-Corasick over literal, case-sensitive DNA bytes; output bits are requests.
 
@@ -497,6 +519,7 @@ def _pid_epoch(pid):
 
 
 def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
+    """Return True for verified spools, False for plain scan, or a bound detached replay."""
     root = os.environ.get('DEGAP_SCAN_RUNTIME')
     if not root or os.environ.get('RIPGREP_CONFIG_PATH') or os.environ.get('DEGAP_DISABLE_BATCH_SCAN'):
         return False
@@ -592,9 +615,7 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                     raise RoughScanError('Rough scan leader unavailable')
                 if snapshot.read_bytes() != data:
                     raise RoughScanError('Rough patterns changed before replay')
-                # The strict caller now runs its private exact reader with the
-                # normal admission checks; this is not permission to launch.
-                return False
+                return DetachedRoughReplay(tuple(manifest), Path(patterns), data)
             if not json.loads((wave/'result').read_text()):
                 return False
             for basename, *_ in manifest:
