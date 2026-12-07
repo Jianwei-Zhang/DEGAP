@@ -653,3 +653,60 @@ class SubtractionTests(unittest.TestCase):
             routing={"kmer_filter": False, "read_subtraction": "off", "baseline": str(self.baseline)},
         )
         self.assertTrue(resumed["skipped"])
+
+    def test_parallel_telomere_motif_scan_matches_serial_and_regex_exactly(self):
+        import random
+        from ReadStore import FaiReadStore, iter_fasta_range
+        from TelSeekerPart1 import _strand_patterns, _exact_units, classify_read_by_terminal_telomere
+
+        rng = random.Random(2026)
+        fa = self.root / "motif_parity.fa"
+        seqs = []
+        with fa.open("w") as out:
+            for i in range(60):
+                s = "".join(rng.choices("ACGT", k=3000))
+                if i == 5:
+                    s = "TTTAGGG" * 70 + s[490:]
+                elif i == 12:
+                    s = s[:1200] + "CCCTAAACCCTAAA" + s[1214:]
+                elif i == 23:
+                    s = s[:800] + "TTTAGGG" + "ACGT" + "TTTAGGG" + s[818:]
+                elif i == 31:
+                    s = s[:1500] + "GGTTTAG" + "A" * 7 + "GTTTAGG" + s[1521:]
+                elif i == 44:
+                    # Separated by 8 > 7 bp: must NOT trigger interstitial motif unless another pair exists
+                    s = "A" * 1000 + "TTTAGGG" + "C" * 8 + "TTTAGGG" + "A" * 1000
+                seqs.append(s)
+                out.write(f">r{i}\n{s}\n")
+
+        limits = dict(motif="TTTAGGG", tel_n=100, tel_r=0.6, tel_mm=0)
+        strands = _strand_patterns("TTTAGGG")
+        def legacy_has_motif(seq):
+            if classify_read_by_terminal_telomere(seq, "TTTAGGG", 100, 0.6, 0)["passed"]:
+                return True
+            upper = seq.upper()
+            for pats in strands:
+                prev = -len(seq) - 8
+                for hit in _exact_units(pats, 7).finditer(upper):
+                    if hit.start() - prev <= 7:
+                        return True
+                    prev = hit.end()
+            return False
+
+        for i, s in enumerate(seqs):
+            self.assertEqual(sub._has_telomere_motif(s, limits), legacy_has_motif(s), f"read {i}")
+
+        mask = bytearray([1] * len(seqs))
+        mask[5] = 0  # skipped by PAF mask
+        with FaiReadStore(fa, directory=self.root) as store:
+            serial = {
+                i for i, (_, _, s) in enumerate(iter_fasta_range(fa, 0, fa.stat().st_size))
+                if mask[i] and sub._has_telomere_motif(s, limits)
+            }
+            parallel = sub._scan_telomere_motifs_parallel(fa, store, mask, limits, threads=4)
+        self.assertEqual(parallel, serial)
+        self.assertIn(12, parallel)
+        self.assertIn(23, parallel)
+        self.assertIn(31, parallel)
+        self.assertNotIn(5, parallel)
+        self.assertNotIn(44, parallel)
