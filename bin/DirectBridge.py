@@ -4,20 +4,29 @@ Coordinates in the evidence are zero-based half-open, including on reverse hits.
 The reference of a PAF is the set of original gap-facing windows.
 """
 
+from contextlib import contextmanager
+import ctypes
 import difflib
+import errno
 import hashlib
 import heapq
+import inspect
 import json
+import math
 import os
 import queue
 import re
+import select
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,50 +39,142 @@ REPEAT_COSINE_FLOOR = 0.85
 # Cap minimap2 mid_occ on short (50 kb) wings so pure-satellite flanks cannot
 # escalate quantile(1-f) to the default 500 ceiling and livelock chaining.
 WING_MINIMIZER_BOUNDS = "40,50"
-# Single-part target guardrail (minimap2 default -I is 4G = 4,000,000,000 bases).
-SINGLE_PART_TARGET_MAX_BASES = 2_000_000_000
+# Conservative upper pre-check before live single-part target index verification.
+SINGLE_PART_TARGET_MAX_BASES = 4_000_000_000
 QUERY_CHUNK_MIN_THREADS = 4
 QUERY_CHUNK_MIN_BASES = 2_000_000
 QUERY_CHUNK_MAX_READ_POOL_BYTES = 512 * 1024 * 1024
 QUERY_CHUNK_READ_MIN_MEAN_BP = 50_000
 QUERY_CHUNK_MAX_CHUNKS = 8
+SCRATCH_SAFETY_MARGIN_BYTES = 64 * 1024 * 1024
+_BROKER_MAX_LINE = 65536
+_LINUX = sys.platform.startswith("linux")
 _CIGAR_RE = re.compile(r"(\d+)([=XID])")
+_IDX_PART_RE = re.compile(r"loaded/built the index for (\d+) target sequence\(s\)")
+_EXEC_GATE = (
+    "import os,sys\n"
+    "fd=int(sys.argv[1]); go=os.read(fd,1); os.close(fd)\n"
+    "if go != b'1': sys.exit(125)\n"
+    "try:\n"
+    "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(127)\n"
+    "except PermissionError:\n"
+    "    sys.exit(126)\n"
+)
 
 
 class BrokerUnavailableError(RuntimeError):
     """Raised when CGAT_RESOURCE_BROKER is configured but unavailable or denies a lease."""
 
 
+class _CancelledError(RuntimeError):
+    """Internal signal raised when a sibling failure cancels concurrent work."""
+
+
+class _CancelToken:
+    """Thread-safe cancellation signal shared across libraries, waves, broker polling, and children."""
+
+    def __init__(self, parent=None):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks = []
+        if parent is not None:
+            parent.add_callback(self.cancel)
+            if parent.is_set():
+                self._event.set()
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def wait(self, timeout):
+        return self._event.wait(timeout)
+
+    def add_callback(self, fn):
+        call_now = False
+        with self._lock:
+            if self._event.is_set():
+                call_now = True
+            else:
+                self._callbacks.append(fn)
+        if call_now:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def remove_callback(self, fn):
+        with self._lock:
+            try:
+                self._callbacks.remove(fn)
+            except ValueError:
+                pass
+
+    def cancel(self):
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._event.set()
+            cbs = list(self._callbacks)
+            self._callbacks.clear()
+        for fn in cbs:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _unique_attempt_id(label):
+    return f"{label}.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+
+
 def _proc_start_ticks(pid):
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        rparen = stat.rfind(")")
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+        rparen = stat.rfind(b")")
         if rparen < 0:
             return None
         fields = stat[rparen + 2 :].split()
-        return fields[19] if len(fields) > 19 else None
+        return fields[19].decode("ascii") if len(fields) > 19 else None
     except OSError:
         return None
 
 
-def _reap_process_group(pgid, proc):
+def _pgid_gone(pgid):
     try:
-        os.killpg(pgid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _kill_process_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+
+
+def _terminate_and_reap_group(proc, *, grace_seconds=0.15):
+    """Bounded TERM -> KILL -> reap for a standalone session-leader process group."""
+    pgid = proc.pid
+    _kill_process_group(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and _pgid_gone(pgid):
+            return
+        time.sleep(0.01)
+    _kill_process_group(pgid, signal.SIGKILL)
     try:
-        proc.wait(timeout=2.0)
-        return
-    except subprocess.TimeoutExpired:
+        proc.wait(timeout=3.0)
+    except (subprocess.TimeoutExpired, OSError):
         pass
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    try:
-        proc.wait()
-    except OSError:
-        pass
+    end = time.monotonic() + 2.0
+    while not _pgid_gone(pgid) and time.monotonic() < end:
+        _kill_process_group(pgid, signal.SIGKILL)
+        time.sleep(0.01)
 
 
 def _wait_process(proc):
@@ -94,6 +195,108 @@ def _wait_process(proc):
     return proc.wait(), None
 
 
+def _encode_json_line(payload):
+    return (json.dumps(payload, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _read_json_line(stream, *, max_line=_BROKER_MAX_LINE):
+    line = stream.readline(max_line + 1)
+    if not line or not line.endswith(b"\n") or len(line) > max_line:
+        raise BrokerUnavailableError("Incomplete or oversized broker response")
+    try:
+        resp = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BrokerUnavailableError("Resource broker returned invalid JSON") from exc
+    if not isinstance(resp, dict):
+        raise BrokerUnavailableError("Resource broker returned non-object response")
+    return resp
+
+
+def _validate_grant(resp, *, min_cpu, desired_cpu):
+    lease_id = resp.get("lease_id")
+    if not isinstance(lease_id, str) or not lease_id.strip():
+        raise BrokerUnavailableError("Resource broker grant missing valid lease_id")
+    cpu = resp.get("cpu")
+    if type(cpu) is not int or not (min_cpu <= cpu <= desired_cpu):
+        raise BrokerUnavailableError(
+            f"Resource broker grant cpu={cpu!r} out of bounds [{min_cpu}, {desired_cpu}]"
+        )
+    peak = resp.get("peak_bytes")
+    if type(peak) is not int or peak < 1:
+        raise BrokerUnavailableError("Resource broker grant missing valid peak_bytes")
+    epoch = resp.get("epoch")
+    if type(epoch) is not int or epoch < 0:
+        raise BrokerUnavailableError("Resource broker grant missing valid epoch")
+    expires = resp.get("expires_mono")
+    if (
+        type(expires) not in (int, float)
+        or not math.isfinite(expires)
+        or expires <= time.monotonic()
+    ):
+        raise BrokerUnavailableError("Resource broker grant missing or expired expires_mono")
+    source = resp.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise BrokerUnavailableError("Resource broker grant missing valid source")
+    headroom = resp.get("headroom_bytes")
+    if headroom is not None and (type(headroom) is not int or headroom < 0):
+        raise BrokerUnavailableError("Resource broker grant invalid headroom_bytes")
+    return resp
+
+
+@contextmanager
+def _watch_exit(pid):
+    """Observe child exit without reaping (keeping PID pinned until descendants drain)."""
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        yield lambda: os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    else:
+        with select.kqueue() as kq:
+            event = select.kevent(
+                pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            kq.control([event], 0, 0)
+            yield lambda: bool(kq.control([], 1, 0))
+
+
+def _thread_children_pids():
+    try:
+        text = Path("/proc/thread-self/children").read_text().strip()
+    except OSError:
+        return []
+    return [int(tok) for tok in text.split() if tok.isdecimal()]
+
+
+def _drain_guardian_group(pgid, *, timeout=5.0):
+    """Kill and reap every child adopted by this private subreaper until pgid is provably gone."""
+    end = time.monotonic() + timeout
+    while True:
+        if _LINUX:
+            try:
+                got, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                if _pgid_gone(pgid):
+                    return
+                _kill_process_group(pgid, signal.SIGKILL)
+            else:
+                if got:
+                    continue
+                _kill_process_group(pgid, signal.SIGKILL)
+                for pid in _thread_children_pids():
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+        elif _pgid_gone(pgid):
+            return
+        else:
+            _kill_process_group(pgid, signal.SIGKILL)
+        if time.monotonic() >= end:
+            raise BrokerUnavailableError("process group did not drain")
+        time.sleep(0.01)
+
+
 class _BrokerClient:
     """Compact stdlib-only Unix-socket client for CGAT_RESOURCE_BROKER (fail-closed)."""
 
@@ -105,42 +308,42 @@ class _BrokerClient:
     @classmethod
     def from_env(cls, env=None):
         mapping = os.environ if env is None else env
-        sock = (mapping.get("CGAT_RESOURCE_BROKER") or "").strip()
-        if not sock:
+        if "CGAT_RESOURCE_BROKER" not in mapping:
             return None
-        token = mapping.get("CGAT_RESOURCE_TOKEN", "")
-        scope = (mapping.get("CGAT_RESOURCE_SCOPE") or "directbridge").strip()
-        return cls(sock, token, scope)
+        raw_addr = mapping["CGAT_RESOURCE_BROKER"]
+        if (
+            not isinstance(raw_addr, str)
+            or not raw_addr
+            or raw_addr != raw_addr.strip()
+            or not os.path.isabs(raw_addr)
+        ):
+            raise BrokerUnavailableError("Invalid CGAT_RESOURCE_BROKER configuration")
+        token = mapping.get("CGAT_RESOURCE_TOKEN")
+        if not isinstance(token, str) or not token:
+            raise BrokerUnavailableError("Missing CGAT_RESOURCE_TOKEN configuration")
+        if "CGAT_RESOURCE_SCOPE" in mapping:
+            scope = mapping["CGAT_RESOURCE_SCOPE"]
+            if not isinstance(scope, str) or not scope.strip() or len(scope) > 512:
+                raise BrokerUnavailableError("Invalid CGAT_RESOURCE_SCOPE configuration")
+        else:
+            scope = "directbridge"
+        return cls(raw_addr, token, scope)
 
-    def _rpc(self, payload, *, timeout=30.0):
-        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    def _rpc(self, payload, *, timeout=15.0):
+        wire = _encode_json_line(payload)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(timeout)
                 sock.connect(self.socket_path)
                 sock.sendall(wire)
-                buf = bytearray()
-                while True:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    if b"\n" in chunk:
-                        break
+                with sock.makefile("rb") as reader:
+                    return _read_json_line(reader)
+        except BrokerUnavailableError:
+            raise
         except OSError as exc:
             raise BrokerUnavailableError(
                 f"Resource broker communication failed on {self.socket_path}: {exc}"
             ) from exc
-        if not buf:
-            raise BrokerUnavailableError("Resource broker closed connection without response")
-        line = bytes(buf).split(b"\n", 1)[0]
-        try:
-            resp = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BrokerUnavailableError("Resource broker returned invalid JSON") from exc
-        if not isinstance(resp, dict):
-            raise BrokerUnavailableError("Resource broker returned non-object response")
-        return resp
 
     def acquire(
         self,
@@ -153,10 +356,15 @@ class _BrokerClient:
         scratch_bytes=0,
         io_class="cpu_mem",
         retry_class="non_evictable",
-        wait_seconds=5.0,
+        wait_seconds=0.0,
         timeout_seconds=None,
         poll_interval=0.25,
+        cancel=None,
+        control_sock=None,
+        caller_pid=None,
     ):
+        min_c = max(1, int(min_cpu))
+        des_c = max(min_c, int(desired_cpu))
         deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
         req = {
             "op": "request",
@@ -164,39 +372,53 @@ class _BrokerClient:
             "scope": self.scope,
             "attempt": str(attempt),
             "stage": str(stage),
-            "min_cpu": max(1, int(min_cpu)),
-            "desired_cpu": max(1, int(desired_cpu)),
-            "peak_bytes": max(0, int(peak_bytes)),
+            "min_cpu": min_c,
+            "desired_cpu": des_c,
+            "peak_bytes": max(1, int(peak_bytes)),
             "scratch_bytes": max(0, int(scratch_bytes)),
             "io_class": str(io_class),
             "retry_class": str(retry_class),
             "wait_seconds": float(wait_seconds),
         }
         while True:
+            if cancel is not None and cancel.is_set():
+                raise _CancelledError("Broker lease polling cancelled by sibling failure")
+            if control_sock is not None:
+                if caller_pid is not None and os.getppid() != caller_pid:
+                    raise BrokerUnavailableError("caller disconnected before launch")
+                ready, _, _ = select.select([control_sock], [], [], 0)
+                if ready:
+                    sig_byte = control_sock.recv(1)
+                    if sig_byte == b"C":
+                        raise _CancelledError("Broker lease polling cancelled by sibling failure")
+                    raise BrokerUnavailableError("caller disconnected before launch")
             resp = self._rpc(req)
             status = resp.get("status")
             if status == "grant":
-                lease_id = resp.get("lease_id")
-                try:
-                    cpu = int(resp.get("cpu", 0))
-                except (TypeError, ValueError):
-                    cpu = 0
-                if not isinstance(lease_id, str) or not lease_id or cpu < 1:
-                    raise BrokerUnavailableError("Resource broker returned malformed grant")
-                return resp
+                return _validate_grant(resp, min_cpu=min_c, desired_cpu=des_c)
             if status == "queued":
                 if deadline is not None and time.monotonic() >= deadline:
                     raise BrokerUnavailableError(
                         f"Resource broker timed out waiting for lease ({resp.get('reason', 'queued')})"
                     )
-                try:
-                    retry_after = float(resp.get("retry_after", poll_interval))
-                except (TypeError, ValueError):
-                    retry_after = poll_interval
-                sleep_s = min(5.0, max(0.01, retry_after))
+                retry_raw = resp.get("retry_after", poll_interval)
+                if type(retry_raw) not in (int, float) or not math.isfinite(retry_raw) or retry_raw < 0:
+                    raise BrokerUnavailableError("Resource broker returned invalid retry_after")
+                sleep_s = min(5.0, max(0.01, float(retry_raw)))
                 if deadline is not None:
                     sleep_s = min(sleep_s, max(0.0, deadline - time.monotonic()))
-                time.sleep(sleep_s)
+                if control_sock is not None:
+                    ready, _, _ = select.select([control_sock], [], [], sleep_s)
+                    if ready:
+                        sig_byte = control_sock.recv(1)
+                        if sig_byte == b"C":
+                            raise _CancelledError("Broker lease polling cancelled by sibling failure")
+                        raise BrokerUnavailableError("caller disconnected before launch")
+                elif cancel is not None:
+                    if cancel.wait(sleep_s):
+                        raise _CancelledError("Broker lease polling cancelled by sibling failure")
+                else:
+                    time.sleep(sleep_s)
                 continue
             reason = resp.get("reason") or status or "unknown"
             detail = resp.get("detail")
@@ -217,6 +439,27 @@ class _BrokerClient:
         if resp.get("status") != "ok":
             raise BrokerUnavailableError(
                 f"Resource broker rejected started notification: {resp.get('reason', resp.get('status'))}"
+            )
+
+    def status(self, *, lease_id=None):
+        payload = {"op": "status", "token": self.token}
+        if lease_id is not None:
+            payload["lease_id"] = lease_id
+        resp = self._rpc(payload)
+        if resp.get("status") != "ok":
+            raise BrokerUnavailableError(
+                f"Resource broker rejected status query: {resp.get('reason', resp.get('status'))}"
+            )
+        return resp
+
+    def cancel_scope(self, *, disconnected=False):
+        payload = {"op": "cancel", "token": self.token, "scope": self.scope}
+        if disconnected:
+            payload["disconnected"] = True
+        resp = self._rpc(payload)
+        if resp.get("status") != "ok":
+            raise BrokerUnavailableError(
+                f"Resource broker rejected cancel: {resp.get('reason', resp.get('status'))}"
             )
 
     def finished(self, lease_id, *, exit_status="ok", observed_peak_bytes=None):
@@ -244,49 +487,282 @@ class _BrokerClient:
         peak_bytes,
         stdout_path,
         scratch_bytes=0,
+        stderr_path=None,
+        cancel=None,
     ):
-        grant = self.acquire(
-            attempt=attempt,
-            stage=stage,
-            desired_cpu=desired_cpu,
-            peak_bytes=peak_bytes,
-            scratch_bytes=scratch_bytes,
-        )
-        lease_id = grant["lease_id"]
-        granted_cpu = max(1, int(grant["cpu"]))
-        cmd = argv_builder(granted_cpu)
-        proc = None
-        pgid = None
-        exit_status = "error"
-        observed_peak = None
-        main_exc = None
+        if cancel is not None and cancel.is_set():
+            raise _CancelledError("Supervised task cancelled before lease acquisition")
+        # Build command template with a sentinel so the guardian can substitute granted_cpu
+        # dynamically while keeping request/started/finished owned by the same guardian peer.
+        cpu_sentinel = "__CGAT_GRANTED_CPU__"
+        cmd_template = [os.fsdecode(v) for v in argv_builder(cpu_sentinel)]
+        # Open output files BEFORE spawning guardian / acquiring a lease.
+        out_fh = Path(stdout_path).open("wb")
+        err_fh = Path(stderr_path).open("wb") if stderr_path is not None else None
         try:
-            with Path(stdout_path).open("wb") as out:
-                proc = subprocess.Popen(cmd, stdout=out, start_new_session=True)
-                pgid = proc.pid
-                start_ticks = _proc_start_ticks(proc.pid)
-                self.started(lease_id, pid=proc.pid, pgid=pgid, start_ticks=start_ticks)
-                rc_code, observed_peak = _wait_process(proc)
+            attempt_id = _unique_attempt_id(attempt)
+            parent_sock, child_sock = socket.socketpair()
+            gproc = None
+            cancel_sent = threading.Event()
+
+            def _signal_guardian_cancel():
+                if not cancel_sent.is_set():
+                    cancel_sent.set()
+                    try:
+                        parent_sock.sendall(b"C")
+                    except OSError:
+                        pass
+
+            with parent_sock, child_sock:
+                gproc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-B",
+                        os.path.abspath(__file__),
+                        "--broker-guardian",
+                        str(child_sock.fileno()),
+                    ],
+                    pass_fds=(child_sock.fileno(),),
+                    start_new_session=True,
+                    stdout=out_fh,
+                    stderr=err_fh,
+                )
+                child_sock.close()
+                if cancel is not None:
+                    cancel.add_callback(_signal_guardian_cancel)
+                try:
+                    parent_sock.sendall(
+                        _encode_json_line(
+                            {
+                                "address": self.socket_path,
+                                "token": self.token,
+                                "scope": self.scope,
+                                "attempt": attempt_id,
+                                "stage": str(stage),
+                                "min_cpu": 1,
+                                "desired_cpu": max(1, int(desired_cpu)),
+                                "peak_bytes": max(1, int(peak_bytes)),
+                                "scratch_bytes": max(0, int(scratch_bytes)),
+                                "caller_pid": os.getpid(),
+                                "cmd_template": cmd_template,
+                                "cpu_sentinel": cpu_sentinel,
+                            }
+                        )
+                    )
+                    with parent_sock.makefile("rb") as reader:
+                        result = _read_json_line(reader)
+                except BrokerUnavailableError:
+                    raise
+                except OSError as exc:
+                    raise BrokerUnavailableError("Lost broker process supervisor") from exc
+                finally:
+                    if cancel is not None:
+                        cancel.remove_callback(_signal_guardian_cancel)
+                    parent_sock.close()
+                    try:
+                        gproc.wait(timeout=15.0)
+                    except subprocess.TimeoutExpired as exc:
+                        _terminate_and_reap_group(gproc)
+                        raise BrokerUnavailableError("Broker supervisor drain timed out") from exc
+            if result.get("cancelled"):
+                raise _CancelledError("Broker-supervised task cancelled by sibling failure")
+            if "error" in result:
+                raise BrokerUnavailableError(result["error"])
+            rc_code = result.get("returncode")
+            grant = result.get("grant")
+            if type(rc_code) is not int or not isinstance(grant, dict):
+                raise BrokerUnavailableError("Supervisor returned malformed result")
+            final_cmd = [str(grant["cpu"]) if tok == cpu_sentinel else tok for tok in cmd_template]
             if rc_code != 0:
-                exit_status = f"exit_{rc_code}"
-                raise subprocess.CalledProcessError(rc_code, cmd)
-            exit_status = "ok"
-        except BaseException as exc:
-            main_exc = exc
-            if proc is not None and proc.poll() is None and pgid is not None:
-                _reap_process_group(pgid, proc)
-                exit_status = "cancelled"
-            raise
+                raise subprocess.CalledProcessError(rc_code, final_cmd)
+            return rc_code, grant
         finally:
+            out_fh.close()
+            if err_fh is not None:
+                err_fh.close()
+
+
+def _run_broker_guardian(control, spec):
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    if _LINUX:
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise BrokerUnavailableError("subreaper unavailable")
+    client = _BrokerClient(spec["address"], spec["token"], spec["scope"])
+    caller_pid = int(spec["caller_pid"])
+
+    try:
+        grant = client.acquire(
+            attempt=spec["attempt"],
+            stage=spec["stage"],
+            min_cpu=spec["min_cpu"],
+            desired_cpu=spec["desired_cpu"],
+            peak_bytes=spec["peak_bytes"],
+            scratch_bytes=spec["scratch_bytes"],
+            control_sock=control,
+            caller_pid=caller_pid,
+        )
+    except _CancelledError:
+        return {"cancelled": True}
+
+    lease_id = grant["lease_id"]
+    cpu_str = str(grant["cpu"])
+    sentinel = spec["cpu_sentinel"]
+    argv = [cpu_str if tok == sentinel else tok for tok in spec["cmd_template"]]
+
+    reader, writer = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _EXEC_GATE, str(reader), *argv],
+            start_new_session=True,
+            pass_fds=(reader,),
+        )
+    except BaseException:
+        os.close(writer)
+        raise
+    finally:
+        os.close(reader)
+
+    writer_open = True
+    started_ok = False
+    leader_done = False
+    sibling_cancelled = False
+    broker_cancelled = False
+    caller_disconnected = False
+    primary_err = None
+    observed_peak = None
+    rc_code = 1
+
+    try:
+        ticks = _proc_start_ticks(proc.pid) if _LINUX else None
+        client.started(lease_id, pid=proc.pid, pgid=proc.pid, start_ticks=ticks)
+        started_ok = True
+        with _watch_exit(proc.pid) as exited:
+            os.write(writer, b"1")
+            os.close(writer)
+            writer_open = False
+            next_status_check = time.monotonic() + 0.1
+            while True:
+                ready, _, _ = select.select([control], [], [], 0.05)
+                if ready:
+                    sig_byte = control.recv(1)
+                    if sig_byte == b"C":
+                        sibling_cancelled = True
+                        break
+                    caller_disconnected = True
+                    try:
+                        client.cancel_scope(disconnected=True)
+                    except BrokerUnavailableError:
+                        pass
+                    raise BrokerUnavailableError("caller disconnected")
+                if os.getppid() != caller_pid:
+                    caller_disconnected = True
+                    try:
+                        client.cancel_scope(disconnected=True)
+                    except BrokerUnavailableError:
+                        pass
+                    raise BrokerUnavailableError("caller disconnected")
+                now = time.monotonic()
+                if now >= next_status_check:
+                    next_status_check = now + 0.15
+                    st = client.status(lease_id=lease_id)
+                    if st.get("cancelled"):
+                        broker_cancelled = True
+                        raise BrokerUnavailableError("attempt cancelled")
+                if exited():
+                    leader_done = True
+                    break
+    except BaseException as exc:
+        primary_err = exc
+        raise
+    finally:
+        if writer_open:
             try:
-                self.finished(
+                os.close(writer)
+            except OSError:
+                pass
+        # Bounded TERM -> KILL across process group and any adopted descendants.
+        need_kill = (not leader_done) or (_LINUX and len(_thread_children_pids()) > 1)
+        if need_kill:
+            _kill_process_group(proc.pid, signal.SIGTERM)
+            if _LINUX:
+                for cpid in _thread_children_pids():
+                    if cpid != proc.pid:
+                        try:
+                            os.kill(cpid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            pass
+            grace_end = time.monotonic() + 0.15
+            while time.monotonic() < grace_end:
+                if _LINUX:
+                    others = [cpid for cpid in _thread_children_pids() if cpid != proc.pid]
+                    for cpid in others:
+                        try:
+                            os.waitpid(cpid, os.WNOHANG)
+                        except ChildProcessError:
+                            pass
+                    if not [cpid for cpid in _thread_children_pids() if cpid != proc.pid] and (
+                        leader_done or bool(os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+                    ):
+                        break
+                elif proc.poll() is not None and _pgid_gone(proc.pid):
+                    break
+                time.sleep(0.01)
+            _kill_process_group(proc.pid, signal.SIGKILL)
+            if _LINUX:
+                for cpid in _thread_children_pids():
+                    if cpid != proc.pid:
+                        try:
+                            os.kill(cpid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            pass
+        rc_code, observed_peak = _wait_process(proc)
+        _drain_guardian_group(proc.pid)
+
+        if sibling_cancelled or broker_cancelled or caller_disconnected:
+            exit_status = "cancelled"
+        elif started_ok and leader_done and rc_code == 0 and primary_err is None:
+            exit_status = "ok"
+        elif rc_code != 0:
+            exit_status = f"exit_{rc_code}"
+        else:
+            exit_status = "error"
+
+        if started_ok:
+            # Never suppress finished rejection when started was acknowledged.
+            client.finished(
+                lease_id,
+                exit_status=exit_status,
+                observed_peak_bytes=observed_peak,
+            )
+        else:
+            # If broker recorded a.pid before denying started (e.g., cancelled/draining),
+            # attempt to release the lease cleanly without masking the started error.
+            try:
+                client.finished(
                     lease_id,
                     exit_status=exit_status,
                     observed_peak_bytes=observed_peak,
                 )
             except BrokerUnavailableError:
-                if main_exc is None:
-                    raise
+                pass
+
+    return {"returncode": rc_code, "cancelled": sibling_cancelled, "grant": grant}
+
+
+def _broker_guardian_main(fd):
+    with socket.socket(fileno=fd) as control:
+        try:
+            with control.makefile("rb") as reader:
+                spec = _read_json_line(reader)
+            result = _run_broker_guardian(control, spec)
+        except Exception as exc:
+            result = {
+                "error": str(exc) if isinstance(exc, BrokerUnavailableError) else f"{type(exc).__name__}: {exc}"
+            }
+        try:
+            control.sendall(_encode_json_line(result))
+        except OSError:
+            pass
 
 
 def _split_threads(total_threads, slots):
@@ -297,22 +773,107 @@ def _split_threads(total_threads, slots):
     return [base + (1 if i < rem else 0) for i in range(n)]
 
 
-def _estimate_minimap2_peak_bytes(target_path, query_path):
-    try:
-        t_size = Path(target_path).stat().st_size
-    except OSError:
-        t_size = 0
-    try:
-        q_size = Path(query_path).stat().st_size
-    except OSError:
-        q_size = 0
-    est = 256 * 1024 * 1024 + t_size * 16 + min(q_size, 64 * 1024 * 1024) * 2
-    return min(4 * 1024 * 1024 * 1024, max(256 * 1024 * 1024, est))
+def _stat_file_bytes(path):
+    """Fail-closed file byte size query (never silently returns 0 on stat error)."""
+    return int(Path(path).stat().st_size)
 
 
-def _run_minimap2_job(job, desired_cpu, broker):
-    """Execute one minimap2 command into its owned output PAF file."""
-    attempt, target_path, query_path, out_paf, preset, extra_args = job
+def _available_scratch_bytes(path):
+    st = os.statvfs(str(path))
+    return int(st.f_bavail) * int(st.f_frsize)
+
+
+def _estimate_minimap2_peak_bytes(target_path, query_path, cpu=1, *, extra_args=()):
+    """Conservative qualified minimap2 memory envelope sensitive to target index, query batch, CIGAR, and CPU."""
+    t_size = _stat_file_bytes(target_path)
+    q_size = _stat_file_bytes(query_path)
+    has_cigar = ("-c" in extra_args) or ("--eqx" in extra_args)
+    base_bytes = 256 * 1024 * 1024
+    index_bytes = t_size * 12
+    query_batch_bytes = min(q_size, 512 * 1024 * 1024) * 3
+    thread_bytes = max(1, int(cpu)) * ((96 if has_cigar else 48) * 1024 * 1024)
+    return base_bytes + index_bytes + query_batch_bytes + thread_bytes
+
+
+def _estimate_minimap2_scratch_bytes(target_path, query_path, *, extra_args=(), include_merge=False):
+    """Conservative nonzero scratch estimate for owned PAF output (plus merge retention when chunked)."""
+    _ = _stat_file_bytes(target_path)
+    q_size = _stat_file_bytes(query_path)
+    has_cigar = ("-c" in extra_args) or ("--eqx" in extra_args)
+    paf_est = max(1024 * 1024, int(q_size * (0.35 if has_cigar else 0.15)))
+    return paf_est * 2 if include_merge else paf_est
+
+
+def _estimate_chunk_staging_scratch_bytes(query_bytes, *, n_outputs, has_cigar=False):
+    """Total scratch required to materialize whole-record chunks plus concurrent chunk & merged PAFs."""
+    chunk_copies = int(query_bytes * 1.05) + 4096
+    paf_per_output = max(1024 * 1024, int(query_bytes * (0.35 if has_cigar else 0.15))) * 2
+    return chunk_copies + paf_per_output * max(1, int(n_outputs))
+
+
+def _run_standalone_process(cmd, *, stdout_path, stderr_path=None, cancel=None):
+    if cancel is not None and cancel.is_set():
+        raise _CancelledError("Standalone command cancelled before launch")
+    out_fh = Path(stdout_path).open("wb")
+    err_fh = Path(stderr_path).open("wb") if stderr_path is not None else None
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, stdout=out_fh, stderr=err_fh, start_new_session=True)
+
+        def _on_cancel():
+            _kill_process_group(proc.pid, signal.SIGTERM)
+
+        if cancel is not None:
+            cancel.add_callback(_on_cancel)
+            if cancel.is_set():
+                _on_cancel()
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if cancel is not None and cancel.is_set():
+                    _terminate_and_reap_group(proc)
+                    raise _CancelledError("Standalone command cancelled by sibling failure")
+                time.sleep(0.01)
+            if rc != 0:
+                _terminate_and_reap_group(proc)
+                if cancel is not None and cancel.is_set():
+                    raise _CancelledError("Standalone command cancelled by sibling failure")
+                raise subprocess.CalledProcessError(rc, cmd)
+            if not _pgid_gone(proc.pid):
+                _terminate_and_reap_group(proc)
+        except BaseException:
+            if proc is not None and (proc.poll() is None or not _pgid_gone(proc.pid)):
+                _terminate_and_reap_group(proc)
+            raise
+        finally:
+            if cancel is not None:
+                cancel.remove_callback(_on_cancel)
+    finally:
+        out_fh.close()
+        if err_fh is not None:
+            err_fh.close()
+
+
+def _verify_single_part_target(target_path, expected_target_count, preset, tmp_dir, *, broker=None, cancel=None):
+    """Qualify the actual minimap2 binary/wrapper on this exact target & preset as strictly single-part.
+
+    Runs a 0-query probe using the exact effective binary and preset (never injecting a custom -I)
+    and verifies minimap2 emits exactly one index part covering all expected target records without
+    --split-prefix. Any unknown binary, multi-part wrapper (e.g. -I 1), or error declines chunking.
+    """
+    if expected_target_count < 1:
+        return False
+    exe = shutil.which("minimap2")
+    if not exe:
+        return False
+    empty_q = Path(tmp_dir) / "_single_part_probe_empty.fa"
+    if not empty_q.exists():
+        empty_q.write_bytes(b"")
+    probe_out = Path(tmp_dir) / f"_probe_{preset}_{Path(target_path).stem}_{uuid.uuid4().hex[:8]}.paf"
+    probe_err = Path(tmp_dir) / f"_probe_{preset}_{Path(target_path).stem}_{uuid.uuid4().hex[:8]}.err"
+    extra_args = ("--secondary=no",)
 
     def build_cmd(cpu):
         return [
@@ -323,7 +884,68 @@ def _run_minimap2_job(job, desired_cpu, broker):
             WING_MINIMIZER_BOUNDS,
             *extra_args,
             "-t",
-            str(max(1, int(cpu))),
+            str(cpu),
+            str(target_path),
+            str(empty_q),
+        ]
+
+    try:
+        if broker is not None:
+            peak_b = _estimate_minimap2_peak_bytes(target_path, empty_q, 1, extra_args=extra_args)
+            scratch_b = _estimate_minimap2_scratch_bytes(target_path, empty_q, extra_args=extra_args)
+            broker.run_supervised(
+                build_cmd,
+                attempt=f"directbridge.probe.{preset}.{Path(target_path).stem}",
+                stage="minimap2",
+                desired_cpu=1,
+                peak_bytes=peak_b,
+                scratch_bytes=scratch_b,
+                stdout_path=probe_out,
+                stderr_path=probe_err,
+                cancel=cancel,
+            )
+        else:
+            _run_standalone_process(
+                build_cmd(1),
+                stdout_path=probe_out,
+                stderr_path=probe_err,
+                cancel=cancel,
+            )
+        stderr_text = probe_err.read_text(errors="replace")
+        if "--split-prefix" in stderr_text:
+            return False
+        part_counts = [int(m) for m in _IDX_PART_RE.findall(stderr_text)]
+        return len(part_counts) == 1 and part_counts[0] == expected_target_count
+    except (_CancelledError, BrokerUnavailableError):
+        raise
+    except Exception:
+        return False
+    finally:
+        for p in (probe_out, probe_err):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def _run_minimap2_job(job, desired_cpu, broker, *, cancel=None, include_merge=False):
+    """Execute one minimap2 command into its owned output PAF file."""
+    attempt, target_path, query_path, out_paf, preset, extra_args = job
+    peak_bytes = _estimate_minimap2_peak_bytes(target_path, query_path, desired_cpu, extra_args=extra_args)
+    scratch_bytes = _estimate_minimap2_scratch_bytes(
+        target_path, query_path, extra_args=extra_args, include_merge=include_merge
+    )
+
+    def build_cmd(cpu):
+        return [
+            "minimap2",
+            "-x",
+            preset,
+            "-U",
+            WING_MINIMIZER_BOUNDS,
+            *extra_args,
+            "-t",
+            str(cpu),
             str(target_path),
             str(query_path),
         ]
@@ -334,23 +956,44 @@ def _run_minimap2_job(job, desired_cpu, broker):
             attempt=attempt,
             stage="minimap2",
             desired_cpu=desired_cpu,
-            peak_bytes=_estimate_minimap2_peak_bytes(target_path, query_path),
+            peak_bytes=peak_bytes,
+            scratch_bytes=scratch_bytes,
             stdout_path=out_paf,
+            cancel=cancel,
         )
     else:
-        with Path(out_paf).open("wb") as out:
-            subprocess.run(build_cmd(desired_cpu), stdout=out, check=True)
+        _run_standalone_process(build_cmd(desired_cpu), stdout_path=out_paf, cancel=cancel)
 
 
-def _run_minimap2_wave(jobs, threads, *, parallel=True, is_chunked=False):
-    """Run independent minimap2 jobs concurrently without ever oversubscribing `threads`."""
+def _run_minimap2_wave(jobs, threads, *, parallel=True, is_chunked=False, cancel=None):
+    """Run independent minimap2 jobs concurrently with bounded CPU/scratch and fail-fast cancellation."""
     if not jobs:
         return
     broker = _BrokerClient.from_env()
     budget = max(1, int(threads))
-    if len(jobs) == 1 or not parallel or (broker is None and budget <= 1):
+    # Fail-closed input stat & scratch verification before launching any command in the wave.
+    per_job_scratch = [
+        _estimate_minimap2_scratch_bytes(
+            target_path, query_path, extra_args=extra_args, include_merge=is_chunked
+        )
+        for _attempt, target_path, query_path, _out_paf, _preset, extra_args in jobs
+    ]
+    out_dir = Path(jobs[0][3]).parent
+    avail_scratch = _available_scratch_bytes(out_dir)
+    total_scratch = sum(per_job_scratch)
+    if avail_scratch < total_scratch:
+        raise OSError(
+            errno.ENOSPC,
+            f"Insufficient scratch space in {out_dir}: need {total_scratch} bytes, available {avail_scratch} bytes",
+        )
+    # Decline concurrent wave staging if scratch margin is tight.
+    allow_parallel = parallel and (avail_scratch >= total_scratch + SCRATCH_SAFETY_MARGIN_BYTES)
+
+    if len(jobs) == 1 or not allow_parallel or budget <= 1:
         for job in jobs:
-            _run_minimap2_job(job, budget, broker)
+            if cancel is not None and cancel.is_set():
+                raise _CancelledError("Wave cancelled by sibling failure")
+            _run_minimap2_job(job, budget, broker, cancel=cancel, include_merge=is_chunked)
         return
 
     if is_chunked:
@@ -363,26 +1006,37 @@ def _run_minimap2_wave(jobs, threads, *, parallel=True, is_chunked=False):
     for cpu in slot_cpus:
         slots.put(cpu)
 
+    wave_cancel = _CancelToken(parent=cancel)
+
     def worker(job):
+        if wave_cancel.is_set():
+            raise _CancelledError("Wave worker cancelled before start")
         cpu = slots.get()
         try:
-            _run_minimap2_job(job, cpu, broker)
+            if wave_cancel.is_set():
+                raise _CancelledError("Wave worker cancelled before launch")
+            _run_minimap2_job(job, cpu, broker, cancel=wave_cancel, include_merge=is_chunked)
         finally:
             slots.put(cpu)
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(worker, job) for job in jobs]
         first_err = None
-        for fut in futures:
+        for fut in as_completed(futures):
             try:
                 fut.result()
+            except _CancelledError:
+                continue
             except BaseException as exc:
                 if first_err is None:
                     first_err = exc
+                    wave_cancel.cancel()
                     for pending in futures:
                         pending.cancel()
         if first_err is not None:
             raise first_err
+        if cancel is not None and cancel.is_set():
+            raise _CancelledError("Wave cancelled by parent scope")
 
 
 def _assign_lpt_bins(lengths, k):
@@ -405,19 +1059,28 @@ def _plan_whole_record_chunks_from_fasta(
     prefix,
     max_file_bytes=None,
     min_mean_bp=0,
+    n_outputs=2,
+    has_cigar=False,
 ):
     """Stream-split a query FASTA into K disjoint whole-record chunk FASTAs.
 
-    Never slices a record. Validates FASTA headers and duplicate IDs across the whole
-    pool. Each chunk preserves strictly ascending original record ordinals.
+    Never slices a record. Validates FASTA headers, duplicate IDs across the whole pool,
+    and scratch availability BEFORE staging any chunk files.
     """
     if max_chunks < 2:
         return None
     src = Path(fasta_path)
-    size = src.stat().st_size
+    size = _stat_file_bytes(src)
     if size == 0 or size < min_bases:
         return None
     if max_file_bytes is not None and size > max_file_bytes:
+        return None
+
+    needed_scratch = (
+        _estimate_chunk_staging_scratch_bytes(size, n_outputs=n_outputs, has_cigar=has_cigar)
+        + SCRATCH_SAFETY_MARGIN_BYTES
+    )
+    if _available_scratch_bytes(tmp_dir) < needed_scratch:
         return None
 
     names = []
@@ -475,7 +1138,16 @@ def _plan_whole_record_chunks_from_fasta(
     )
 
 
-def _plan_whole_record_chunks_from_records(records_dict, *, max_chunks, min_bases, tmp_dir, prefix):
+def _plan_whole_record_chunks_from_records(
+    records_dict,
+    *,
+    max_chunks,
+    min_bases,
+    tmp_dir,
+    prefix,
+    n_outputs=2,
+    has_cigar=True,
+):
     """Split an in-memory ordered dict {name: (seq, orig_offset)} into K whole-record chunk FASTAs."""
     if max_chunks < 2 or len(records_dict) < 2:
         return None
@@ -483,6 +1155,13 @@ def _plan_whole_record_chunks_from_records(records_dict, *, max_chunks, min_base
     lengths = [len(records_dict[n][0]) for n in names]
     total_bases = sum(lengths)
     if total_bases < min_bases:
+        return None
+    est_bytes = total_bases + sum(len(n) + 3 for n in names)
+    needed_scratch = (
+        _estimate_chunk_staging_scratch_bytes(est_bytes, n_outputs=n_outputs, has_cigar=has_cigar)
+        + SCRATCH_SAFETY_MARGIN_BYTES
+    )
+    if _available_scratch_bytes(tmp_dir) < needed_scratch:
         return None
 
     k = min(int(max_chunks), len(names))
@@ -1088,6 +1767,38 @@ def _replacement_candidates(fields, names, seq, platform, edge, budget, source, 
                 pending[gap][plan["sha256"]] = plan
 
 
+def _filter_repeat_tail_rows(found, alternatives):
+    """Apply the baseline repeat-tail core-to-core replay filter in exact library order."""
+    for gap, rows in found.items():
+        plans = (alternatives or {}).get(gap, [])
+        proven = {
+            (
+                p["source"]["id"],
+                p["strand"],
+                p["source"]["anchors"][0]["cut"] + p["left_trim"],
+                p["source"]["anchors"][1]["cut"] - p["right_trim"],
+            )
+            for p in plans
+        }
+        rows[:] = [
+            row
+            for row in rows
+            if not any(a.get("clip_mode") == "repeat_tail" for a in row["anchors"])
+            or (row["id"], row["strand"], *(a["cut"] for a in row["anchors"])) in proven
+        ]
+
+
+def _accepts_kwarg(fn, name):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
 def scan(
     pool,
     wings,
@@ -1101,6 +1812,8 @@ def scan(
     alternatives=None,
     parallel=True,
     paf_out=None,
+    _defer_repeat_tail_filter=False,
+    _cancel=None,
 ):
     """Side-independent two-pass mapping + HOR-faithful & negative-gap overlap resolution."""
     found = defaultdict(list)
@@ -1112,6 +1825,8 @@ def scan(
                 raise ValueError("Duplicate bridge molecule ID: " + name)
             seen.add(name)
         return found
+    # Validate broker configuration upfront (fail closed on blank/invalid config).
+    broker = _BrokerClient.from_env()
     preset = {"external": "asm20", "ont": "map-ont", "hifi": "map-hifi"}[platform]
     thread_budget = max(1, int(threads))
     with TemporaryDirectory(dir=work) as tmp:
@@ -1123,37 +1838,65 @@ def scan(
                 key = f"w{i}{side}"
                 names[key] = (gap, side, seq)
         side_target_bases = {"L": 0, "R": 0}
+        side_target_counts = {"L": 0, "R": 0}
         for side in ("L", "R"):
             with targets[side].open("w") as out:
                 for key, (gap, s, seq) in names.items():
                     if s == side:
                         out.write(f">{key}\n{seq}\n")
                         side_target_bases[side] += len(seq)
-        single_part_ok = max(side_target_bases.values()) <= SINGLE_PART_TARGET_MAX_BASES
+                        side_target_counts[side] += 1
+        base_single_part_ok = max(side_target_bases.values()) <= SINGLE_PART_TARGET_MAX_BASES
+        qualified_single_part = {}
+
+        def _is_single_part(p_name, side):
+            key = (p_name, side)
+            if key not in qualified_single_part:
+                qualified_single_part[key] = (
+                    base_single_part_ok
+                    and _verify_single_part_target(
+                        targets[side],
+                        side_target_counts[side],
+                        p_name,
+                        tmp_dir,
+                        broker=broker,
+                        cancel=_cancel,
+                    )
+                )
+            return qualified_single_part[key]
 
         # Pass 1: map L and R wing sets independently so overlapping/paralogous flanks
         # of the SAME gap never compete against each other and zero out MAPQ.
         pass1_chunks = None
-        if parallel and single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS:
-            max_p1_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // 2))
-            if platform == "external":
-                pass1_chunks = _plan_whole_record_chunks_from_fasta(
-                    pool,
-                    max_chunks=max_p1_chunks,
-                    min_bases=QUERY_CHUNK_MIN_BASES,
-                    tmp_dir=tmp_dir,
-                    prefix="p1q",
-                )
-            else:
-                pass1_chunks = _plan_whole_record_chunks_from_fasta(
-                    pool,
-                    max_chunks=max_p1_chunks,
-                    min_bases=QUERY_CHUNK_MIN_BASES,
-                    tmp_dir=tmp_dir,
-                    prefix="p1q",
-                    max_file_bytes=QUERY_CHUNK_MAX_READ_POOL_BYTES,
-                    min_mean_bp=QUERY_CHUNK_READ_MIN_MEAN_BP,
-                )
+        if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS:
+            pool_bytes = _stat_file_bytes(pool)
+            p1_eligible = pool_bytes >= QUERY_CHUNK_MIN_BASES and (
+                platform == "external" or pool_bytes <= QUERY_CHUNK_MAX_READ_POOL_BYTES
+            )
+            if p1_eligible and _is_single_part(preset, "L") and _is_single_part(preset, "R"):
+                max_p1_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // 2))
+                if platform == "external":
+                    pass1_chunks = _plan_whole_record_chunks_from_fasta(
+                        pool,
+                        max_chunks=max_p1_chunks,
+                        min_bases=QUERY_CHUNK_MIN_BASES,
+                        tmp_dir=tmp_dir,
+                        prefix="p1q",
+                        n_outputs=2,
+                        has_cigar=False,
+                    )
+                else:
+                    pass1_chunks = _plan_whole_record_chunks_from_fasta(
+                        pool,
+                        max_chunks=max_p1_chunks,
+                        min_bases=QUERY_CHUNK_MIN_BASES,
+                        tmp_dir=tmp_dir,
+                        prefix="p1q",
+                        max_file_bytes=QUERY_CHUNK_MAX_READ_POOL_BYTES,
+                        min_mean_bp=QUERY_CHUNK_READ_MIN_MEAN_BP,
+                        n_outputs=2,
+                        has_cigar=False,
+                    )
 
         p1_jobs = []
         p1_chunk_pafs = {"L": [], "R": []}
@@ -1189,6 +1932,7 @@ def scan(
             thread_budget,
             parallel=parallel,
             is_chunked=pass1_chunks is not None,
+            cancel=_cancel,
         )
         if pass1_chunks is not None:
             for side in ("L", "R"):
@@ -1265,16 +2009,22 @@ def scan(
         # never suppresses a high-identity (>=95%) HOR-specific haplotype anchor.
         presets_pass2 = [preset, "asm20"] if platform == "ont" else [preset]
         pass2_chunks = None
-        if parallel and single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS and len(dual_records) >= 2:
-            base_jobs = len(presets_pass2) * 2
-            max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs // 2)))
-            pass2_chunks = _plan_whole_record_chunks_from_records(
-                dual_records,
-                max_chunks=max_p2_chunks,
-                min_bases=QUERY_CHUNK_MIN_BASES,
-                tmp_dir=tmp_dir,
-                prefix="p2q",
-            )
+        if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS and len(dual_records) >= 2:
+            total_dual_bases = sum(len(seq) for seq, _ in dual_records.values())
+            if total_dual_bases >= QUERY_CHUNK_MIN_BASES and all(
+                _is_single_part(p2, side) for p2 in presets_pass2 for side in ("L", "R")
+            ):
+                base_jobs = len(presets_pass2) * 2
+                max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs // 2)))
+                pass2_chunks = _plan_whole_record_chunks_from_records(
+                    dual_records,
+                    max_chunks=max_p2_chunks,
+                    min_bases=QUERY_CHUNK_MIN_BASES,
+                    tmp_dir=tmp_dir,
+                    prefix="p2q",
+                    n_outputs=base_jobs,
+                    has_cigar=True,
+                )
 
         p2_jobs = []
         p2_chunk_pafs = {}
@@ -1312,6 +2062,7 @@ def scan(
             thread_budget,
             parallel=parallel,
             is_chunked=pass2_chunks is not None,
+            cancel=_cancel,
         )
         if pass2_chunks is not None:
             for p2 in presets_pass2:
@@ -1438,7 +2189,7 @@ def scan(
                     ("--secondary=no", "-c", "--eqx"),
                 )
             )
-        _run_minimap2_wave(hor_jobs, thread_budget, parallel=parallel)
+        _run_minimap2_wave(hor_jobs, thread_budget, parallel=parallel, cancel=_cancel)
         for missing_side, qnames, hor_meta, side_idx, hor_paf in hor_entries:
             if paf_out is not None:
                 paf_out[hor_paf.name] = hor_paf.read_bytes()
@@ -1609,28 +2360,12 @@ def scan(
                     plan.pop("sha256")
                     plan["sha256"] = seal(plan)
                     alternatives.setdefault(gap, []).append(plan)
-    if baseline:
+    if baseline and not _defer_repeat_tail_filter:
         # A byte-identical projected tail can still preserve both originals,
         # but only retain it in a full-baseline run if the core-to-core replay
         # certified the same molecule and both *physical* cuts. A changed-tail
         # alternative is never fed into the ordinary winner selection.
-        for gap, rows in found.items():
-            plans = (alternatives or {}).get(gap, [])
-            proven = {
-                (
-                    p["source"]["id"],
-                    p["strand"],
-                    p["source"]["anchors"][0]["cut"] + p["left_trim"],
-                    p["source"]["anchors"][1]["cut"] - p["right_trim"],
-                )
-                for p in plans
-            }
-            rows[:] = [
-                row
-                for row in rows
-                if not any(a.get("clip_mode") == "repeat_tail" for a in row["anchors"])
-                or (row["id"], row["strand"], *(a["cut"] for a in row["anchors"])) in proven
-            ]
+        _filter_repeat_tail_rows(found, alternatives)
     return found
 
 
@@ -1855,13 +2590,17 @@ def scan_libraries(
 ):
     """Scan ordered read libraries (e.g., HiFi and ONT), concurrently when budget allows.
 
-    Each library scans into private found/alternatives dicts and merges in exact `pools` order.
+    Each library scans into private found/alternatives dicts, cancels siblings immediately on error,
+    and replays cross-library repeat-tail proof filtering and merging in exact `pools` order.
     """
     found = defaultdict(list)
     if not pools or not wings:
         return found
     total_threads = max(1, int(threads))
-    if len(pools) == 1 or not parallel or total_threads <= 1:
+    defer_filter = bool(baseline)
+    can_defer = _accepts_kwarg(scan, "_defer_repeat_tail_filter")
+    can_cancel = _accepts_kwarg(scan, "_cancel")
+    if len(pools) == 1 or not parallel or total_threads <= 1 or (defer_filter and not can_defer):
         for platform, pool in pools:
             kwargs = {"baseline": baseline, "alternatives": alternatives}
             if not parallel:
@@ -1876,40 +2615,50 @@ def scan_libraries(
         shares = sorted(shares)
     per_lib_results = [None] * len(pools)
     per_lib_alts = [({} if alternatives is not None else None) for _ in pools]
+    lib_cancel = _CancelToken()
 
     def run_one(idx):
+        if lib_cancel.is_set():
+            raise _CancelledError("Library scan cancelled before start")
         platform, pool = pools[idx]
-        return scan(
-            pool,
-            wings,
-            platform,
-            edge,
-            budget,
-            shares[idx],
-            work,
-            baseline=baseline,
-            alternatives=per_lib_alts[idx],
-        )
+        kwargs = {"baseline": baseline, "alternatives": per_lib_alts[idx]}
+        if defer_filter:
+            kwargs["_defer_repeat_tail_filter"] = True
+        if can_cancel:
+            kwargs["_cancel"] = lib_cancel
+        return scan(pool, wings, platform, edge, budget, shares[idx], work, **kwargs)
 
     with ThreadPoolExecutor(max_workers=len(pools)) as executor:
-        futures = [executor.submit(run_one, i) for i in range(len(pools))]
+        fut_to_idx = {executor.submit(run_one, i): i for i in range(len(pools))}
         first_err = None
-        for i, fut in enumerate(futures):
+        for fut in as_completed(fut_to_idx):
+            idx = fut_to_idx[fut]
             try:
-                per_lib_results[i] = fut.result()
+                per_lib_results[idx] = fut.result()
+            except _CancelledError:
+                continue
             except BaseException as exc:
                 if first_err is None:
                     first_err = exc
+                    lib_cancel.cancel()
+                    for pending in fut_to_idx:
+                        pending.cancel()
         if first_err is not None:
             raise first_err
 
+    # Deterministic library-order reduction: accumulate alternatives then apply the
+    # baseline repeat-tail filter for each library with the exact same accumulated
+    # proof set it would have observed in serial execution.
+    acc_alts = None if alternatives is None else alternatives
     for i in range(len(pools)):
         res = per_lib_results[i] or {}
+        if acc_alts is not None and per_lib_alts[i]:
+            for g, plans in per_lib_alts[i].items():
+                acc_alts.setdefault(g, []).extend(plans)
+        if defer_filter:
+            _filter_repeat_tail_rows(res, acc_alts)
         for g, rows in res.items():
             found[g].extend(rows)
-        if alternatives is not None and per_lib_alts[i]:
-            for g, plans in per_lib_alts[i].items():
-                alternatives.setdefault(g, []).extend(plans)
     return found
 
 
@@ -2864,3 +3613,9 @@ def read_bridge(search, base, wings):
                 search.diagnostic_bridge = evidence
                 return None
         return candidate, evidence
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--broker-guardian":
+        _broker_guardian_main(int(sys.argv[2]))
+        sys.exit(0)

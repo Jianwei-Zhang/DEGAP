@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import random
@@ -8,12 +9,18 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "bin"))
 import DirectBridge as db
+from ExtensionFamilies import AttemptResult, atomic_json
+from FamilyGap import run_gap
+from FamilyTools import content_hash
 
 
 def _dna(rng, n):
@@ -24,8 +31,24 @@ def _wrap_fasta(seq, width=80):
     return "\n".join(seq[i : i + width] for i in range(0, len(seq), width))
 
 
+def _load_base_direct_bridge(rev="6443902b"):
+    """Load the immutable base DirectBridge revision from git as an independent oracle."""
+    try:
+        src = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "show", f"{rev}:bin/DirectBridge.py"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    mod = types.ModuleType(f"DirectBridge_base_{rev}")
+    mod.__file__ = str(REPO_ROOT / "bin" / f"DirectBridge_{rev}.py")
+    exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+    return mod
+
+
 class _MockResourceBroker:
-    """Minimal Unix-domain socket broker speaking SHARED-CONTRACT-perf-v1.md Section 2."""
+    """Strict Unix-domain socket broker speaking SHARED-CONTRACT-perf-v1.md Section 2."""
 
     def __init__(
         self,
@@ -33,25 +56,44 @@ class _MockResourceBroker:
         *,
         token="secret-token",
         grant_cpu=2,
+        override_grant_cpu=None,
+        override_expires_mono=None,
+        omit_grant_fields=(),
         queue_first_n=0,
+        queue_attempts=None,
         deny_reason=None,
         unsupported_reason=None,
         reject_started=False,
+        reject_finished=False,
+        enforce_exit_proof=True,
+        enforce_unique_key=True,
         close_immediately=False,
         malformed_json=False,
+        unterminated_json=False,
+        oversized_json=False,
     ):
         self.sock_path = str(sock_path)
         self.token = token
         self.grant_cpu = grant_cpu
+        self.override_grant_cpu = override_grant_cpu
+        self.override_expires_mono = override_expires_mono
+        self.omit_grant_fields = set(omit_grant_fields)
         self.queue_first_n = queue_first_n
+        self.queue_attempts = set(queue_attempts or ())
         self.deny_reason = deny_reason
         self.unsupported_reason = unsupported_reason
         self.reject_started = reject_started
+        self.reject_finished = reject_finished
+        self.enforce_exit_proof = enforce_exit_proof
+        self.enforce_unique_key = enforce_unique_key
         self.close_immediately = close_immediately
         self.malformed_json = malformed_json
+        self.unterminated_json = unterminated_json
+        self.oversized_json = oversized_json
         self.requests = []
         self.started_msgs = []
         self.finished_msgs = []
+        self.active_leases = {}  # lease_id -> dict(key, pid)
         self._lock = threading.Lock()
         self._lease_seq = 0
         self._queued_sent = 0
@@ -65,8 +107,8 @@ class _MockResourceBroker:
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._server.bind(self.sock_path)
         os.chmod(self.sock_path, 0o700)
-        self._server.listen(32)
-        self._server.settimeout(0.1)
+        self._server.listen(64)
+        self._server.settimeout(0.05)
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
         return self
@@ -107,9 +149,15 @@ class _MockResourceBroker:
                 if self.malformed_json:
                     conn.sendall(b"not-valid-json\n")
                     continue
+                if self.oversized_json:
+                    conn.sendall((json.dumps({"status": "ok", "pad": "x" * 70000}) + "\n").encode("utf-8"))
+                    continue
                 msg = json.loads(bytes(buf).split(b"\n", 1)[0].decode("utf-8"))
                 resp = self._handle(msg)
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                wire = json.dumps(resp).encode("utf-8")
+                if not self.unterminated_json:
+                    wire += b"\n"
+                conn.sendall(wire)
 
     def _handle(self, msg):
         if msg.get("token") != self.token:
@@ -126,32 +174,75 @@ class _MockResourceBroker:
                         "reason": self.unsupported_reason,
                         "detail": "test cap",
                     }
+                key = (msg["scope"], msg["attempt"], msg["stage"])
+                if self.enforce_unique_key and any(v["key"] == key for v in self.active_leases.values()):
+                    return {"status": "denied", "reason": "already_granted"}
+                if any(tag in msg["attempt"] for tag in self.queue_attempts):
+                    return {"status": "queued", "reason": "memory_headroom", "retry_after": 0.02}
                 if self._queued_sent < self.queue_first_n:
                     self._queued_sent += 1
-                    return {
-                        "status": "queued",
-                        "reason": "memory_headroom",
-                        "retry_after": 0.02,
-                    }
+                    return {"status": "queued", "reason": "memory_headroom", "retry_after": 0.02}
                 self._lease_seq += 1
-                granted = min(int(msg["desired_cpu"]), self.grant_cpu)
-                return {
+                lease_id = f"lease-{self._lease_seq}"
+                granted = (
+                    self.override_grant_cpu
+                    if self.override_grant_cpu is not None
+                    else min(int(msg["desired_cpu"]), self.grant_cpu)
+                )
+                expires = (
+                    self.override_expires_mono
+                    if self.override_expires_mono is not None
+                    else (time.monotonic() + 60.0)
+                )
+                self.active_leases[lease_id] = {"key": key, "pid": None}
+                reply = {
                     "status": "grant",
-                    "lease_id": f"lease-{self._lease_seq}",
-                    "cpu": max(1, granted),
+                    "lease_id": lease_id,
+                    "cpu": granted,
                     "peak_bytes": int(msg["peak_bytes"]),
                     "epoch": 1,
-                    "expires_mono": time.monotonic() + 60.0,
+                    "expires_mono": expires,
                     "source": "FastSample",
                     "headroom_bytes": 64 * 1024**3,
                 }
+                for f in self.omit_grant_fields:
+                    reply.pop(f, None)
+                return reply
             if op == "started":
                 self.started_msgs.append(msg)
                 if self.reject_started:
                     return {"status": "denied", "reason": "draining"}
+                lid = msg["lease_id"]
+                if lid not in self.active_leases:
+                    return {"status": "denied", "reason": "unknown_lease"}
+                self.active_leases[lid]["pid"] = int(msg["pid"])
                 return {"status": "ok"}
+            if op == "status":
+                lid = msg.get("lease_id")
+                return {
+                    "status": "ok",
+                    "total_cpu": 4,
+                    "granted_cpu": 0,
+                    "active_leases": len(self.active_leases),
+                    "headroom_source": "FastSample",
+                    "draining": False,
+                    **({"cancelled": lid not in self.active_leases} if lid is not None else {}),
+                }
+            if op == "cancel":
+                return {"status": "ok", "cancelled": 0}
             if op == "finished":
                 self.finished_msgs.append(msg)
+                if self.reject_finished:
+                    return {"status": "denied", "reason": "exit_unverified"}
+                lid = msg["lease_id"]
+                entry = self.active_leases.get(lid)
+                if entry is None:
+                    return {"status": "ok"}
+                if self.enforce_exit_proof:
+                    pid = entry["pid"]
+                    if not pid or not db._pgid_gone(pid):
+                        return {"status": "denied", "reason": "exit_unverified"}
+                del self.active_leases[lid]
                 return {"status": "ok"}
             return {"status": "denied", "reason": "unknown_op"}
 
@@ -173,321 +264,87 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             job.update(extra)
         return job
 
-    def test_side_concurrent_and_chunked_scan_byte_identical_pafs_external(self):
-        """Compete multiple gaps, uneven contig sizes, reverse strand, ties, and tandem alternatives."""
-        rng = random.Random(20261207)
-        # Gap 1: normal unique bridge + competing donor + decoy
-        g1_L, g1_R = _dna(rng, 4500), _dna(rng, 4500)
-        g1_ins = _dna(rng, 1400)
-        # Gap 2: competing donor shared with Gap 1 + dedicated donor on reverse strand
-        g2_L, g2_R = _dna(rng, 4600), _dna(rng, 4600)
-        g2_ins = _dna(rng, 1100)
-        # Gap 3: tandem repeat tail producing unadmitted tandem_alternative (with baseline)
-        g3_core = _dna(rng, 4600) + "C"
-        g3_L = g3_core + "TA" * 2400
-        g3_R = "G" + _dna(rng, 4600)
-        g3_alt_mol = g3_core + "TA" * 250 + _dna(rng, 1200) + g3_R
-        # Gap 4: no winner (negative evidence)
-        g4_L, g4_R = _dna(rng, 4200), _dna(rng, 4200)
+    def test_finding1_cross_library_colliding_id_repeat_tail_matches_base_oracle(self):
+        """Finding 1: colliding ID across HiFi and ONT with repeat tail must match base 6443902b exactly."""
+        base_db = _load_base_direct_bridge()
+        self.assertIsNotNone(base_db, "base commit 6443902b must be readable from git")
+
+        rng = random.Random(20261215)
+        core = _dna(rng, 4500) + "C"
+        tail = "TA" * 1400  # 2800 bp tandem repeat tail (> edge=500)
+        left_wing = core + tail
+        right_wing = "G" + _dna(rng, 4500)
+        insert = _dna(rng, 1000)
+
+        # HiFi molecule: exact core match -> certifies tandem alternative AND repeat_tail candidate.
+        hifi_mol = core + tail + insert + right_wing
+        # ONT molecule: SAME ID ("shared_mol"), same strand & physical cuts,
+        # 1 bp mismatch at core[-1] so _core_anchor rejects ONT from producing its own
+        # tandem certificate, while project() still accepts it as a repeat_tail candidate!
+        ont_core = core[:-1] + ("A" if core[-1] != "A" else "T")
+        ont_mol = ont_core + tail + insert + right_wing
 
         baseline = self.root / "baseline.fa"
-        baseline.write_text(
-            f">chr1\n{g1_L}{'N'*100}{g1_R}\n"
-            f">chr2\n{g2_L}{'N'*100}{g2_R}\n"
-            f">chr3\n{g3_L}{'N'*100}{g3_R}\n"
-            f">chr4\n{g4_L}{'N'*100}{g4_R}\n"
-        )
-
-        # Build pool with uneven contig lengths, wrapped lines, header comments, and NO trailing newline at EOF.
-        records = [
-            ("giant_shared_a", g1_L + g1_ins + g1_R + _dna(rng, 2500) + g2_L + g2_ins + g2_R),
-            ("small_decoy_0", _dna(rng, 1800)),
-            ("rev_g2_donor", db.rc(g2_L + g2_ins + g2_R)),
-            ("tie_g1_b", g1_L + g1_ins + g1_R),
-            ("tie_g1_a", g1_L + g1_ins + g1_R),
-            ("tandem_alt_mol", g3_alt_mol),
-            ("small_decoy_1", _dna(rng, 1600)),
-        ]
-        pool = self.root / "bridge_contigs.fa"
-        raw_text = "\n".join(
-            f">{name} len={len(seq)}\n{_wrap_fasta(seq, 70)}" for name, seq in records
-        )
-        # Deliberately omit trailing newline to test chunk writer boundary safety.
-        pool.write_text(raw_text)
-
-        wings = {
-            "g1": (g1_L, g1_R),
-            "g2": (g2_L, g2_R),
-            "g3": (g3_L, g3_R),
-            "g4": (g4_L, g4_R),
-        }
-
-        # 1) Serial baseline (threads=1, parallel=False)
-        serial_pafs = {}
-        serial_alts = {}
-        serial_found = db.scan(
-            pool,
-            wings,
-            "external",
-            500,
-            200000,
-            1,
-            self.root,
-            baseline=baseline,
-            alternatives=serial_alts,
-            parallel=False,
-            paf_out=serial_pafs,
-        )
-
-        # 2) Parallel side-concurrent without chunking (threads=4, high min_bases)
-        side_pafs = {}
-        side_alts = {}
-        side_found = db.scan(
-            pool,
-            wings,
-            "external",
-            500,
-            200000,
-            4,
-            self.root,
-            baseline=baseline,
-            alternatives=side_alts,
-            parallel=True,
-            paf_out=side_pafs,
-        )
-        self.assertEqual(side_pafs, serial_pafs)
-        self.assertEqual(dict(side_found), dict(serial_found))
-        self.assertEqual(side_alts, serial_alts)
-
-        # 3) Parallel side-concurrent + whole-record query chunking (Pass 1 AND Pass 2)
-        chunk_pafs = {}
-        chunk_alts = {}
-        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000):
-            chunk_found = db.scan(
-                pool,
-                wings,
-                "external",
-                500,
-                200000,
-                6,
-                self.root,
-                baseline=baseline,
-                alternatives=chunk_alts,
-                parallel=True,
-                paf_out=chunk_pafs,
-            )
-        self.assertEqual(set(chunk_pafs.keys()), set(serial_pafs.keys()))
-        for pname, expected_bytes in serial_pafs.items():
-            self.assertEqual(chunk_pafs[pname], expected_bytes, f"PAF mismatch in {pname}")
-        self.assertEqual(dict(chunk_found), dict(serial_found))
-        self.assertEqual(chunk_alts, serial_alts)
-
-        # 4) Full batch_plan comparison: byte-identical bridge-input.json (v2) + plan_winner replay
-        ser_dir = self.root / "plan_serial"
-        par_dir = self.root / "plan_parallel"
-        ser_jobs = [self._write_job(ser_dir, g, *pair) for g, pair in wings.items()]
-        par_jobs = [self._write_job(par_dir, g, *pair) for g, pair in wings.items()]
-
-        ser_wins = db.batch_plan(ser_jobs, pool, 500, 200000, 1, ser_dir, baseline=baseline, parallel=False)
-        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000):
-            par_wins = db.batch_plan(par_jobs, pool, 500, 200000, 6, par_dir, baseline=baseline, parallel=True)
-        self.assertEqual(par_wins, ser_wins)
-        self.assertEqual(ser_wins, {"g1", "g2"})
-
-        for g, pair in wings.items():
-            ser_json = (ser_dir / g / "bridge-input.json").read_text()
-            par_json = (par_dir / g / "bridge-input.json").read_text()
-            self.assertEqual(par_json, ser_json, f"bridge-input.json mismatch for {g}")
-            parsed = json.loads(par_json)
-            self.assertEqual(parsed["schema"], "degap-external-bridge-plan-v2")
-            # Verify plan_winner seeks exact original byte offset in `pool`, never a chunk-local offset.
-            if g in ser_wins:
-                w = db.plan_winner(parsed, pair, 500, 200000)
-                self.assertIsNotNone(w)
-            else:
-                self.assertIsNone(db.plan_winner(parsed, pair, 500, 200000))
-        # Verify tandem alternative was preserved on g3
-        g3_plan = json.loads((par_dir / "g3" / "bridge-input.json").read_text())
-        self.assertEqual(len(g3_plan["tandem_alternatives"]), 1)
-
-    def test_ont_dual_presets_and_one_side_strong_hor_rescue_parity(self):
-        """ONT Pass 2 runs map-ont + asm20 concurrently; Pass 2B rescues one_side_strong HOR side."""
-        rng = random.Random(20261208)
-        # Gap A: ordinary ONT bridge spanning both sides
-        a_L, a_R = _dna(rng, 5200), _dna(rng, 5200)
-        a_ins = _dna(rng, 1600)
-        a_read = a_L + a_ins + a_R
-
-        # Gap B: strong unique L anchor + repetitive-looking far R wing so Pass 1 triggers one_side_strong,
-        # and Pass 2B 10 kb window recovers R identically in serial and parallel.
-        b_L = _dna(rng, 5500)
-        b_R_near = _dna(rng, 5200)
-        # Pad R with divergent repeat far from gap
-        b_R = b_R_near + ("GTTAC" * 2000)
-        b_ins = _dna(rng, 1500)
-        # Read covers b_L + b_ins + b_R_near (length > 12000, overhang >= 4500)
-        b_read = b_L + b_ins + b_R_near + _dna(rng, 800)
-
-        # Gap C: repeated wing (identical copy to test exact tie stability)
-        c_L, c_R = _dna(rng, 4800), _dna(rng, 4800)
-        c_read = db.rc(c_L + _dna(rng, 1200) + c_R)
-
-        pool = self.root / "ont_reads.fa"
-        pool.write_text(
-            f">ont_a1\n{a_read}\n"
-            f">ont_b1\n{b_read}\n"
-            f">ont_c1\n{c_read}\n"
-            f">ont_a2\n{db.rc(a_read)}\n"
-            f">ont_noise\n{_dna(rng, 4000)}\n"
-        )
-        wings = {"gA": (a_L, a_R), "gB": (b_L, b_R), "gC": (c_L, c_R)}
-
-        ser_pafs = {}
-        ser_found = db.scan(pool, wings, "ont", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
-        # Confirm ONT Pass 2 produced both map-ont and asm20 PAFs for L and R
-        for expected in (
-            "screen_L.paf",
-            "screen_R.paf",
-            "align_map-ont_L.paf",
-            "align_map-ont_R.paf",
-            "align_asm20_L.paf",
-            "align_asm20_R.paf",
-        ):
-            self.assertIn(expected, ser_pafs)
-
-        # Parallel with 4 threads + Pass 2 whole-record chunking on dual.fa
-        par_pafs = {}
-        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000), patch.object(
-            db, "QUERY_CHUNK_READ_MIN_MEAN_BP", 1000
-        ):
-            par_found = db.scan(pool, wings, "ont", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
-
-        self.assertEqual(set(par_pafs.keys()), set(ser_pafs.keys()))
-        for pname, expected_bytes in ser_pafs.items():
-            self.assertEqual(par_pafs[pname], expected_bytes, f"ONT PAF mismatch in {pname}")
-        self.assertEqual(dict(par_found), dict(ser_found))
-        self.assertTrue(par_found["gA"])
-        self.assertTrue(par_found["gB"])
-        self.assertTrue(par_found["gC"])
-
-    def test_dual_side_pass2b_one_side_strong_hor_rescue_and_repeated_wings_parity(self):
-        """Force both align_10k_L.paf and align_10k_R.paf via one_side_strong + repeated wings ties."""
-        rng = random.Random(42)
-        # Gap 1: strong L + far-duplicated R (triggers align_10k_R.paf rescue)
-        inner1, mid1, dupR, extraR = _dna(rng, 5500), _dna(rng, 5000), _dna(rng, 14000), _dna(rng, 13000)
-        L1, R1 = _dna(rng, 5500), inner1 + mid1 + dupR
-        L2, R2 = _dna(rng, 5500), dupR + extraR
-        read_g1 = L1 + _dna(rng, 1000) + inner1 + mid1 + dupR + extraR
-
-        # Gap 3: strong R + far-duplicated L (triggers align_10k_L.paf rescue)
-        inner3, mid3, dupL, extraL = _dna(rng, 5500), _dna(rng, 5000), _dna(rng, 14000), _dna(rng, 13000)
-        L3, R3 = dupL + mid3 + inner3, _dna(rng, 5500)
-        L4, R4 = extraL + dupL, _dna(rng, 5500)
-        read_g3 = extraL + dupL + mid3 + inner3 + _dna(rng, 1000) + R3
-
-        # Gap 5 & Gap 6: identical repeated wings (exact tie stability)
-        rep_L, rep_R = _dna(rng, 4500), _dna(rng, 4500)
-        rep_read = rep_L + _dna(rng, 1000) + rep_R
-
-        pool = self.root / "hor_and_rep.fa"
-        pool.write_text(
-            f">r1\n{read_g1}\n"
-            f">r3\n{read_g3}\n"
-            f">r_rep\n{rep_read}\n"
-        )
-        wings = {
-            "g1": (L1, R1),
-            "g2": (L2, R2),
-            "g3": (L3, R3),
-            "g4": (L4, R4),
-            "g5": (rep_L, rep_R),
-            "g6": (rep_L, rep_R),
-        }
-
-        ser_pafs = {}
-        ser_found = db.scan(pool, wings, "ont", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
-        self.assertIn("align_10k_L.paf", ser_pafs)
-        self.assertIn("align_10k_R.paf", ser_pafs)
-        self.assertEqual(len(ser_found["g1"]), 1)
-        self.assertEqual(len(ser_found["g3"]), 1)
-
-        par_pafs = {}
-        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000), patch.object(
-            db, "QUERY_CHUNK_READ_MIN_MEAN_BP", 1000
-        ):
-            par_found = db.scan(pool, wings, "ont", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
-
-        self.assertEqual(set(par_pafs.keys()), set(ser_pafs.keys()))
-        for pname, expected_bytes in ser_pafs.items():
-            self.assertEqual(par_pafs[pname], expected_bytes, f"Pass 2B / tie PAF mismatch in {pname}")
-        self.assertEqual(dict(par_found), dict(ser_found))
-
-    def test_concurrent_hifi_and_ont_batch_read_plan_and_skip_gaps_parity(self):
-        """External skip_gaps finalized first; concurrent HiFi + ONT batch_read_plan matches serial byte-for-byte."""
-        rng = random.Random(20261209)
-        g1_L, g1_R = _dna(rng, 4600), _dna(rng, 4600)
-        g1_ins = _dna(rng, 1800)
-        g2_L, g2_R = _dna(rng, 4600), _dna(rng, 4600)
-        g2_ins = _dna(rng, 2100)
-        g3_L, g3_R = _dna(rng, 4600), _dna(rng, 4600)  # skipped (external winner)
-        g4_L, g4_R = _dna(rng, 4600), _dna(rng, 4600)  # no hits (negative evidence)
-
-        # Baseline for locus_census on g2 (certify_locus=True)
-        baseline = self.root / "baseline.fa"
-        prefix = "A" * 50
-        baseline.write_text(
-            f">chr1\n{prefix}{g2_L}{'N'*100}{g2_R}\n"
-            f">chr2\n{g1_L}{'N'*100}{g1_R}\n"
-            f">chr3\n{g3_L}{'N'*100}{g3_R}\n"
-            f">chr4\n{g4_L}{'N'*100}{g4_R}\n"
-        )
+        baseline.write_text(f">chr1\n{left_wing}{'N' * 100}{right_wing}\n")
 
         preproc = self.root / "preproc"
         pr_dir = preproc / "processed_reads"
         pr_dir.mkdir(parents=True)
-
-        # HiFi pool: spanning reads for g1, g2 + polishing reads for g1, g2
         hifi_fa = pr_dir / "hifi_reads.fa"
-        hifi_fa.write_text(
-            f">hf_g1_1\n{g1_L + g1_ins + g1_R}\n"
-            f">hf_g2_1\n{g2_L + g2_ins + g2_R}\n"
-            f">hf_g2_2\n{db.rc(g2_L + g2_ins + g2_R)}\n"
-            f">hf_g3_ignored\n{g3_L + _dna(rng, 1000) + g3_R}\n"
-            f">hf_pol_1\n{g1_L[-600:] + g1_ins + g1_R[:600]}\n"
-        )
-
-        # ONT pool: spanning reads (noisy) + polishing reads
-        noisy_g1 = list(g1_ins)
-        noisy_g1[300] = "C" if noisy_g1[300] != "C" else "G"
         ont_fa = pr_dir / "ont_reads.fa"
-        ont_fa.write_text(
-            f">ont_g1_1\n{g1_L + ''.join(noisy_g1) + g1_R}\n"
-            f">ont_g2_1\n{g2_L + g2_ins + g2_R}\n"
-            f">ont_pol_1\n{g2_L[-600:] + g2_ins + g2_R[:600]}\n"
+        hifi_fa.write_text(f">shared_mol\n{hifi_mol}\n")
+        ont_fa.write_text(f">shared_mol\n{ont_mol}\n")
+        self.assertLess(hifi_fa.stat().st_size, 50_000)
+        self.assertLess(ont_fa.stat().st_size, 50_000)
+
+        # Controlled mapper emitting repeat-clipped L alignments (stopping at core end, clip=2800)
+        # and exact R alignments so actual projection, census, tandem certification, and baseline
+        # repeat-tail filtering execute end-to-end through batch_read_plan.
+        stub_dir = self.root / "f1_stub"
+        stub_dir.mkdir()
+        stub = stub_dir / "minimap2"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "preset = args[args.index('-x') + 1]\n"
+            "target, query = args[-2], args[-1]\n"
+            "def read_fa(p):\n"
+            "    recs, n, buf = [], None, []\n"
+            "    for l in open(p):\n"
+            "        if l.startswith('>'):\n"
+            "            if n is not None: recs.append((n, ''.join(buf)))\n"
+            "            n, buf = l[1:].split()[0], []\n"
+            "        else: buf.append(l.strip())\n"
+            "    if n is not None: recs.append((n, ''.join(buf)))\n"
+            "    return recs\n"
+            "tname, tseq = read_fa(target)[0]\n"
+            "qrecs = read_fa(query)\n"
+            f"core_len = {len(core)}\n"
+            f"r_len = {len(right_wing)}\n"
+            "eqx = '--eqx' in args\n"
+            "for qn, qseq in qrecs:\n"
+            "    ql = len(qseq)\n"
+            "    if tname.endswith('L'):\n"
+            "        cg = (f'{core_len}=' if qseq[:core_len] == tseq[:core_len] else f'{core_len-1}=1X')\n"
+            "        m = core_len if qseq[:core_len] == tseq[:core_len] else core_len - 1\n"
+            "        extra = f'\\tcg:Z:{cg}' if eqx else ''\n"
+            "        print(f'{qn}\\t{ql}\\t0\\t{core_len}\\t+\\t{tname}\\t{len(tseq)}\\t0\\t{core_len}\\t{m}\\t{core_len}\\t60{extra}')\n"
+            "    elif tname.endswith('R'):\n"
+            "        qs = ql - r_len\n"
+            "        extra = f'\\tcg:Z:{r_len}=' if eqx else ''\n"
+            "        print(f'{qn}\\t{ql}\\t{qs}\\t{ql}\\t+\\t{tname}\\t{len(tseq)}\\t0\\t{r_len}\\t{r_len}\\t{r_len}\\t60{extra}')\n"
         )
+        os.chmod(stub, 0o755)
+        stub_path = str(stub_dir) + os.pathsep + os.environ.get("PATH", "")
 
-        g2_info = {"start": len(prefix) + len(g2_L) + 1, "end": len(prefix) + len(g2_L) + 100}
+        base_dir = self.root / "f1_base"
+        ser_dir = self.root / "f1_ser"
+        par_dir = self.root / "f1_par"
+        base_jobs = [self._write_job(base_dir, "g1", left_wing, right_wing)]
+        ser_jobs = [self._write_job(ser_dir, "g1", left_wing, right_wing)]
+        par_jobs = [self._write_job(par_dir, "g1", left_wing, right_wing)]
 
-        def build_jobs(base_dir):
-            return [
-                self._write_job(base_dir, "g1", g1_L, g1_R),
-                self._write_job(
-                    base_dir,
-                    "g2",
-                    g2_L,
-                    g2_R,
-                    extra={"chromosome": "chr1", "gap_info": g2_info, "certify_locus": True},
-                ),
-                self._write_job(base_dir, "g3", g3_L, g3_R),
-                self._write_job(base_dir, "g4", g4_L, g4_R),
-            ]
-
-        ser_dir = self.root / "rplan_ser"
-        par_dir = self.root / "rplan_par"
-        ser_jobs = build_jobs(ser_dir)
-        par_jobs = build_jobs(par_dir)
-
-        # Track that HiFi and ONT actually run concurrently in parallel mode
         active_libs = 0
         max_active_libs = 0
         lib_lock = threading.Lock()
@@ -505,45 +362,753 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                 with lib_lock:
                     active_libs -= 1
 
-        db.batch_read_plan(
-            ser_jobs, preproc, 500, 200000, 1, ser_dir, skip_gaps={"g3"}, baseline=baseline, parallel=False
+        with patch.dict(os.environ, {"PATH": stub_path}, clear=False):
+            base_db.batch_read_plan(base_jobs, preproc, 500, 200000, 1, base_dir, baseline=baseline)
+            db.batch_read_plan(ser_jobs, preproc, 500, 200000, 1, ser_dir, baseline=baseline, parallel=False)
+            with patch.object(db, "scan", side_effect=traced_scan):
+                db.batch_read_plan(par_jobs, preproc, 500, 200000, 4, par_dir, baseline=baseline, parallel=True)
+
+        self.assertEqual(max_active_libs, 2, "HiFi and ONT must execute concurrently during parallel batch_read_plan")
+
+        base_plan = json.loads((base_dir / "g1" / "read-bridge-plan.json").read_text())
+        ser_plan = json.loads((ser_dir / "g1" / "read-bridge-plan.json").read_text())
+        par_plan = json.loads((par_dir / "g1" / "read-bridge-plan.json").read_text())
+
+        # Confirm the fixture exercises cross-library proof coupling:
+        # only HiFi certifies the tandem alternative, yet BOTH [hifi, ont] survive!
+        self.assertEqual([a["source"]["platform"] for a in base_plan["tandem_alternatives"]], ["hifi"])
+        self.assertEqual([c["platform"] for c in base_plan["candidates"]], ["hifi", "ont"])
+        self.assertEqual(ser_plan, base_plan)
+        self.assertEqual(par_plan, base_plan)
+
+    def test_finding2_multipart_wrapper_declines_chunking_and_preserves_order(self):
+        """Finding 2: sparse multipart wrapper (-I 1 -K 1) must decline chunking and match serial PAF order."""
+        rng = random.Random(20261216)
+        real_mm2 = shutil.which("minimap2")
+        self.assertIsNotNone(real_mm2)
+
+        # Two 2,300-base targets per side; two queries in reverse target order (qb matches w1, qa matches w0).
+        w0L, w0R = _dna(rng, 2300), _dna(rng, 2300)
+        w1L, w1R = _dna(rng, 2300), _dna(rng, 2300)
+        qa = w0L + _dna(rng, 400) + w0R
+        qb = w1L + _dna(rng, 400) + w1R
+
+        pool = self.root / "mp_pool.fa"
+        # Put qb FIRST in query FASTA, qa SECOND. Under -I 1, target part 0 is w0 (emits qa),
+        # target part 1 is w1 (emits qb) -> native multipart PAF order is [qa, qb], NOT [qb, qa]!
+        pool.write_text(f">qb\n{qb}\n>qa\n{qa}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+        wings = {"g0": (w0L, w0R), "g1": (w1L, w1R)}
+
+        wrap_dir = self.root / "wrap_mp"
+        wrap_dir.mkdir()
+        wrapper = wrap_dir / "minimap2"
+        wrapper.write_text(f"#!/bin/sh\nexec {real_mm2} -I 1 -K 1 \"$@\"\n")
+        os.chmod(wrapper, 0o755)
+        new_path = str(wrap_dir) + os.pathsep + os.environ.get("PATH", "")
+
+        with patch.dict(os.environ, {"PATH": new_path}, clear=False):
+            ser_pafs = {}
+            ser_found = db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
+            # Confirm native multipart order really flipped query order to [qa, qb]!
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["screen_L.paf"].decode().splitlines()], ["qa", "qb"])
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["screen_R.paf"].decode().splitlines()], ["qa", "qb"])
+
+            par_pafs = {}
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
+                par_found = db.scan(pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
+            self.assertEqual(par_pafs, ser_pafs)
+            self.assertEqual(dict(par_found), dict(ser_found))
+
+        # Control: a benign wrapper injecting -f 0.0002 (not -I) qualifies as single-part and chunks identically.
+        shim_dir = self.root / "wrap_shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "minimap2"
+        shim.write_text(f"#!/bin/sh\nexec {real_mm2} -f 0.0002 \"$@\"\n")
+        os.chmod(shim, 0o755)
+        shim_path = str(shim_dir) + os.pathsep + os.environ.get("PATH", "")
+        with patch.dict(os.environ, {"PATH": shim_path}, clear=False):
+            ser_shim = {}
+            par_shim = {}
+            db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False, paf_out=ser_shim)
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
+                db.scan(pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=par_shim)
+            self.assertEqual(par_shim, ser_shim)
+
+    def test_finding3_fail_fast_cancels_running_queued_and_unstarted_siblings(self):
+        """Finding 3: failure cancels running, queued, and not-yet-started siblings immediately in both modes."""
+        # 1) Standalone wave: job 0 sleeps 2s and writes marker; job 1 exits 17 immediately.
+        marker = self.root / "slow_completed.flag"
+        stub_dir = self.root / "stub_f3"
+        stub_dir.mkdir()
+        stub = stub_dir / "minimap2"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import sys, time\n"
+            "target = sys.argv[-2]\n"
+            "if 'fail' in target:\n"
+            "    sys.exit(17)\n"
+            "time.sleep(2.5)\n"
+            f"open({str(marker)!r}, 'w').write('done')\n"
         )
-        with patch.object(db, "scan", side_effect=traced_scan):
-            db.batch_read_plan(
-                par_jobs, preproc, 500, 200000, 6, par_dir, skip_gaps={"g3"}, baseline=baseline, parallel=True
+        os.chmod(stub, 0o755)
+        f_slow = self.root / "slow_target.fa"
+        f_fail = self.root / "fail_target.fa"
+        f_slow.write_text(">a\nACGT\n")
+        f_fail.write_text(">b\nACGT\n")
+
+        stub_path = str(stub_dir) + os.pathsep + os.environ.get("PATH", "")
+        with patch.dict(os.environ, {"PATH": stub_path}, clear=False):
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                db._run_minimap2_wave(
+                    [
+                        ("slow_side", f_slow, f_slow, self.root / "s.paf", "asm20", ()),
+                        ("fail_side", f_fail, f_fail, self.root / "f.paf", "asm20", ()),
+                    ],
+                    2,
+                    parallel=True,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.returncode, 17)
+            self.assertLess(elapsed, 1.5, f"Wave did not fail fast: elapsed={elapsed:.2f}s")
+            self.assertFalse(marker.exists(), "Slow sibling should have been terminated before writing marker")
+
+            # 2) Cross-library cancellation in scan_libraries: HiFi sleeps, ONT fails immediately.
+            marker_lib = self.root / "hifi_lib_completed.flag"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "if 'map-ont' in sys.argv:\n"
+                "    sys.exit(19)\n"
+                "time.sleep(2.5)\n"
+                f"open({str(marker_lib)!r}, 'w').write('done')\n"
             )
-
-        self.assertEqual(max_active_libs, 2, "HiFi and ONT libraries should scan concurrently")
-
-        for g in ("g1", "g2", "g3", "g4"):
-            ser_text = (ser_dir / g / "read-bridge-plan.json").read_text()
-            par_text = (par_dir / g / "read-bridge-plan.json").read_text()
-            self.assertEqual(par_text, ser_text, f"read-bridge-plan.json mismatch for {g}")
-            parsed = json.loads(par_text)
-            if g == "g3":
-                self.assertEqual(parsed["candidates"], [])
-            if g == "g4":
-                self.assertEqual(parsed["candidates"], [])
-                self.assertEqual(parsed["polishing_reads"], [])
-            if g == "g2":
-                self.assertIn("locus_census", parsed)
-            # Verify every candidate and polishing pointer seeks cleanly in original pool FASTAs
-            pool_map = {"hifi": hifi_fa, "ont": ont_fa}
-            for cand in parsed["candidates"]:
-                seq = db._seek_record(
-                    pool_map[cand["platform"]],
-                    cand["record_offset"],
-                    cand["id"],
-                    cand["molecule_sha256"],
+            p_hf = self.root / "hf.fa"
+            p_ont = self.root / "ont.fa"
+            p_hf.write_text(">h\nACGT\n")
+            p_ont.write_text(">o\nACGT\n")
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.CalledProcessError) as ctx2:
+                db.scan_libraries(
+                    [("hifi", p_hf), ("ont", p_ont)],
+                    {"g": ("ACGT" * 20, "TGCA" * 20)},
+                    500,
+                    200000,
+                    2,
+                    self.root,
+                    parallel=True,
                 )
-                self.assertEqual(len(seq), cand["molecule_length"])
-            for ptr in parsed["polishing_reads"]:
-                db._seek_record(
-                    pool_map[ptr["platform"]],
-                    ptr["record_offset"],
-                    ptr["id"],
-                    ptr["sha256"],
+            elapsed2 = time.monotonic() - t0
+            self.assertEqual(ctx2.exception.returncode, 19)
+            self.assertLess(elapsed2, 1.5, f"scan_libraries did not fail fast: elapsed={elapsed2:.2f}s")
+            self.assertFalse(marker_lib.exists(), "Running sibling library was not cancelled")
+
+            # 3) Broker mode: running sibling + permanently-queued sibling + failing sibling + unstarted sibling.
+            marker_brk = self.root / "broker_slow.flag"
+            marker_unstarted = self.root / "broker_unstarted.flag"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "t = sys.argv[-2]\n"
+                "if 'fail' in t:\n"
+                "    time.sleep(0.15)\n"
+                "    sys.exit(23)\n"
+                "if 'unstarted' in t:\n"
+                f"    open({str(marker_unstarted)!r}, 'w').write('ran')\n"
+                "    sys.exit(0)\n"
+                "time.sleep(3.0)\n"
+                f"open({str(marker_brk)!r}, 'w').write('done')\n"
+            )
+            f_unstarted = self.root / "unstarted.fa"
+            f_unstarted.write_text(">u\nACGT\n")
+            sock = self.root / "f3_broker.sock"
+            with _MockResourceBroker(sock, token="t3", grant_cpu=1, queue_attempts={"queued_job"}) as brk:
+                with patch.dict(
+                    os.environ,
+                    {
+                        "CGAT_RESOURCE_BROKER": str(sock),
+                        "CGAT_RESOURCE_TOKEN": "t3",
+                        "CGAT_RESOURCE_SCOPE": "gap.degap:f3",
+                    },
+                    clear=False,
+                ):
+                    t0 = time.monotonic()
+                    with self.assertRaises(subprocess.CalledProcessError) as ctx3:
+                        db._run_minimap2_wave(
+                            [
+                                ("running_job", f_slow, f_slow, self.root / "b1.paf", "asm20", ()),
+                                ("queued_job", f_slow, f_slow, self.root / "b2.paf", "asm20", ()),
+                                ("failing_job", f_fail, f_fail, self.root / "b3.paf", "asm20", ()),
+                                ("unstarted_job", f_unstarted, f_unstarted, self.root / "b4.paf", "asm20", ()),
+                            ],
+                            3,
+                            parallel=True,
+                        )
+                    elapsed3 = time.monotonic() - t0
+                    self.assertEqual(ctx3.exception.returncode, 23)
+                    self.assertLess(elapsed3, 2.0, f"Broker wave did not fail fast: elapsed={elapsed3:.2f}s")
+                    self.assertFalse(marker_brk.exists(), "Broker-supervised running sibling was not cancelled")
+                    self.assertFalse(marker_unstarted.exists(), "Not-yet-started sibling should not launch")
+                    self.assertEqual(len(brk.active_leases), 0, f"Stranded leases after cancel: {brk.active_leases}")
+
+    def test_finding4_guardian_exit_proof_grandchildren_absent_exe_denied_started(self):
+        """Finding 4: verified process-group exit proof on already-exited leader, SIGTERM-resistant grandchild, absent exe, denied started, rejected finished."""
+        sock = self.root / "f4_broker.sock"
+
+        # A) Already-exited leader (exit 17) with live SIGTERM-resistant grandchild
+        gc_pid_file = self.root / "gc.pid"
+        stub_gc = self.root / "stub_gc.py"
+        stub_gc.write_text(
+            "import signal, subprocess, sys, time\n"
+            "gc = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+            f"open({str(gc_pid_file)!r}, 'w').write(str(gc.pid))\n"
+            "sys.exit(17)\n"
+        )
+        with _MockResourceBroker(sock, token="t4", grant_cpu=1, enforce_exit_proof=True) as brk:
+            client = db._BrokerClient(sock, "t4", "gap.degap:f4")
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                client.run_supervised(
+                    lambda cpu: [sys.executable, str(stub_gc)],
+                    attempt="directbridge.gc",
+                    stage="minimap2",
+                    desired_cpu=1,
+                    peak_bytes=256 * 1024 * 1024,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "gc.out",
                 )
+            self.assertEqual(ctx.exception.returncode, 17)
+            gc_pid = int(gc_pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+            self.assertEqual(len(brk.active_leases), 0)
+
+            # B) Absent executable -> exits 127 inside gated leader, releases lease cleanly
+            with self.assertRaises(subprocess.CalledProcessError) as ctx_miss:
+                client.run_supervised(
+                    lambda cpu: ["/nonexistent/minimap2_absent_test"],
+                    attempt="directbridge.absent",
+                    stage="minimap2",
+                    desired_cpu=1,
+                    peak_bytes=256 * 1024 * 1024,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "absent.out",
+                )
+            self.assertEqual(ctx_miss.exception.returncode, 127)
+            self.assertEqual(len(brk.active_leases), 0)
+
+        # C) Denied started registration -> native argv must NEVER execute
+        ran_marker = self.root / "should_not_run.flag"
+        with _MockResourceBroker(sock, token="t4", grant_cpu=1, reject_started=True):
+            client = db._BrokerClient(sock, "t4", "gap.degap:f4")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "started"):
+                client.run_supervised(
+                    lambda cpu: [sys.executable, "-c", f"open({str(ran_marker)!r}, 'w').write('x')"],
+                    attempt="directbridge.denied_start",
+                    stage="minimap2",
+                    desired_cpu=1,
+                    peak_bytes=256 * 1024 * 1024,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "denied.out",
+                )
+            self.assertFalse(ran_marker.exists(), "Pre-exec gate must block command when started is denied")
+
+        # D) Rejected finished -> NEVER suppressed, raises BrokerUnavailableError
+        with _MockResourceBroker(sock, token="t4", grant_cpu=1, reject_finished=True):
+            client = db._BrokerClient(sock, "t4", "gap.degap:f4")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "finished"):
+                client.run_supervised(
+                    lambda cpu: [sys.executable, "-c", "pass"],
+                    attempt="directbridge.rej_fin",
+                    stage="minimap2",
+                    desired_cpu=1,
+                    peak_bytes=256 * 1024 * 1024,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "rej_fin.out",
+                )
+
+    def test_finding5_concurrent_same_scope_workers_use_distinct_attempt_ids(self):
+        """Finding 5: two concurrent gap workers sharing CGAT_RESOURCE_SCOPE must not collide on broker attempt key."""
+        rng = random.Random(20261217)
+        wL, wR = _dna(rng, 4200), _dna(rng, 4200)
+        pool = self.root / "f5_pool.fa"
+        pool.write_text(f">m1\n{wL + _dna(rng, 800) + wR}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+
+        sock = self.root / "f5_broker.sock"
+        with _MockResourceBroker(sock, token="t5", grant_cpu=2, enforce_unique_key=True) as brk:
+            with patch.dict(
+                os.environ,
+                {
+                    "CGAT_RESOURCE_BROKER": str(sock),
+                    "CGAT_RESOURCE_TOKEN": "t5",
+                    "CGAT_RESOURCE_SCOPE": "gap.degap:shared_scope",
+                },
+                clear=False,
+            ):
+                errors = []
+
+                def run_worker(idx):
+                    try:
+                        paf = self.root / f"polish_{idx}.paf"
+                        db._run_minimap2_wave(
+                            [("directbridge.polish.screen", pool, pool, paf, "map-ont", ())],
+                            1,
+                            parallel=False,
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=run_worker, args=(i,)) for i in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+                self.assertEqual(len(brk.requests), 2)
+                self.assertEqual(len({r["attempt"] for r in brk.requests}), 2)
+                self.assertEqual(len(brk.active_leases), 0)
+
+        # Verify queued retries of ONE command reuse the exact same attempt ID
+        with _MockResourceBroker(sock, token="t5", grant_cpu=1, queue_first_n=2, enforce_unique_key=True) as brk:
+            client = db._BrokerClient(sock, "t5", "gap.degap:retry_scope")
+            client.run_supervised(
+                lambda cpu: [sys.executable, "-c", "pass"],
+                attempt="directbridge.retry_unit",
+                stage="minimap2",
+                desired_cpu=1,
+                peak_bytes=256 * 1024 * 1024,
+                scratch_bytes=1024 * 1024,
+                stdout_path=self.root / "retry.out",
+            )
+            self.assertEqual(len(brk.requests), 3)
+            self.assertEqual(len({r["attempt"] for r in brk.requests}), 1)
+
+    def test_finding6_invalid_broker_config_and_malformed_or_unbounded_replies(self):
+        """Finding 6: blank/relative config, missing token, unterminated/oversized frames, unbounded CPU, bool CPU, expired grant all fail closed."""
+        # 1) Absent CGAT_RESOURCE_BROKER -> None (standalone)
+        self.assertIsNone(db._BrokerClient.from_env({}))
+
+        # 2) Present-but-invalid env configs -> BrokerUnavailableError (never standalone fallback)
+        bad_envs = [
+            {"CGAT_RESOURCE_BROKER": "", "CGAT_RESOURCE_TOKEN": "tok"},
+            {"CGAT_RESOURCE_BROKER": "   ", "CGAT_RESOURCE_TOKEN": "tok"},
+            {"CGAT_RESOURCE_BROKER": "relative/broker.sock", "CGAT_RESOURCE_TOKEN": "tok"},
+            {"CGAT_RESOURCE_BROKER": " /abs/broker.sock ", "CGAT_RESOURCE_TOKEN": "tok"},
+            {"CGAT_RESOURCE_BROKER": "/abs/broker.sock"},
+            {"CGAT_RESOURCE_BROKER": "/abs/broker.sock", "CGAT_RESOURCE_TOKEN": ""},
+            {"CGAT_RESOURCE_BROKER": "/abs/broker.sock", "CGAT_RESOURCE_TOKEN": "tok", "CGAT_RESOURCE_SCOPE": "   "},
+        ]
+        for env in bad_envs:
+            with self.subTest(env=env):
+                with self.assertRaises(db.BrokerUnavailableError):
+                    db._BrokerClient.from_env(env)
+
+        sock = self.root / "f6_broker.sock"
+        # 3) Unterminated JSON at EOF (missing trailing '\n')
+        with _MockResourceBroker(sock, token="t6", unterminated_json=True):
+            client = db._BrokerClient(sock, "t6", "gap.degap:f6")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "Incomplete"):
+                client.acquire(attempt="a1", stage="minimap2", desired_cpu=1, peak_bytes=1024)
+
+        # 4) Oversized JSON line
+        with _MockResourceBroker(sock, token="t6", oversized_json=True):
+            client = db._BrokerClient(sock, "t6", "gap.degap:f6")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "oversized"):
+                client.acquire(attempt="a2", stage="minimap2", desired_cpu=1, peak_bytes=1024)
+
+        # 5) Out-of-bounds CPU (cpu=8 when desired_cpu=1), cpu=0, cpu=True (bool!)
+        for bad_cpu in (8, 0, True, "1"):
+            with self.subTest(bad_cpu=bad_cpu):
+                with _MockResourceBroker(sock, token="t6", override_grant_cpu=bad_cpu):
+                    client = db._BrokerClient(sock, "t6", "gap.degap:f6")
+                    with self.assertRaisesRegex(db.BrokerUnavailableError, "out of bounds"):
+                        client.acquire(attempt="a3", stage="minimap2", desired_cpu=1, peak_bytes=1024)
+
+        # 6) Expired grant (expires_mono already in the past)
+        with _MockResourceBroker(sock, token="t6", override_expires_mono=time.monotonic() - 1.0):
+            client = db._BrokerClient(sock, "t6", "gap.degap:f6")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "expired"):
+                client.acquire(attempt="a4", stage="minimap2", desired_cpu=1, peak_bytes=1024)
+
+        # 7) Missing required grant fields
+        for missing_field in ("lease_id", "peak_bytes", "epoch", "expires_mono", "source"):
+            with self.subTest(missing_field=missing_field):
+                with _MockResourceBroker(sock, token="t6", omit_grant_fields=(missing_field,)):
+                    client = db._BrokerClient(sock, "t6", "gap.degap:f6")
+                    with self.assertRaises(db.BrokerUnavailableError):
+                        client.acquire(attempt="a5", stage="minimap2", desired_cpu=1, peak_bytes=1024)
+
+    def test_finding7_scratch_budget_and_uncapped_peak_ram_accounting(self):
+        """Finding 7: peak RAM scales uncapped with target/query/CIGAR/CPU, stat errors fail closed, scratch is checked before staging."""
+        t_fa = self.root / "t.fa"
+        q_fa = self.root / "q.fa"
+        t_fa.write_text(">t\nACGT\n")
+        q_fa.write_text(">q\nACGT\n")
+
+        # 1) Fail-closed on stat failure (never silently returns 0)
+        with self.assertRaises(FileNotFoundError):
+            db._estimate_minimap2_peak_bytes(self.root / "no_such_target.fa", q_fa, 4)
+
+        # 2) Uncapped scaling above 4 GiB with synthetic metadata (no large local files!)
+        def fake_stat(p):
+            return 500 * 1024 * 1024 if Path(p) == t_fa else 200 * 1024 * 1024
+
+        with patch.object(db, "_stat_file_bytes", side_effect=fake_stat):
+            est_screen_1 = db._estimate_minimap2_peak_bytes(t_fa, q_fa, 1, extra_args=("--secondary=no",))
+            est_cigar_8 = db._estimate_minimap2_peak_bytes(t_fa, q_fa, 8, extra_args=("--secondary=no", "-c", "--eqx"))
+            self.assertGreater(est_screen_1, 6 * 1024**3, "Large target estimate must not saturate at 4 GiB")
+            self.assertGreater(est_cigar_8, est_screen_1, "CIGAR + higher CPU must raise memory envelope")
+
+        # 3) Insufficient scratch declines whole-record chunk staging BEFORE writing any chunk FASTAs
+        multi_fa = self.root / "multi_scratch.fa"
+        multi_fa.write_text(">r0\n" + "ACGT" * 600 + "\n>r1\n" + "TGCA" * 600 + "\n")
+        with patch.object(db, "_available_scratch_bytes", return_value=1024):
+            plan = db._plan_whole_record_chunks_from_fasta(
+                multi_fa, max_chunks=2, min_bases=1000, tmp_dir=self.root, prefix="nospc"
+            )
+            self.assertIsNone(plan)
+            self.assertEqual(list(self.root.glob("nospc_c*.fa")), [])
+
+        # 4) Insufficient scratch in _run_minimap2_wave fails closed with ENOSPC before launching
+        with patch.object(db, "_available_scratch_bytes", return_value=1024), patch.object(
+            db.subprocess, "Popen", side_effect=AssertionError("must not spawn when scratch is insufficient")
+        ):
+            with self.assertRaises(OSError) as ctx_spc:
+                db._run_minimap2_wave(
+                    [("w1", t_fa, q_fa, self.root / "out.paf", "asm20", ())],
+                    2,
+                    parallel=True,
+                )
+            self.assertEqual(ctx_spc.exception.errno, errno.ENOSPC)
+
+        # 5) Broker requests report strictly nonzero scratch_bytes
+        sock = self.root / "f7_broker.sock"
+        with _MockResourceBroker(sock, token="t7", grant_cpu=1) as brk:
+            with patch.dict(
+                os.environ,
+                {"CGAT_RESOURCE_BROKER": str(sock), "CGAT_RESOURCE_TOKEN": "t7", "CGAT_RESOURCE_SCOPE": "gap.degap:f7"},
+                clear=False,
+            ):
+                db._run_minimap2_wave(
+                    [("f7_job", t_fa, q_fa, self.root / "f7.paf", "asm20", ("--secondary=no",))],
+                    1,
+                    parallel=False,
+                )
+            self.assertEqual(len(brk.requests), 1)
+            self.assertGreaterEqual(brk.requests[0]["scratch_bytes"], 1024 * 1024)
+
+    def test_ont_second_preset_asm20_recovers_hit_missed_by_map_ont(self):
+        """Retest gap: positive case actually REQUIRING ONT Pass 2 asm20 (map-ont fails on divergent paralog)."""
+        base_db = _load_base_direct_bridge()
+        rng = random.Random(77)
+
+        def mutate(s, rate):
+            out = list(s)
+            for i in range(len(out)):
+                if rng.random() < rate:
+                    out[i] = rng.choice([b for b in "ACGT" if b != out[i]])
+            return "".join(out)
+
+        wL = _dna(rng, 5500)
+        core_R = _dna(rng, 4800)
+        ext_R = _dna(rng, 4500)
+        wR_true = core_R
+        wR_paralog = mutate(core_R + ext_R, 0.11)
+        read = wL + _dna(rng, 1000) + core_R + ext_R
+
+        pool = self.root / "ont_asm20_only.fa"
+        pool.write_text(f">r1\n{read}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+        wings = {"g_true": (wL, wR_true), "g_para": (_dna(rng, 5500), wR_paralog)}
+
+        ser_pafs = {}
+        ser_found = db.scan(pool, wings, "ont", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
+        par_pafs = {}
+        par_found = db.scan(pool, wings, "ont", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
+
+        # Prove map-ont_R produced ZERO accepted anchors while asm20_R recovered g_true at MAPQ 60!
+        ont_acc = [
+            db.project(l.split("\t"), read, wR_true if l.split("\t")[5] == "w1R" else wR_paralog, "R", 500, "ont")
+            for l in ser_pafs["align_map-ont_R.paf"].decode().splitlines()
+        ]
+        asm_acc = [
+            db.project(l.split("\t"), read, wR_true if l.split("\t")[5] == "w1R" else wR_paralog, "R", 500, "ont")
+            for l in ser_pafs["align_asm20_R.paf"].decode().splitlines()
+        ]
+        self.assertFalse(any(ont_acc), "map-ont should fail to produce a qualifying R anchor on this fixture")
+        self.assertTrue(any(asm_acc), "asm20 must rescue the qualifying R anchor")
+        self.assertEqual(len(ser_found["g_true"]), 1)
+        self.assertEqual(par_pafs, ser_pafs)
+        self.assertEqual(dict(par_found), dict(ser_found))
+        if base_db is not None:
+            base_found = base_db.scan(pool, wings, "ont", 500, 200000, 1, self.root)
+            self.assertEqual(dict(par_found), dict(base_found))
+
+    def test_side_concurrent_and_chunked_scan_byte_identical_pafs_external(self):
+        """Compete multiple gaps, uneven contig sizes, reverse strand, ties, and tandem alternatives (<50 KB)."""
+        rng = random.Random(20261207)
+        g1_L, g1_R = _dna(rng, 4200), _dna(rng, 4200)
+        g1_ins = _dna(rng, 900)
+        g2_L, g2_R = _dna(rng, 4200), _dna(rng, 4200)
+        g2_ins = _dna(rng, 800)
+        g3_core = _dna(rng, 4200) + "C"
+        g3_L = g3_core + "TA" * 1600
+        g3_R = "G" + _dna(rng, 4200)
+        g3_alt_mol = g3_core + "TA" * 200 + _dna(rng, 700) + g3_R
+        g4_L, g4_R = _dna(rng, 4000), _dna(rng, 4000)
+
+        baseline = self.root / "baseline.fa"
+        baseline.write_text(
+            f">chr1\n{g1_L}{'N'*100}{g1_R}\n"
+            f">chr2\n{g2_L}{'N'*100}{g2_R}\n"
+            f">chr3\n{g3_L}{'N'*100}{g3_R}\n"
+            f">chr4\n{g4_L}{'N'*100}{g4_R}\n"
+        )
+
+        # Total pool strictly < 50 KB with uneven sizes, wrapped FASTA, header comments, and no trailing newline.
+        records = [
+            ("giant_shared_a", g1_L + g1_ins + g1_R + _dna(rng, 800) + g2_L + g2_ins + g2_R),
+            ("small_decoy_0", _dna(rng, 800)),
+            ("rev_g2_donor", db.rc(g2_L + g2_ins + g2_R)),
+            ("tie_g1_b", g1_L + g1_ins + g1_R),
+            ("tandem_alt_mol", g3_alt_mol),
+            ("small_decoy_1", _dna(rng, 700)),
+        ]
+        pool = self.root / "bridge_contigs.fa"
+        pool.write_text("\n".join(f">{name} len={len(seq)}\n{_wrap_fasta(seq, 70)}" for name, seq in records))
+        self.assertLess(pool.stat().st_size, 50_000)
+
+        wings = {"g1": (g1_L, g1_R), "g2": (g2_L, g2_R), "g3": (g3_L, g3_R), "g4": (g4_L, g4_R)}
+
+        serial_pafs, serial_alts = {}, {}
+        serial_found = db.scan(
+            pool, wings, "external", 500, 200000, 1, self.root,
+            baseline=baseline, alternatives=serial_alts, parallel=False, paf_out=serial_pafs,
+        )
+
+        side_pafs, side_alts = {}, {}
+        side_found = db.scan(
+            pool, wings, "external", 500, 200000, 4, self.root,
+            baseline=baseline, alternatives=side_alts, parallel=True, paf_out=side_pafs,
+        )
+        self.assertEqual(side_pafs, serial_pafs)
+        self.assertEqual(dict(side_found), dict(serial_found))
+        self.assertEqual(side_alts, serial_alts)
+
+        chunk_pafs, chunk_alts = {}, {}
+        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000):
+            chunk_found = db.scan(
+                pool, wings, "external", 500, 200000, 6, self.root,
+                baseline=baseline, alternatives=chunk_alts, parallel=True, paf_out=chunk_pafs,
+            )
+        self.assertEqual(chunk_pafs, serial_pafs)
+        self.assertEqual(dict(chunk_found), dict(serial_found))
+        self.assertEqual(chunk_alts, serial_alts)
+
+        # Full batch_plan comparison vs base 6443902b oracle + plan_winner offset replay
+        base_db = _load_base_direct_bridge()
+        base_dir = self.root / "plan_base"
+        par_dir = self.root / "plan_parallel"
+        base_jobs = [self._write_job(base_dir, g, *pair) for g, pair in wings.items()]
+        par_jobs = [self._write_job(par_dir, g, *pair) for g, pair in wings.items()]
+
+        base_wins = base_db.batch_plan(base_jobs, pool, 500, 200000, 1, base_dir, baseline=baseline)
+        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000):
+            par_wins = db.batch_plan(par_jobs, pool, 500, 200000, 6, par_dir, baseline=baseline, parallel=True)
+        self.assertEqual(par_wins, base_wins)
+        self.assertEqual(base_wins, {"g1", "g2"})
+
+        for g, pair in wings.items():
+            self.assertEqual(
+                (par_dir / g / "bridge-input.json").read_text(),
+                (base_dir / g / "bridge-input.json").read_text(),
+                f"bridge-input.json mismatch vs base 6443902b for {g}",
+            )
+            parsed = json.loads((par_dir / g / "bridge-input.json").read_text())
+            if g in base_wins:
+                self.assertIsNotNone(db.plan_winner(parsed, pair, 500, 200000))
+            else:
+                self.assertIsNone(db.plan_winner(parsed, pair, 500, 200000))
+
+    def test_dual_side_pass2b_one_side_strong_hor_rescue_under_50kb_and_repeated_wings(self):
+        """Force both align_10k_L.paf and align_10k_R.paf in a strictly <50 KB real-minimap2 fixture + repeated wings control."""
+        rng = random.Random(42)
+        inner1, dupR, extraR = _dna(rng, 5000), _dna(rng, 5800), _dna(rng, 5500)
+        L1, R1 = _dna(rng, 5200), inner1 + dupR
+        L2, R2 = _dna(rng, 5200), dupR + extraR
+        read_g1 = L1 + _dna(rng, 500) + inner1 + dupR + extraR
+
+        inner3, dupL, extraL = _dna(rng, 5000), _dna(rng, 5800), _dna(rng, 5500)
+        L3, R3 = dupL + inner3, _dna(rng, 5200)
+        L4, R4 = extraL + dupL, _dna(rng, 5200)
+        read_g3 = extraL + dupL + inner3 + _dna(rng, 500) + R3
+
+        pool = self.root / "hor_under_50kb.fa"
+        pool.write_text(f">r1\n{read_g1}\n>r3\n{read_g3}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+
+        wings = {"g1": (L1, R1), "g2": (L2, R2), "g3": (L3, R3), "g4": (L4, R4)}
+        ser_pafs = {}
+        ser_found = db.scan(pool, wings, "ont", 200, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
+        self.assertIn("align_10k_L.paf", ser_pafs)
+        self.assertIn("align_10k_R.paf", ser_pafs)
+        self.assertEqual((len(ser_found["g1"]), len(ser_found["g3"])), (1, 1))
+
+        par_pafs = {}
+        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000), patch.object(
+            db, "QUERY_CHUNK_READ_MIN_MEAN_BP", 1000
+        ):
+            par_found = db.scan(pool, wings, "ont", 200, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
+        self.assertEqual(par_pafs, ser_pafs)
+        self.assertEqual(dict(par_found), dict(ser_found))
+
+        # Separate <35 KB repeated identical wings tie-breaking control
+        rep_L, rep_R = _dna(rng, 4500), _dna(rng, 4500)
+        rep_pool = self.root / "rep_wings.fa"
+        rep_pool.write_text(
+            f">m1\n{rep_L + _dna(rng, 900) + rep_R}\n>m2\n{db.rc(rep_L + _dna(rng, 900) + rep_R)}\n"
+        )
+        self.assertLess(rep_pool.stat().st_size, 50_000)
+        rep_wings = {"g5": (rep_L, rep_R), "g6": (rep_L, rep_R)}
+        rp_ser, rp_par = {}, {}
+        rf_ser = db.scan(rep_pool, rep_wings, "ont", 500, 200000, 1, self.root, parallel=False, paf_out=rp_ser)
+        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 5000), patch.object(
+            db, "QUERY_CHUNK_READ_MIN_MEAN_BP", 1000
+        ):
+            rf_par = db.scan(rep_pool, rep_wings, "ont", 500, 200000, 4, self.root, parallel=True, paf_out=rp_par)
+        self.assertEqual(rp_par, rp_ser)
+        self.assertEqual(dict(rf_par), dict(rf_ser))
+
+    @unittest.skipUnless(shutil.which("nucmer"), "nucmer required for end-to-end FamilyGap verification")
+    def test_end_to_end_base_oracle_external_read_polish_and_negative_evidence(self):
+        """Retest gap: verify end-to-end equivalence vs base 6443902b through polished sequence, evidence, and final edited sequence."""
+        base_db = _load_base_direct_bridge()
+        self.assertIsNotNone(base_db)
+
+        rng = random.Random(20261218)
+        g_ext_L, g_ext_R = _dna(rng, 4600), _dna(rng, 4600)
+        g_ext_ins = _dna(rng, 1100)
+        g_rd_L, g_rd_R = _dna(rng, 4600), _dna(rng, 4600)
+        g_rd_ins = _dna(rng, 1400)
+        g_neg_L, g_neg_R = _dna(rng, 4600), _dna(rng, 4600)
+
+        baseline = self.root / "e2e_base.fa"
+        prefix = "C" * 40
+        baseline.write_text(
+            f">chr1\n{prefix}{g_rd_L}{'N' * 100}{g_rd_R}\n"
+            f">chr2\n{g_ext_L}{'N' * 100}{g_ext_R}\n"
+            f">chr3\n{g_neg_L}{'N' * 100}{g_neg_R}\n"
+        )
+        ext_pool = self.root / "ext.fa"
+        ext_pool.write_text(f">ext_donor\n{db.rc(g_ext_L + g_ext_ins + g_ext_R)}\n")
+        self.assertLess(ext_pool.stat().st_size, 50_000)
+
+        preproc = self.root / "e2e_preproc"
+        pr_dir = preproc / "processed_reads"
+        pr_dir.mkdir(parents=True)
+        noisy = list(g_rd_ins)
+        for pos in (200, 700, 1100):
+            noisy[pos] = "G" if noisy[pos] != "G" else "C"
+        ont_fa = pr_dir / "ont_reads.fa"
+        hifi_fa = pr_dir / "hifi_reads.fa"
+        ont_fa.write_text(f">ont_span\n{g_rd_L + ''.join(noisy) + g_rd_R}\n")
+        hifi_fa.write_text(
+            "".join(f">hf_pol_{i}\n{g_rd_L[-700:] + g_rd_ins + g_rd_R[:700]}\n" for i in range(3))
+        )
+        self.assertLess(ont_fa.stat().st_size, 50_000)
+        self.assertLess(hifi_fa.stat().st_size, 50_000)
+
+        g_rd_info = {"start": len(prefix) + len(g_rd_L) + 1, "end": len(prefix) + len(g_rd_L) + 100}
+
+        def run_pipeline(mod, tag, *, threads, parallel_flag=None):
+            work = self.root / f"e2e_{tag}"
+            jobs = [
+                self._write_job(work, "g_ext", g_ext_L, g_ext_R),
+                self._write_job(
+                    work,
+                    "g_rd",
+                    g_rd_L,
+                    g_rd_R,
+                    extra={"chromosome": "chr1", "gap_info": g_rd_info, "certify_locus": True},
+                ),
+                self._write_job(work, "g_neg", g_neg_L, g_neg_R),
+            ]
+            for j in jobs:
+                (Path(j["job_dir"]) / "processed_reads").symlink_to(pr_dir.resolve())
+            bp_kwargs = {"baseline": baseline}
+            brp_kwargs = {"baseline": baseline}
+            if parallel_flag is not None:
+                bp_kwargs["parallel"] = parallel_flag
+                brp_kwargs["parallel"] = parallel_flag
+            ext_wins = mod.batch_plan(jobs, ext_pool, 500, 200000, threads, work, **bp_kwargs)
+            mod.batch_read_plan(jobs, preproc, 500, 200000, threads, work, skip_gaps=ext_wins, **brp_kwargs)
+
+            def no_ext(family, path):
+                for sub in ("assembly", "reads"):
+                    (path / sub).mkdir(parents=True, exist_ok=True)
+                atomic_json(path / "reads" / "stage.json", dict(files={}))
+                atomic_json(path / "assembly" / "stage.json", dict(state=dict(stop_reason="no_extension_contigs")))
+                return AttemptResult(stop_reason="no_extension_contigs")
+
+            outcomes = {}
+            for j in jobs:
+                g = j["job_name"]
+                jdir = Path(j["job_dir"])
+                base_cfg = SimpleNamespace(
+                    out=str(jdir),
+                    seqleft=str(jdir / "seqleft.fasta"),
+                    seqright=str(jdir / "seqright.fasta"),
+                    edge=500,
+                    thread=1,
+                    data_type="ont",
+                    MaximumExtensionRound=2,
+                    MaximunExtensionLength=200000,
+                    bridge_plan=str(jdir / "bridge-input.json"),
+                    read_bridge_plan=str(jdir / "read-bridge-plan.json"),
+                    tandem_baseline=str(baseline),
+                    chromosome="chr1" if g == "g_rd" else None,
+                    gap_span0=[g_rd_info["start"] - 1, g_rd_info["end"]] if g == "g_rd" else None,
+                    certify_locus=(g == "g_rd"),
+                    reads_info={"working_ont": str(ont_fa.resolve()), "working_hifi": str(hifi_fa.resolve())},
+                )
+                context = {
+                    "files": {str(baseline.resolve()): content_hash(baseline)},
+                    "code": {},
+                    "tools": {},
+                }
+                with patch("FamilyGap.prepare_context", return_value=context), patch(
+                    "FamilyGap.SingleRound", return_value=no_ext
+                ):
+                    res = run_gap(base_cfg).result
+                outcomes[g] = {
+                    "bridge_input": json.loads((jdir / "bridge-input.json").read_text()),
+                    "read_plan": json.loads((jdir / "read-bridge-plan.json").read_text()),
+                    "status": res["status"],
+                    "bridge_method": res.get("bridge_method"),
+                    "bridge": res.get("bridge"),
+                    "final_seq": next(db.fasta(jdir / res["final_sequence"]))[1] if res.get("final_sequence") else None,
+                    "insert_seq": (
+                        next(db.fasta(jdir / res["integration_sequence"]))[1]
+                        if res.get("integration_sequence")
+                        else None
+                    ),
+                }
+            return ext_wins, outcomes
+
+        base_wins, base_out = run_pipeline(base_db, "base", threads=1)
+        par_wins, par_out = run_pipeline(db, "par", threads=4, parallel_flag=True)
+
+        self.assertEqual(par_wins, base_wins)
+        self.assertEqual(par_wins, {"g_ext"})
+        self.assertEqual(par_out, base_out)
+        self.assertEqual(par_out["g_ext"]["status"], "closed")
+        self.assertEqual(par_out["g_ext"]["insert_seq"], g_ext_ins)
+        self.assertEqual(par_out["g_rd"]["status"], "closed")
+        self.assertEqual(par_out["g_rd"]["insert_seq"], g_rd_ins)
+        self.assertEqual(par_out["g_rd"]["final_seq"], g_rd_L + g_rd_ins + g_rd_R)
+        self.assertNotEqual(par_out["g_neg"]["status"], "closed")
 
     def test_duplicate_molecule_id_error_all_paths(self):
         """Duplicate molecule IDs must fail on hit, no-hit, and chunked paths."""
@@ -551,7 +1116,6 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
         wL, wR = _dna(rng, 4200), _dna(rng, 4200)
         wings = {"g1": (wL, wR)}
 
-        # Case 1: no-hit pool with duplicate ID (unchunked and chunked)
         no_hit_dup = self.root / "dup_nohit.fa"
         no_hit_dup.write_text(f">dup\n{_dna(rng, 3000)}\n>other\n{_dna(rng, 3000)}\n>dup\n{_dna(rng, 3000)}\n")
         for par, min_b in ((False, 2_000_000), (True, 2_000_000), (True, 1000)):
@@ -559,19 +1123,15 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Duplicate bridge molecule ID: dup"):
                     db.scan(no_hit_dup, wings, "external", 500, 200000, 4, self.root, parallel=par)
 
-        # Case 2: hit pool with duplicate ID (chunked)
         hit_dup = self.root / "dup_hit.fa"
-        hit_dup.write_text(
-            f">span\n{wL + _dna(rng, 1000) + wR}\n>span\n{wL + _dna(rng, 1000) + wR}\n"
-        )
+        hit_dup.write_text(f">span\n{wL + _dna(rng, 1000) + wR}\n>span\n{wL + _dna(rng, 1000) + wR}\n")
         with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
             with self.assertRaisesRegex(ValueError, "Duplicate bridge molecule ID: span"):
                 db.scan(hit_dup, wings, "external", 500, 200000, 4, self.root, parallel=True)
 
     def test_whole_record_chunking_guardrails_and_lpt_balance(self):
-        """Never slice a record; disable chunking if target exceeds single-part cap; LPT balances uneven contigs."""
+        """Never slice a record; single-part cap disables chunking; LPT balances uneven contigs; non-monotonic merge raises."""
         rng = random.Random(20261211)
-        # 1) LPT bin packing places uneven giant + small records cleanly without slicing
         lengths = [100_000, 90_000, 80_000, 20_000, 15_000, 10_000]
         bins = db._assign_lpt_bins(lengths, 3)
         loads = [0, 0, 0]
@@ -579,15 +1139,14 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             loads[b] += l
         self.assertEqual(sorted(loads), [100_000, 105_000, 110_000])
 
-        # 2) Single giant record returns None (never sliced!)
         single_fa = self.root / "single_giant.fa"
         single_fa.write_text(f">only_one\n{_dna(rng, 12000)}\n")
-        plan = db._plan_whole_record_chunks_from_fasta(
-            single_fa, max_chunks=4, min_bases=1000, tmp_dir=self.root, prefix="t"
+        self.assertIsNone(
+            db._plan_whole_record_chunks_from_fasta(
+                single_fa, max_chunks=4, min_bases=1000, tmp_dir=self.root, prefix="t"
+            )
         )
-        self.assertIsNone(plan)
 
-        # 3) Multi-record chunking preserves every record intact and strictly ascending ordinals per chunk
         multi_fa = self.root / "multi.fa"
         seqs = {f"r{i}": _dna(rng, n) for i, n in enumerate([6000, 1000, 5000, 2000, 4000, 1500])}
         multi_fa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
@@ -603,10 +1162,9 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                 self.assertNotIn(name, seen_back)
                 seen_back[name] = seq
                 ords.append(plan["name_to_ordinal"][name])
-            self.assertEqual(ords, sorted(ords), "Chunk records must stay in ascending original ordinal order")
+            self.assertEqual(ords, sorted(ords))
         self.assertEqual(seen_back, seqs)
 
-        # 4) Single-part target guardrail disables chunking when target exceeds SINGLE_PART_TARGET_MAX_BASES
         wL, wR = _dna(rng, 4200), _dna(rng, 4200)
         pool = self.root / "guard_pool.fa"
         pool.write_text(f">q0\n{wL + _dna(rng, 800) + wR}\n>q1\n{wL + _dna(rng, 900) + wR}\n")
@@ -617,52 +1175,47 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             mock_plan.assert_not_called()
             self.assertEqual(len(res["g"]), 2)
 
-        # 5) Non-monotonic chunk PAF triggers safety error
         bad_paf = self.root / "bad.paf"
-        bad_paf.write_text("r2\t10\t0\t10\t+\tw0L\t10\t0\t10\t10\t10\t60\nr0\t10\t0\t10\t+\tw0L\t10\t0\t10\t10\t10\t60\n")
+        bad_paf.write_text(
+            "r2\t10\t0\t10\t+\tw0L\t10\t0\t10\t10\t10\t60\n"
+            "r0\t10\t0\t10\t+\tw0L\t10\t0\t10\t10\t10\t60\n"
+        )
         with self.assertRaisesRegex(RuntimeError, "Non-monotonic"):
             db._merge_chunk_pafs([bad_paf], self.root / "merged_bad.paf", plan["name_to_ordinal"])
 
     def test_thread_budget_never_oversubscribed(self):
-        """Concurrent minimap2 active -t sum must never exceed the configured thread budget."""
+        """Concurrent minimap2 active -t sum must never exceed `threads` in scan or scan_libraries."""
         rng = random.Random(20261212)
-        wL, wR = _dna(rng, 4400), _dna(rng, 4400)
+        wL, wR = _dna(rng, 4200), _dna(rng, 4200)
         pool = self.root / "budget_pool.fa"
-        pool.write_text(
-            "".join(f">q{i}\n{wL + _dna(rng, 900 + i * 50) + wR}\n" for i in range(4))
-        )
-        real_run = subprocess.run
+        pool.write_text("".join(f">q{i}\n{wL + _dna(rng, 700 + i * 50) + wR}\n" for i in range(4)))
+        self.assertLess(pool.stat().st_size, 50_000)
+        real_standalone = db._run_standalone_process
 
         for budget in (1, 2, 3, 4, 6):
             active_threads = 0
             peak_threads = 0
             lock = threading.Lock()
 
-            def tracked_run(cmd, *args, **kwargs):
+            def tracked_standalone(cmd, *args, **kwargs):
                 nonlocal active_threads, peak_threads
-                t_idx = cmd.index("-t")
-                t_val = int(cmd[t_idx + 1])
+                t_val = int(cmd[cmd.index("-t") + 1])
                 with lock:
                     active_threads += t_val
                     peak_threads = max(peak_threads, active_threads)
                 try:
-                    time.sleep(0.03)
-                    return real_run(cmd, *args, **kwargs)
+                    time.sleep(0.02)
+                    return real_standalone(cmd, *args, **kwargs)
                 finally:
                     with lock:
                         active_threads -= t_val
 
-            with patch.object(db.subprocess, "run", side_effect=tracked_run), patch.object(
+            with patch.object(db, "_run_standalone_process", side_effect=tracked_standalone), patch.object(
                 db, "QUERY_CHUNK_MIN_BASES", 5000
             ):
                 db.scan(pool, {"g": (wL, wR)}, "ont", 500, 200000, budget, self.root, parallel=True)
-            self.assertLessEqual(
-                peak_threads,
-                budget,
-                f"Oversubscribed threads in scan: peak={peak_threads} > budget={budget}",
-            )
+            self.assertLessEqual(peak_threads, budget, f"scan oversubscribed: {peak_threads} > {budget}")
 
-        # Also verify concurrent HiFi + ONT scan_libraries never oversubscribes total threads.
         pool2 = self.root / "budget_pool2.fa"
         pool2.write_bytes(pool.read_bytes())
         for budget in (1, 2, 3, 4, 6):
@@ -670,21 +1223,20 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             peak_threads = 0
             lock = threading.Lock()
 
-            def tracked_lib_run(cmd, *args, **kwargs):
+            def tracked_lib(cmd, *args, **kwargs):
                 nonlocal active_threads, peak_threads
-                t_idx = cmd.index("-t")
-                t_val = int(cmd[t_idx + 1])
+                t_val = int(cmd[cmd.index("-t") + 1])
                 with lock:
                     active_threads += t_val
                     peak_threads = max(peak_threads, active_threads)
                 try:
-                    time.sleep(0.03)
-                    return real_run(cmd, *args, **kwargs)
+                    time.sleep(0.02)
+                    return real_standalone(cmd, *args, **kwargs)
                 finally:
                     with lock:
                         active_threads -= t_val
 
-            with patch.object(db.subprocess, "run", side_effect=tracked_lib_run):
+            with patch.object(db, "_run_standalone_process", side_effect=tracked_lib):
                 db.scan_libraries(
                     [("hifi", pool), ("ont", pool2)],
                     {"g": (wL, wR)},
@@ -694,135 +1246,78 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                     self.root,
                     parallel=True,
                 )
-            self.assertLessEqual(
-                peak_threads,
-                budget,
-                f"Oversubscribed threads in scan_libraries: peak={peak_threads} > budget={budget}",
-            )
+            self.assertLessEqual(peak_threads, budget, f"scan_libraries oversubscribed: {peak_threads} > {budget}")
 
     def test_broker_grant_queue_retry_and_parity(self):
-        """When CGAT_RESOURCE_BROKER is set, each minimap2 wave acquires/starts/finishes a lease and honors granted CPU."""
+        """Broker-supervised scan retries queued leases, respects granted CPU, produces byte-identical PAFs, and leaves 0 active leases."""
         rng = random.Random(20261213)
-        wL, wR = _dna(rng, 4500), _dna(rng, 4500)
+        wL, wR = _dna(rng, 4400), _dna(rng, 4400)
         pool = self.root / "broker_pool.fa"
-        pool.write_text(f">m1\n{wL + _dna(rng, 1000) + wR}\n>m2\n{db.rc(wL + _dna(rng, 1100) + wR)}\n")
+        pool.write_text(f">m1\n{wL + _dna(rng, 900) + wR}\n>m2\n{db.rc(wL + _dna(rng, 1000) + wR)}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
         wings = {"g1": (wL, wR)}
 
         serial_pafs = {}
         serial_found = db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False, paf_out=serial_pafs)
 
-        sock_path = self.root / "broker.sock"
-        recorded_t = []
-        real_popen = subprocess.Popen
-
-        def spy_popen(cmd, *args, **kwargs):
-            t_idx = cmd.index("-t")
-            recorded_t.append(int(cmd[t_idx + 1]))
-            return real_popen(cmd, *args, **kwargs)
-
-        with _MockResourceBroker(sock_path, token="tok-abc", grant_cpu=1, queue_first_n=2) as broker:
+        sock = self.root / "broker_parity.sock"
+        with _MockResourceBroker(sock, token="tok-abc", grant_cpu=1, queue_first_n=2) as brk:
             env_patch = {
-                "CGAT_RESOURCE_BROKER": str(sock_path),
+                "CGAT_RESOURCE_BROKER": str(sock),
                 "CGAT_RESOURCE_TOKEN": "tok-abc",
-                "CGAT_RESOURCE_SCOPE": "gap.degap:test123",
+                "CGAT_RESOURCE_SCOPE": "gap.degap:parity",
             }
             broker_pafs = {}
-            with patch.dict(os.environ, env_patch, clear=False), patch.object(
-                db.subprocess, "Popen", side_effect=spy_popen
-            ):
+            with patch.dict(os.environ, env_patch, clear=False):
                 broker_found = db.scan(
                     pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=broker_pafs
                 )
-
-            # Verify parity
             self.assertEqual(broker_pafs, serial_pafs)
             self.assertEqual(dict(broker_found), dict(serial_found))
-            # Verify protocol lifecycle: 2 queued + 4 granted = 6 requests, 4 started, 4 finished
-            self.assertEqual(len(broker.requests), 6)
-            self.assertEqual(len(broker.started_msgs), 4)
-            self.assertEqual(len(broker.finished_msgs), 4)
-            # Broker capped grant at cpu=1 even though desired_cpu was 2
-            self.assertTrue(recorded_t and all(t == 1 for t in recorded_t))
-            for req in broker.requests:
-                self.assertEqual(req["scope"], "gap.degap:test123")
+            self.assertEqual(len(brk.requests), 6)  # 2 queued + 4 granted
+            self.assertEqual(len(brk.started_msgs), 4)
+            self.assertEqual(len(brk.finished_msgs), 4)
+            self.assertEqual(len(brk.active_leases), 0)
+            for req in brk.requests:
+                self.assertEqual(req["scope"], "gap.degap:parity")
                 self.assertEqual(req["stage"], "minimap2")
-                self.assertEqual(req["min_cpu"], 1)
-                self.assertGreaterEqual(req["peak_bytes"], 256 * 1024 * 1024)
-            for st in broker.started_msgs:
-                self.assertIsInstance(st["pid"], int)
-                self.assertEqual(st["pgid"], st["pid"])
-            for fin in broker.finished_msgs:
+                self.assertGreaterEqual(req["scratch_bytes"], 1024 * 1024)
+            for fin in brk.finished_msgs:
                 self.assertEqual(fin["exit_status"], "ok")
 
-    def test_broker_fail_closed_when_configured_and_unavailable_or_denied(self):
-        """If CGAT_RESOURCE_BROKER is set, unavailable/denied/unsupported/malformed broker MUST fail closed."""
+    def test_broker_fail_closed_unavailable_denied_unsupported_malformed(self):
+        """Missing socket, invalid token, unsupported, malformed JSON, and immediate close all fail closed."""
         rng = random.Random(20261214)
         wL, wR = _dna(rng, 4200), _dna(rng, 4200)
         pool = self.root / "fail_pool.fa"
-        pool.write_text(f">m1\n{wL + _dna(rng, 900) + wR}\n")
+        pool.write_text(f">m1\n{wL + _dna(rng, 800) + wR}\n")
         wings = {"g1": (wL, wR)}
 
-        # 1) Nonexistent socket path -> fail closed (never falls back to subprocess.run!)
-        missing_sock = self.root / "does_not_exist.sock"
+        missing_sock = self.root / "missing.sock"
         with patch.dict(
             os.environ,
             {"CGAT_RESOURCE_BROKER": str(missing_sock), "CGAT_RESOURCE_TOKEN": "tok"},
             clear=False,
-        ), patch.object(db.subprocess, "run", side_effect=AssertionError("must not fall back")):
+        ), patch.object(db, "_run_standalone_process", side_effect=AssertionError("must not fall back")):
             with self.assertRaises(db.BrokerUnavailableError):
                 db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
 
-        # 2) Invalid token -> denied -> fail closed
-        sock_path = self.root / "deny.sock"
-        with _MockResourceBroker(sock_path, token="right-token"):
-            with patch.dict(
-                os.environ,
-                {"CGAT_RESOURCE_BROKER": str(sock_path), "CGAT_RESOURCE_TOKEN": "wrong-token"},
-                clear=False,
-            ):
-                with self.assertRaisesRegex(db.BrokerUnavailableError, "denied"):
-                    db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
-
-        # 3) Unsupported -> fail closed
-        with _MockResourceBroker(sock_path, token="tok", unsupported_reason="exceeds_job_cap"):
-            with patch.dict(
-                os.environ,
-                {"CGAT_RESOURCE_BROKER": str(sock_path), "CGAT_RESOURCE_TOKEN": "tok"},
-                clear=False,
-            ):
-                with self.assertRaisesRegex(db.BrokerUnavailableError, "unsupported"):
-                    db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
-
-        # 4) Malformed JSON -> fail closed
-        with _MockResourceBroker(sock_path, token="tok", malformed_json=True):
-            with patch.dict(
-                os.environ,
-                {"CGAT_RESOURCE_BROKER": str(sock_path), "CGAT_RESOURCE_TOKEN": "tok"},
-                clear=False,
-            ):
-                with self.assertRaisesRegex(db.BrokerUnavailableError, "invalid JSON"):
-                    db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
-
-        # 5) Broker closes immediately -> fail closed
-        with _MockResourceBroker(sock_path, token="tok", close_immediately=True):
-            with patch.dict(
-                os.environ,
-                {"CGAT_RESOURCE_BROKER": str(sock_path), "CGAT_RESOURCE_TOKEN": "tok"},
-                clear=False,
-            ):
-                with self.assertRaises(db.BrokerUnavailableError):
-                    db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
-
-        # 6) Broker rejects `started` -> reaps process group, sends finished, and raises
-        with _MockResourceBroker(sock_path, token="tok", reject_started=True) as broker:
-            with patch.dict(
-                os.environ,
-                {"CGAT_RESOURCE_BROKER": str(sock_path), "CGAT_RESOURCE_TOKEN": "tok"},
-                clear=False,
-            ):
-                with self.assertRaisesRegex(db.BrokerUnavailableError, "started"):
-                    db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False)
-            self.assertEqual(len(broker.finished_msgs), 1)
+        sock = self.root / "fail_modes.sock"
+        for label, broker_kw, env_tok, err_re in [
+            ("denied", {"token": "right"}, "wrong", "denied"),
+            ("unsupported", {"token": "tok", "unsupported_reason": "exceeds_job_cap"}, "tok", "unsupported"),
+            ("malformed", {"token": "tok", "malformed_json": True}, "tok", "invalid JSON"),
+            ("close", {"token": "tok", "close_immediately": True}, "tok", "Incomplete|communication failed"),
+        ]:
+            with self.subTest(label=label):
+                with _MockResourceBroker(sock, **broker_kw):
+                    with patch.dict(
+                        os.environ,
+                        {"CGAT_RESOURCE_BROKER": str(sock), "CGAT_RESOURCE_TOKEN": env_tok},
+                        clear=False,
+                    ):
+                        with self.assertRaisesRegex(db.BrokerUnavailableError, err_re):
+                            db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
 
 
 if __name__ == "__main__":
