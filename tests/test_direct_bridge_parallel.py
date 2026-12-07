@@ -439,6 +439,10 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
         # only HiFi certifies the tandem alternative, yet BOTH [hifi, ont] survive!
         self.assertEqual([a["source"]["platform"] for a in base_plan["tandem_alternatives"]], ["hifi"])
         self.assertEqual([c["platform"] for c in base_plan["candidates"]], ["hifi", "ont"])
+        # The new plan binds pool identity in addition to the legacy size.
+        # Extend the oracle from fixture bytes; compare every other field unchanged.
+        for platform, path in [('hifi',hifi_fa), ('ont',ont_fa)]:
+            base_plan['pools'][platform]['sha256'] = content_hash(path)
         self.assertEqual(ser_plan, base_plan)
         self.assertEqual(par_plan, base_plan)
 
@@ -1822,6 +1826,9 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
 
         self.assertEqual(par_wins, base_wins)
         self.assertEqual(par_wins, {"g_ext"})
+        for outcome in base_out.values():
+            for platform, path in [('hifi',hifi_fa), ('ont',ont_fa)]:
+                outcome['read_plan']['pools'][platform]['sha256'] = content_hash(path)
         self.assertEqual(par_out, base_out)
         self.assertEqual(par_out["g_ext"]["status"], "closed")
         self.assertEqual(par_out["g_ext"]["insert_seq"], g_ext_ins)
