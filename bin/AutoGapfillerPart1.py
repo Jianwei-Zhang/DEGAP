@@ -50,6 +50,7 @@ class ReadsPreprocessor:
         self.ont_fasta = None
         self.hifi_stats = {}
         self.ont_stats = {}
+        self.stats_sources = {}
         self.data_type = None
     
     def process(self, hifi_reads=None, ont_reads=None, *, prepared_hifi_fasta=None,
@@ -118,15 +119,31 @@ class ReadsPreprocessor:
             from ReadSubtraction import verify_parts
             for kind, parent in prepared.items():
                 label = 'HiFi' if kind == 'hifi' else 'ONT'
-                stats_parent = external.get(kind, {}).get('parent_fasta', parent)
+                full_parent = Path(external.get(kind, {}).get('parent_fasta', parent)).resolve()
+                depth_active = (self.filterDepthHifi is not None) if kind == 'hifi' else (self.filterDepthOnt is not None)
+                recorded_source = (config.get('stats_sources') or {}).get(kind)
+                if routing.get('read_subtraction', 'off') != 'off':
+                    stats_parent = full_parent
+                    if recorded_source and Path(recorded_source.get('path', '')).resolve() != full_parent:
+                        raise ValueError(f"Saved {label} statistics source mismatches full parent library")
+                elif recorded_source:
+                    stats_parent = Path(recorded_source['path']).resolve()
+                    if not depth_active and stats_parent != full_parent:
+                        raise ValueError(f"Saved {label} statistics source mismatches full parent library")
+                    if not self._verify_stats_source(recorded_source, stats_parent):
+                        raise ValueError(f"Saved {label} statistics source missing or changed: {stats_parent}")
+                elif depth_active and config.get(kind + '_fasta'):
+                    stats_parent = Path(config[kind + '_fasta']).resolve()
+                else:
+                    stats_parent = full_parent
                 saved_stats = config.get(kind + '_stats')
                 stats_file = self.output_dir / f"{label}.reads.stat"
                 if saved_stats or routing.get('read_subtraction', 'off') != 'off' or stats_file.exists():
                     expected = fasta_stats(stats_parent, directory=self._parent_stats_index_dir(stats_parent))
                     if not stats_match_parent(saved_stats, expected):
-                        raise ValueError(f"Saved {label} statistics mismatch full parent library")
+                        raise ValueError(f"Saved {label} statistics mismatch source library")
                     if stats_file.exists() and not stats_match_parent(read_stats_file(stats_file), expected):
-                        raise ValueError(f"Saved {label}.reads.stat mismatches full parent library")
+                        raise ValueError(f"Saved {label}.reads.stat mismatches source library")
                 if routing.get('read_subtraction','off') != 'off':
                     pool = Path(route(routing, parent, kind, self.output_dir, config[kind+'_stats']['SeedLength']))
                 else:
@@ -181,7 +198,9 @@ class ReadsPreprocessor:
         for kind, label, parent in [('hifi', 'HiFi', final_hifi_fasta), ('ont', 'ONT', final_ont_fasta)]:
             if not parent:
                 continue
-            stats = self._generate_stats(external.get(kind, {}).get('parent_fasta', parent), label)
+            stats_source = Path(external.get(kind, {}).get('parent_fasta', parent)).resolve()
+            stats = self._generate_stats(stats_source, label)
+            self.stats_sources[kind] = self._stats_source_binding(stats_source)
             pool = Path(route(routing, parent, kind, self.output_dir, stats.get('SeedLength', 0)))
             setattr(self, kind+'_stats', stats)
             setattr(self, kind+'_fasta', pool)
@@ -200,6 +219,7 @@ class ReadsPreprocessor:
             'ont_fasta': str(self.ont_fasta) if self.ont_fasta else None,
             'hifi_stats': self.hifi_stats,
             'ont_stats': self.ont_stats,
+            'stats_sources': self.stats_sources,
             'seed_length': self._get_unified_seed_length(),
             'hifi_reads_part': str(self.output_dir / 'hifi_reads_part') if (self.output_dir/'hifi_reads_part').is_dir() else None,
             'ont_reads_part': str(self.output_dir / 'ont_reads_part') if (self.output_dir/'ont_reads_part').is_dir() else None
@@ -218,12 +238,40 @@ class ReadsPreprocessor:
         if os.environ.get('DEGAP_LEGACY_INDEX_DB')=='1' or (self.output_dir/(label.lower()+'_reads.idx')).exists():
             open_store(fasta_file, self.output_dir, label.lower()).close()
 
+    @staticmethod
+    def _stats_source_binding(path):
+        from FamilyTools import content_hash, _STAT_FINGERPRINT_MIN_BYTES
+        resolved = Path(path).resolve()
+        st = resolved.stat()
+        info = {
+            'path': str(resolved),
+            'size': st.st_size,
+            'mtime_ns': st.st_mtime_ns,
+            'ctime_ns': st.st_ctime_ns,
+        }
+        if os.environ.get('CGAT_STRICT_VERIFY') == '1' or st.st_size < _STAT_FINGERPRINT_MIN_BYTES:
+            info['sha256'] = content_hash(resolved)
+        return info
+
+    @staticmethod
+    def _verify_stats_source(recorded, path):
+        from FamilyTools import content_hash
+        resolved = Path(path).resolve()
+        if not isinstance(recorded, dict) or str(resolved) != recorded.get('path') or not resolved.is_file():
+            return False
+        st = resolved.stat()
+        if st.st_size != recorded.get('size'):
+            return False
+        if 'sha256' in recorded:
+            return content_hash(resolved) == recorded['sha256']
+        return st.st_mtime_ns == recorded.get('mtime_ns') and st.st_ctime_ns == recorded.get('ctime_ns')
+
     def _parent_stats_index_dir(self, fasta_file):
         fasta = Path(fasta_file).absolute()
         processed = self.processed_dir.absolute()
         if fasta.parent == processed and not processed.is_symlink():
             return processed
-        return None
+        return self.output_dir.absolute()
 
     def _generate_stats(self, fasta_file, label):
         """
@@ -498,6 +546,7 @@ class ReadsPreprocessor:
             'ont_fasta': str(self.ont_fasta.resolve()) if self.ont_fasta else None,
             'hifi_stats': self.hifi_stats,
             'ont_stats': self.ont_stats,
+            'stats_sources': self.stats_sources,
             'seed_length': self._get_unified_seed_length(),
             'hifi_reads_part': str((self.output_dir / 'hifi_reads_part').resolve()) if (self.output_dir/'hifi_reads_part').is_dir() else None,
             'ont_reads_part': str((self.output_dir / 'ont_reads_part').resolve()) if (self.output_dir/'ont_reads_part').is_dir() else None,

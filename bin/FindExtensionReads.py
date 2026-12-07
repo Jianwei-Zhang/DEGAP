@@ -7,6 +7,7 @@ import getopt
 import subprocess
 from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError
 from ResourceLeaseClient import BrokerUnavailableError
+from ReadStore import ReadStoreIntegrityError
 import pysam
 import time
 from pysam import AlignmentFile
@@ -14,7 +15,13 @@ import Bio
 from Bio import SeqIO
 from collections import defaultdict
 
-_PROPAGATED_TOOL_ERRORS = (OSError, subprocess.SubprocessError, BrokerUnavailableError, RoughScanError)
+_PROPAGATED_TOOL_ERRORS = (
+    OSError,
+    subprocess.SubprocessError,
+    BrokerUnavailableError,
+    RoughScanError,
+    ReadStoreIntegrityError,
+)
 
 # Keep the single longest FASTA record (including multi-line wrapped records)
 # in O(1) RAM without loading/sorting the entire chunk via seqkit sort.

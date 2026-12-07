@@ -158,3 +158,58 @@ class AdaptiveTests(unittest.TestCase):
         ):
             with self.assertRaises(OSError):
                 f.processONTExtensionReads()
+
+    def test_read_store_integrity_error_propagates_outside_family_mode(self):
+        from ReadStore import ReadStoreIntegrityError
+
+        f = self.finder
+        f.strict_tools = False
+        f.roundInput.elongation.base.edge = 20
+        f.roundInput.elongation.base.kmer_filter = False
+        f.roundInput.elongation.base.family_mode = False
+        f.roundInput.elongation.base.data_type = "hifi"
+        f.roundInput.elongation.base.out = str(self.root)
+        f.roundInput.elongation.base.reads_info = {
+            "working_hifi": str(self.full),
+            "working_ont": str(self.full),
+        }
+        bam = self.root / "aln_integrity.bam"
+        bam.write_bytes(b"")
+        f.potentialExtensionReadsAln = str(bam)
+        err = ReadStoreIntegrityError("Closed store or changed FASTA")
+
+        # 1. _test_params_quick must propagate ReadStoreIntegrityError (not return 0).
+        for platform in ("hifi", "ont"):
+            with (
+                patch.object(f, "samFilter", return_value=["r1"]),
+                patch.object(f, "extensionFinder", side_effect=err),
+            ):
+                with self.assertRaises(ReadStoreIntegrityError):
+                    f._test_params_quick(str(bam), platform, 0, 500, 10)
+
+        # 2. minimumExtensionReads must propagate ReadStoreIntegrityError (not return []).
+        with (
+            patch.object(f, "samFilter", return_value=["r1"]),
+            patch.object(f, "extensionFinder", side_effect=err),
+        ):
+            (self.root / "hifi.minimumThresholdReads.left.bam").write_bytes(b"")
+            with self.assertRaises(ReadStoreIntegrityError):
+                f.minimumExtensionReads()
+
+        # 3. processONTExtensionReads must propagate ReadStoreIntegrityError (not set ont_extensionReadsNum=0).
+        with (
+            patch.object(f, "_single_process_minimap2", return_value=(str(bam), "cmd", "ok")),
+            patch.object(f, "samFilter", return_value=["r1"]),
+            patch.object(f, "extensionFinder", side_effect=err),
+        ):
+            with self.assertRaises(ReadStoreIntegrityError):
+                f.processONTExtensionReads()
+
+        # 4. FindExtensionReads.__init__ binary search path must propagate ReadStoreIntegrityError.
+        with (
+            patch.object(FindExtensionReads, "minimap2", return_value=(str(bam), "cmd", "ok")),
+            patch.object(FindExtensionReads, "minimumExtensionReads", return_value=None),
+            patch.object(FindExtensionReads, "_binary_search_extension_reads", side_effect=err),
+        ):
+            with self.assertRaises(ReadStoreIntegrityError):
+                FindExtensionReads(f.roundInput, [], [])

@@ -533,3 +533,45 @@ class SubtractionTests(unittest.TestCase):
         parts.mkdir()
         with self.assertRaisesRegex(ValueError, "Missing or empty required hifi reads parts"):
             pre.process(prepared_hifi_fasta=self.parent, routing=opts)
+
+    @unittest.skipUnless(shutil.which("seqkit"), "requires seqkit")
+    def test_legacy_depth_filter_resume_pins_filtered_stats_source_and_rejects_tampering(self):
+        from AutoGapfillerPart1 import ReadsPreprocessor
+
+        raw = self.root / "four_reads.fa"
+        raw.write_text(">r1\nACGT\n>r2\n" + "C" * 500 + "\n>r3\n" + "G" * 1000 + "\n>r4\nTTTT\n")
+        filtered = self.root / "Genome.inputCtg.usefullReads.fa"
+        filtered.write_text(">r1\nACGT\n>r2\n" + "C" * 500 + "\n")
+        out_dir = self.root / "legacy_depth"
+
+        pre = ReadsPreprocessor(out_dir, filterDepthHifi=3.0)
+        with patch.object(pre, "_apply_depth_filter", return_value=(filtered, None)):
+            first = pre.process(hifi_reads=[str(raw)], routing={"kmer_filter": False})
+        self.assertEqual(first["hifi_stats"]["Number"], 2)
+        self.assertEqual(first["hifi_stats"]["MaxLength"], 500)
+        cfg = json.loads((pre.output_dir / "preprocessing_config.json").read_text())
+        self.assertEqual(cfg["stats_sources"]["hifi"]["path"], str(filtered.resolve()))
+
+        # Resume with legacy filterDepthHifi must succeed (skipped=True) against the depth-filtered source.
+        resumed = ReadsPreprocessor(out_dir, filterDepthHifi=3.0).process(
+            hifi_reads=[str(raw)], routing={"kmer_filter": False}
+        )
+        self.assertTrue(resumed["skipped"])
+        self.assertEqual(resumed["hifi_stats"]["Number"], 2)
+
+        # Tampering with HiFi.reads.stat must fail closed on resume.
+        stat_path = pre.output_dir / "HiFi.reads.stat"
+        saved_stat = stat_path.read_text()
+        stat_path.write_text("Number\t1\nTolalLenth\t2\nMaxLength\t2\nSeedLength\t1\n")
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            ReadsPreprocessor(out_dir, filterDepthHifi=3.0).process(
+                hifi_reads=[str(raw)], routing={"kmer_filter": False}
+            )
+
+        # Restoring stat and mutating the depth-filtered source must also fail closed on resume.
+        stat_path.write_text(saved_stat)
+        filtered.write_text(">r1\nTTTT\n>r2\n" + "A" * 500 + "\n")
+        with self.assertRaisesRegex(ValueError, "missing or changed"):
+            ReadsPreprocessor(out_dir, filterDepthHifi=3.0).process(
+                hifi_reads=[str(raw)], routing={"kmer_filter": False}
+            )

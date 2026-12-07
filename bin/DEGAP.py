@@ -752,7 +752,7 @@ for kind in platforms:
     stats_index_dir = (
         prepared_dir
         if Path(stats_parent).absolute().parent == prepared_dir and not prepared_dir.is_symlink()
-        else None
+        else Path(out).absolute()
     )
     expected_stats = fasta_stats(stats_parent, directory=stats_index_dir)
     loaded_stats = read_stats_file(stat) if stat.is_file() and stat.stat().st_size else None

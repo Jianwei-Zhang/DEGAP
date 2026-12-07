@@ -6,9 +6,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
-from ReadStore import FaiReadStore, iter_fasta_range, plan_fai_ranges
+import ReadStore
+from ReadStore import (
+    FaiReadStore,
+    ReadStoreIntegrityError,
+    fasta_stats,
+    iter_fasta_range,
+    plan_fai_ranges,
+)
 from TelSeekerPart1 import TeloReadsExtractor
 
 
@@ -192,5 +200,103 @@ class ReadStoreTests(unittest.TestCase):
         # Forged 1-line FAI claiming 7 bases over embedded newline is also rejected.
         self.fa.write_bytes(b">a\nAAA\nGGG\n")
         fai.write_text("a\t7\t3\t7\t8\n")
-        with self.assertRaisesRegex(ValueError, "sequence content"):
+        with self.assertRaisesRegex(ReadStoreIntegrityError, "sequence content"):
             FaiReadStore(self.fa)
+
+    def test_deleted_file_raises_read_store_integrity_error_chained_from_oserror(self):
+        self.fa.write_bytes(b">a\nACGT\n")
+        with FaiReadStore(self.fa, directory=self.index) as store:
+            self.fa.unlink()
+            with self.assertRaises(ReadStoreIntegrityError) as ctx:
+                store["a"]
+            self.assertIsInstance(ctx.exception.__cause__, OSError)
+
+    def test_large_fai_open_is_bounded_and_authenticates_interior_geometry_on_read(self):
+        # Simulate a >4 MiB library by lowering the threshold cleanly without large /tmp writes.
+        records = []
+        for i in range(20):
+            if i == 10:
+                records.append((f"r{i}", b"AAA\nC\nGGG\nT\n", 8, 2, 3))  # forged 2/3 over 3/1/3/1
+            else:
+                seq = b"ACGT" * 200
+                records.append((f"r{i}", seq + b"\n", len(seq), len(seq), len(seq) + 1))
+
+        # First: valid large library opens with bounded spot-checks (<= 8 body validations, not 20).
+        valid_fa = self.root / "large_valid.fa"
+        valid_fai = Path(str(valid_fa) + ".fai")
+        off = 0
+        fa_chunks, fai_lines = [], []
+        for i in range(20):
+            hdr = f">r{i}\n".encode()
+            body = (b"ACGT" * 200) + b"\n"
+            seq_off = off + len(hdr)
+            fa_chunks.append(hdr + body)
+            fai_lines.append(f"r{i}\t800\t{seq_off}\t800\t801\n")
+            off += len(hdr) + len(body)
+        valid_fa.write_bytes(b"".join(fa_chunks))
+        valid_fai.write_text("".join(fai_lines))
+
+        real_validate = ReadStore._validate_fai_record_body
+        with (
+            patch.object(ReadStore, "_FULL_FAI_VALIDATE_MAX_BYTES", 1024),
+            patch.object(ReadStore, "_validate_fai_record_body", wraps=real_validate) as spy,
+        ):
+            with FaiReadStore(valid_fa) as store:
+                self.assertEqual(len(store), 20)
+                self.assertLessEqual(spy.call_count, 8)
+                self.assertEqual(len(store["r10"].seq), 800)
+
+        # Second: large library with forged interior .fai on middle record r10 rejects on read.
+        forged_fa = self.root / "large_forged.fa"
+        forged_fai = Path(str(forged_fa) + ".fai")
+        off = 0
+        fa_chunks, fai_lines = [], []
+        for key, body, n, bases, width in records:
+            hdr = f">{key}\n".encode()
+            seq_off = off + len(hdr)
+            fa_chunks.append(hdr + body)
+            fai_lines.append(f"{key}\t{n}\t{seq_off}\t{bases}\t{width}\n")
+            off += len(hdr) + len(body)
+        forged_fa.write_bytes(b"".join(fa_chunks))
+        forged_fai.write_text("".join(fai_lines))
+
+        with patch.object(ReadStore, "_FULL_FAI_VALIDATE_MAX_BYTES", 1024):
+            with FaiReadStore(forged_fa) as store:
+                self.assertEqual(len(store["r0"].seq), 800)
+                self.assertEqual(len(store["r19"].seq), 800)
+                with self.assertRaisesRegex(ReadStoreIntegrityError, "line geometry"):
+                    store["r10"]
+
+    def test_fasta_stats_never_writes_to_tempdir_and_matches_fai(self):
+        external_dir = self.root / "external_ro"
+        external_dir.mkdir()
+        fa = external_dir / "reads.fa"
+        fa.write_bytes(b">a\nACGTAC\n>b desc\nTT\nGG\n>c\n" + b"A" * 100 + b"\n")
+
+        with (
+            patch.object(ReadStore.tempfile, "TemporaryDirectory", side_effect=AssertionError("no /tmp dir")),
+            patch.object(ReadStore.tempfile, "NamedTemporaryFile", side_effect=AssertionError("no /tmp file")),
+        ):
+            streamed = fasta_stats(fa)
+        self.assertEqual(list(external_dir.iterdir()), [fa])
+        self.assertEqual(streamed["Number"], 3)
+        self.assertEqual(streamed["TolalLenth"], 110)
+        self.assertEqual(streamed["MinLength"], 4)
+        self.assertEqual(streamed["MaxLength"], 100)
+        self.assertEqual(streamed["SeedLength"], 200)
+
+        # Build a valid .fai in self.index and confirm fasta_stats matches identically with zero temp files.
+        with FaiReadStore(fa, directory=self.index):
+            pass
+        with (
+            patch.object(ReadStore.tempfile, "TemporaryDirectory", side_effect=AssertionError("no /tmp dir")),
+            patch.object(ReadStore.tempfile, "NamedTemporaryFile", side_effect=AssertionError("no /tmp file")),
+        ):
+            indexed = fasta_stats(fa, directory=self.index)
+        self.assertEqual(indexed, streamed)
+
+        # Bare CR in an unindexed FASTA is rejected by streaming fasta_stats.
+        cr_fa = external_dir / "bad_cr.fa"
+        cr_fa.write_bytes(b">a\rAC\r>b\rGT\r")
+        with self.assertRaisesRegex(ReadStoreIntegrityError, "Bare carriage return"):
+            fasta_stats(cr_fa)
