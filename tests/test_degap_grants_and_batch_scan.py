@@ -113,8 +113,11 @@ class GrantTests(unittest.TestCase):
 
     def test_admission_failure_never_executes(self):
         self.assertIsNone(BrokerClient.from_env({}))
+        self.assertIsNone(BrokerClient.from_env({'CGAT_RESOURCE_BROKER': ''}))
         with self.assertRaises(BrokerUnavailableError):
-            BrokerClient.from_env({'CGAT_RESOURCE_BROKER': ''})
+            BrokerClient.from_env({'CGAT_RESOURCE_BROKER': 'relative/broker.sock'})
+        with self.assertRaises(BrokerUnavailableError):
+            BrokerClient.from_env({'CGAT_RESOURCE_BROKER': '/abs/broker.sock'})
         for deny in ['request', 'started']:
             self.server.deny = deny
             with self.assertRaises(BrokerUnavailableError):
@@ -123,6 +126,22 @@ class GrantTests(unittest.TestCase):
         os.unlink(self.client.path)
         with self.assertRaises(BrokerUnavailableError):
             self.client.acquire(request('hifiasm','retry',2,6<<30))
+
+    def test_post_exit_finished_ack_hiccup_does_not_fail_completed_rc0_command(self):
+        self.server.deny = 'finished'
+        code, grant = self.client.run_supervised(['true'], req_dict=request('fixture', 'rc0-ack-hiccup', 1))
+        self.assertEqual(code, 0)
+        self.assertEqual(grant['cpu'], 1)
+
+    def test_hifiasm_peak_bytes_gz_uses_stat_estimate_without_decompression(self):
+        fake_gz = self.root / 'reads.fa.gz'
+        # Intentionally non-gzip bytes: proves hifiasm_peak_bytes never calls gzip.open!
+        fake_gz.write_bytes(b'X' * 1024)
+        plain = self.root / 'plain.fa'
+        plain.write_bytes(b'Y' * 2048)
+        expected_size = 1024 * 4 + 2048
+        expected = max((16 << 30) + 12 * expected_size, (6 << 30) + 32 * expected_size)
+        self.assertEqual(hifiasm_peak_bytes([fake_gz, plain]), expected)
 
     def test_setup_rejections_before_admission(self):
         req = request('fixture','preflight',1)
@@ -287,6 +306,8 @@ pathlib.Path(str(out)+'.p_ctg.gfa').write_text('S\\tfixture\\tACGT\\n')
             self.assertEqual(launch['policy'],'elastic')
             self.assertEqual(launch['grant']['cpu'],1)
             self.assertEqual(launch['executed_argv'][0],str(native))
+            self.assertFalse((self.root/'mixed/hifiasm/hifiasm.pre.snapshot.txt').exists())
+            self.assertFalse((self.root/'mixed/hifiasm/hifiasm.post.snapshot.txt').exists())
             with self.assertRaisesRegex(ValueError, 'Incompatible cached assembler'):
                 assemble('mixed')
         stages = [r for op,r in self.server.events if op=='request']

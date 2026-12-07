@@ -74,9 +74,9 @@ class BrokerClient:
     @classmethod
     def from_env(cls, env=None):
         env = os.environ if env is None else env
-        if "CGAT_RESOURCE_BROKER" not in env:
+        path = env.get("CGAT_RESOURCE_BROKER", "")
+        if not path:
             return None
-        path = env["CGAT_RESOURCE_BROKER"]
         if not os.path.isabs(path) or not env.get("CGAT_RESOURCE_TOKEN") or not env.get("CGAT_RESOURCE_SCOPE"):
             raise BrokerUnavailableError("Incomplete resource broker configuration")
         return cls(path, env["CGAT_RESOURCE_TOKEN"], env["CGAT_RESOURCE_SCOPE"])
@@ -305,7 +305,10 @@ def _subreaper():
 
 
 def _children():
-    return list(map(int, Path('/proc/thread-self/children').read_text().split()))
+    try:
+        return list(map(int, Path('/proc/thread-self/children').read_text().split()))
+    except OSError:
+        return []
 
 
 def _drain(proc, *, grace=0):
@@ -407,25 +410,29 @@ def _guardian(control, stream, spec):
                         for p in others:
                             _, status = os.waitpid(p, os.WNOHANG)
                             failed |= bool(status)
-                    if now-last_poll >= .3:
+                    if now-last_poll >= 1.0:
                         state = client._ok('status', lease_id=lease)
                         if state.get('cancelled') or state.get('draining'):
                             raise BrokerUnavailableError('Resource broker cancelled native stage')
                         last_poll = now
-                state = client._ok('status', lease_id=lease)
-                if state.get('cancelled') or state.get('draining'):
-                    raise BrokerUnavailableError('Resource broker cancelled native stage')
                 outcome = 'completed'
         finally:
             primary = sys.exc_info()[1]
-            code = _drain(proc)
-            if lease is not None:
-                try:
-                    client.finished(lease, status='ok' if outcome=='completed' and code==0 and not failed else 'error')
-                except BrokerUnavailableError as exc:
-                    if primary is not None:
-                        raise BrokerUnavailableError(f'{primary}; unresolved completion acknowledgement') from exc
-                    raise
+            code = None
+            try:
+                code = _drain(proc)
+            finally:
+                if lease is not None:
+                    ok_exit = outcome == 'completed' and code == 0 and not failed
+                    try:
+                        client.finished(lease, status='ok' if ok_exit else 'error')
+                    except BrokerUnavailableError as exc:
+                        if ok_exit or primary is not None:
+                            sys.stderr.write(
+                                f"[warning] Resource broker finished() ack failed for lease {lease}: {exc}\n"
+                            )
+                        else:
+                            raise
         return dict(code=code or int(failed))
 
 

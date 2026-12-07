@@ -373,7 +373,8 @@ class SingleRoundTests(unittest.TestCase):
             if cmd.startswith("hifiasm -i"):
                 return subprocess.CompletedProcess(cmd, 1, "partial", "assembler failure")
             return subprocess.CompletedProcess(cmd, 0, "/fixture/hifiasm", "")
-        with patch("FindExtensionContigs.subprocess.run", side_effect=command):
+        with patch("FindExtensionContigs.shutil.which", return_value="/fixture/hifiasm"), \
+             patch("FindExtensionContigs.subprocess.run", side_effect=command):
             with self.assertRaises(subprocess.CalledProcessError):
                 obj.hifiasm()
 
@@ -393,7 +394,8 @@ class SingleRoundTests(unittest.TestCase):
                             return subprocess.CompletedProcess(cmd, 0, error if channel=="stdout" else "",
                                                                error if channel=="stderr" else "")
                         return subprocess.CompletedProcess(cmd, 0, "/fixture/hifiasm", "")
-                    with patch("FindExtensionContigs.subprocess.run", side_effect=command):
+                    with patch("FindExtensionContigs.shutil.which", return_value="/fixture/hifiasm"), \
+                         patch("FindExtensionContigs.subprocess.run", side_effect=command):
                         with self.assertRaisesRegex(HifiasmExecutionError, "exit 0"):
                             obj.hifiasm()
                     self.assertFalse(Path(obj.hifiasmResult).exists())
@@ -405,7 +407,8 @@ class SingleRoundTests(unittest.TestCase):
         obj.extensionReads = SimpleNamespace(roundInput=SimpleNamespace(
             elongation=SimpleNamespace(roundDir=str(self.attempt), base=self.base)))
         obj.prepareHifiasmReads = lambda: str(self.seed)
-        with patch("FindExtensionContigs.subprocess.run", return_value=subprocess.CompletedProcess("tool",0,"ok","")):
+        with patch("FindExtensionContigs.shutil.which", return_value="/fixture/hifiasm"), \
+             patch("FindExtensionContigs.subprocess.run", return_value=subprocess.CompletedProcess("tool",0,"ok","")):
             with self.assertRaisesRegex(HifiasmExecutionError,"no primary-contig GFA"):
                 obj.hifiasm()
         self.assertFalse(Path(obj.hifiasmResult).exists())

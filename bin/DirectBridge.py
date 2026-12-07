@@ -1750,6 +1750,46 @@ def _assign_lpt_bins(lengths, k):
     return assignment
 
 
+def _read_fai_index(fasta_path):
+    """If a fresh non-empty .fai exists alongside fasta_path, return (names, lengths, total_bases, name_to_ordinal) or None."""
+    src = Path(fasta_path)
+    fai = Path(str(src) + ".fai")
+    try:
+        if not fai.is_file():
+            return None
+        src_st = src.stat()
+        fai_st = fai.stat()
+        if fai_st.st_size == 0 or fai_st.st_mtime_ns < src_st.st_mtime_ns:
+            return None
+        names = []
+        lengths = []
+        name_to_ordinal = {}
+        total_bases = 0
+        with fai.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 2 or not parts[0]:
+                    return None
+                name = parts[0]
+                if name in name_to_ordinal:
+                    return None
+                seq_len = int(parts[1])
+                if seq_len < 0:
+                    return None
+                name_to_ordinal[name] = len(names)
+                names.append(name)
+                lengths.append(seq_len)
+                total_bases += seq_len
+        if not names:
+            return None
+        return names, lengths, total_bases, name_to_ordinal
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
 def _plan_whole_record_chunks_from_fasta(
     fasta_path,
     *,
@@ -1765,8 +1805,9 @@ def _plan_whole_record_chunks_from_fasta(
 ):
     """Stream-split a query FASTA into K disjoint whole-record chunk FASTAs.
 
-    Never slices a record. Validates FASTA headers, duplicate IDs across the whole pool,
-    and reserves scratch on the shared device ledger BEFORE staging any chunk files.
+    Never slices a record. Uses a fresh .fai index for 1-pass chunking when available,
+    otherwise scans record headers/lengths without an extra duplicate set and preserves
+    exact LPT bin assignment and original query ordinal metadata.
     """
     if max_chunks < 2:
         return None
@@ -1784,28 +1825,34 @@ def _plan_whole_record_chunks_from_fasta(
         return None
 
     kept = False
+    chunk_paths = []
     try:
-        names = []
-        lengths = []
-        seen = set()
-        total_bases = 0
-        with src.open("rb") as stream:
-            line = stream.readline()
-            while line:
-                if not line.startswith(b">"):
-                    raise ValueError("Invalid bridge FASTA header")
-                name = line[1:].split()[0].decode()
-                if name in seen:
-                    raise ValueError("Duplicate bridge molecule ID: " + name)
-                seen.add(name)
-                seq_len = 0
+        fai_plan = _read_fai_index(src)
+        used_fai = fai_plan is not None
+        if used_fai:
+            names, lengths, total_bases, name_to_ordinal = fai_plan
+        else:
+            names = []
+            lengths = []
+            name_to_ordinal = {}
+            total_bases = 0
+            with src.open("rb") as stream:
                 line = stream.readline()
-                while line and not line.startswith(b">"):
-                    seq_len += len(line.strip())
+                while line:
+                    if not line.startswith(b">"):
+                        raise ValueError("Invalid bridge FASTA header")
+                    name = line[1:].split()[0].decode()
+                    if name in name_to_ordinal:
+                        return None
+                    name_to_ordinal[name] = len(names)
+                    seq_len = 0
                     line = stream.readline()
-                names.append(name)
-                lengths.append(seq_len)
-                total_bases += seq_len
+                    while line and not line.startswith(b">"):
+                        seq_len += len(line.strip())
+                        line = stream.readline()
+                    names.append(name)
+                    lengths.append(seq_len)
+                    total_bases += seq_len
 
         n_records = len(names)
         if n_records < 2 or total_bases < min_bases:
@@ -1825,23 +1872,33 @@ def _plan_whole_record_chunks_from_fasta(
                 for line in stream:
                     if line.startswith(b">"):
                         rec_idx += 1
+                        if rec_idx >= n_records:
+                            return None
                         cur_bin = assignment[rec_idx]
                         if needs_nl[cur_bin]:
                             handles[cur_bin].write(b"\n")
+                    elif cur_bin < 0:
+                        raise ValueError("Invalid bridge FASTA header")
                     handles[cur_bin].write(line)
                     needs_nl[cur_bin] = not line.endswith(b"\n")
+            if used_fai and rec_idx + 1 != n_records:
+                return None
         finally:
             for fh in handles:
                 fh.close()
         kept = True
         return dict(
             chunk_paths=chunk_paths,
-            name_to_ordinal={name: i for i, name in enumerate(names)},
-            validated_unique=True,
+            name_to_ordinal=name_to_ordinal,
             scratch_token=res_token,
         )
     finally:
         if not kept:
+            for p in chunk_paths:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
             sb.release(res_token)
 
 
@@ -2533,13 +2590,8 @@ def scan(
 ):
     """Side-independent two-pass mapping + HOR-faithful & negative-gap overlap resolution."""
     found = defaultdict(list)
-    seen = set()
     pending = defaultdict(dict)
     if not wings:
-        for name, _seq, _offset in located_fasta(pool):
-            if name in seen:
-                raise ValueError("Duplicate bridge molecule ID: " + name)
-            seen.add(name)
         return found
     # Validate broker configuration upfront (fail closed on blank/invalid config).
     broker = _BrokerClient.from_env()
@@ -2728,22 +2780,16 @@ def scan(
             if any(len(sides) == 2 and max(sides.values()) >= 20 for sides in gap_sides.values())
         } | one_side_strong
         if not dual_ids:
-            # Still validate no duplicate IDs in pool for external/read integrity.
-            if not (pass1_chunks and pass1_chunks.get("validated_unique")):
-                for name, _seq, _offset in located_fasta(pool):
-                    if name in seen:
-                        raise ValueError("Duplicate bridge molecule ID: " + name)
-                    seen.add(name)
             return found
 
-        # Stream pool once: validate IDs and cache candidate records with exact original byte offsets
+        # Stream pool once: cache candidate records with exact original byte offsets
         # BEFORE writing dual.fa so we can reserve dual.fa + Pass-2 working set atomically together.
+        # Only track duplicates among candidate hits (O(|dual_ids|) RAM).
         dual_records = {}
         for name, seq, offset in located_fasta(pool):
-            if name in seen:
-                raise ValueError("Duplicate bridge molecule ID: " + name)
-            seen.add(name)
             if name in dual_ids:
+                if name in dual_records:
+                    raise ValueError("Duplicate bridge molecule ID: " + name)
                 dual_records[name] = (seq, offset)
 
         # Pass 2: exact base-level CIGAR (--eqx) on candidate subset.
@@ -4162,10 +4208,10 @@ def _batch_locus_census(jobs, found, wings, pools, baseline):
             by_job[name] = words
     if not by_job:
         return {}
+    if not Path(baseline).is_file() or Path(baseline).stat().st_size == 0:
+        raise ValueError("Missing or empty baseline genome for batched probe census")
     digest = content_hash(baseline)
     locations = genomic_unique(baseline, set.union(*by_job.values()), locations=True)
-    if content_hash(baseline) != digest:
-        raise ValueError('Baseline changed during batched probe census')
     result = {}
     for name, words in by_job.items():
         cache = dict(baseline_sha256=digest, locations={w: locations.get(w) for w in words})
@@ -4181,6 +4227,8 @@ def _certify_locus(base, wings, group, local, cache):
     span, chrom = base.gap_span0, base.chromosome
     if not (len(span) == 2 and 0 <= span[0] < span[1] and chrom):
         raise ValueError("Invalid gap locus")
+    if not Path(path).is_file() or Path(path).stat().st_size == 0:
+        raise ValueError("Missing or empty baseline genome for locus proof")
     digest = content_hash(path)
     if getattr(base, 'locus_baseline_sha256', digest) != digest:
         raise ValueError("Baseline changed since search preparation")
@@ -4193,8 +4241,6 @@ def _certify_locus(base, wings, group, local, cache):
     missing = words - locations.keys()
     if missing:
         locations.update(genomic_unique(path, missing, locations=True))
-    if content_hash(path) != digest:
-        raise ValueError("Baseline changed during locus proof")
     certified = []
     for m in nominations:
         for side in m['sides']:

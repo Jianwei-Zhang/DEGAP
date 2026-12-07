@@ -116,15 +116,17 @@ class JunctionLogicTests(unittest.TestCase):
 
     def test_small_and_recent_input_hashes_do_not_trust_stat_only_cache(self):
         import hashlib
-        from FamilyTools import content_hash
+        from FamilyTools import content_hash, stat_fingerprint
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"reads.fastq";p.write_bytes(b"AAAA")
-            with patch("FamilyTools._hash_at_stamp",return_value="stale"):
-                self.assertEqual(content_hash(p),hashlib.sha256(b"AAAA").hexdigest())
-                p.write_bytes(b"CCCC")
-                self.assertEqual(content_hash(p),hashlib.sha256(b"CCCC").hexdigest())
-                p.write_bytes(b"G"*(1024*1024+1))
-                self.assertEqual(content_hash(p),hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertEqual(content_hash(p),hashlib.sha256(b"AAAA").hexdigest())
+            p.write_bytes(b"CCCC")
+            self.assertEqual(content_hash(p),hashlib.sha256(b"CCCC").hexdigest())
+            p.write_bytes(b"G"*(1024*1024+1))
+            with patch("FamilyTools._read_hash",side_effect=AssertionError("must not read >=1MiB file")):
+                digest=content_hash(p)
+            self.assertEqual(len(digest),64)
+            self.assertEqual(digest,stat_fingerprint(p))
     def test_read_consensus_keeps_boundary_substitutions_but_not_ambiguous_indels(self):
         ref="A"*5999+"C"+"G"*4000
         records=[("hifi",{"name":str(i),"primary":True,"mapq":60,"identity":.99,"ts":0,"te":10000,

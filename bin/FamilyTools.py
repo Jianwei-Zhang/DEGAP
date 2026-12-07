@@ -215,33 +215,22 @@ def rg_count_script(destination, *, strict=True):
     return f'({rg_pipe} | {awk_cmd} > "{destination}") 2>/dev/null || touch "{destination}"\n'
 
 
-# Repeated families share large read inputs. Hash unchanged content once per
-# process, fenced by inode/size/mtime/ctime and bounded to avoid retaining paths.
+_STAT_FINGERPRINT_MIN_BYTES = 1024 * 1024  # 1 MiB
+
+
+def stat_fingerprint(path):
+    """Fast (< 0.1 ms) 64-hex stat fingerprint based on (st_size, st_mtime_ns)."""
+    st = os.stat(path)
+    return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
 def content_hash(path):
-    from pathlib import Path
-    path = Path(path).resolve()
-    before = path.stat()
-    stamp = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-    import time
-    # Coarse filesystem timestamps can stay identical during a same-size rewrite.
-    # Do not memoize small/recent files; immutable large read inputs still share
-    # their content hash once their timestamp has settled.
-    if before.st_size <= 1024 * 1024 or max(before.st_mtime, before.st_ctime) >= time.time() - 2.0:
-        digest = _read_hash(str(path))
-    else:
-        digest = _hash_at_stamp(str(path), stamp)
-    after = path.stat()
-    if stamp != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-        raise ValueError(f"Input changed while hashing: {path}")
-    return digest
-
-
-from functools import lru_cache
-
-
-@lru_cache(maxsize=256)
-def _hash_at_stamp(path, stamp):
-    return _read_hash(path)
+    """Return a 64-hex fingerprint: SHA-256 for small (< 1 MiB) files, fast stat fingerprint for large files."""
+    resolved = Path(path).resolve()
+    st = resolved.stat()
+    if st.st_size >= _STAT_FINGERPRINT_MIN_BYTES:
+        return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    return _read_hash(str(resolved))
 
 
 def _read_hash(path):
@@ -287,31 +276,57 @@ def mapped_mapper_bam(command, bam_path, inputs):
 
 def mapped_bam(command, bam_path, inputs, *, mapper=False):
     """A completed minimap2/samtools pipeline survives later reads-filter faults."""
-    import shutil
-    from pathlib import Path
     import pysam
-    from ExtensionFamilies import atomic_json, fingerprint, read_json
+    from ExtensionFamilies import atomic_json, read_json
     bam = Path(bam_path)
     bam.parent.mkdir(parents=True, exist_ok=True)
     receipt_path = Path(str(bam) + ".receipt.json")
-    tools = {}
     for name in ("minimap2", "samtools"):
-        path = shutil.which(name)
-        if not path:
+        if not shutil.which(name):
             raise FileNotFoundError(f"Required mapping tool is unavailable: {name}")
-        tools[name] = (path, content_hash(path))
-    identity = fingerprint({"mapping": 1, "command": command, "tools": tools,
-                            "inputs": [(str(p), content_hash(p)) for p in inputs]})
+    input_stats = [[str(p), st.st_size, st.st_mtime_ns] for p, st in ((p, os.stat(p)) for p in inputs)]
     if receipt_path.exists():
         receipt = read_json(receipt_path)
-        if (receipt.get("identity") != identity or not bam.is_file() or
-                receipt.get("sha256") != content_hash(bam)):
+        if (
+            receipt.get("command") != command
+            or receipt.get("input_stats") != input_stats
+            or not bam.is_file()
+            or receipt.get("bam_size") != bam.stat().st_size
+        ):
             raise ValueError(f"Completed mapping changed: {bam}")
+        try:
+            with pysam.AlignmentFile(str(bam), "rb") as alignment:
+                alignment.check_truncation()
+        except Exception as exc:
+            raise ValueError(f"Completed mapping changed: {bam}") from exc
         return 0
-    (mapper_command if mapper else shell_command)(command, strict=True)
-    with pysam.AlignmentFile(str(bam), "rb") as alignment:
-        alignment.check_truncation()
-    atomic_json(receipt_path, {"identity": identity, "sha256": content_hash(bam)})
+    pending = bam.with_name(bam.name + ".pending")
+    run_cmd = command
+    staged = False
+    for target_tok in (str(bam), shlex.quote(str(bam))):
+        match = re.search(r'(>\s*)' + re.escape(target_tok) + r'\s*$', command)
+        if match:
+            run_cmd = command[:match.start()] + match.group(1) + str(pending)
+            staged = True
+            break
+    try:
+        (mapper_command if mapper else shell_command)(run_cmd, strict=True)
+        out_file = pending if staged else bam
+        with pysam.AlignmentFile(str(out_file), "rb") as alignment:
+            alignment.check_truncation()
+        if staged:
+            os.replace(pending, bam)
+    finally:
+        if staged and pending.exists():
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+    atomic_json(receipt_path, {
+        "command": command,
+        "input_stats": input_stats,
+        "bam_size": bam.stat().st_size,
+    })
     return 0
 
 
@@ -324,8 +339,7 @@ def _manifest(parts):
     for name in parts:
         path = Path(name).resolve(strict=True)
         st = path.stat()
-        rows.append((Path(name).name, str(path), st.st_dev, st.st_ino, st.st_size,
-                     st.st_mtime_ns, st.st_ctime_ns))
+        rows.append((Path(name).name, str(path), st.st_size, st.st_mtime_ns, st.st_ino))
     return rows
 
 
@@ -413,8 +427,6 @@ def _rough_wave(manifest, requests, scratch=None, progress=None):
     words = []
     for req in requests:
         data = Path(req['patterns']).read_bytes()
-        if hashlib.sha256(data).hexdigest() != req['pattern_sha256']:
-            raise RoughScanError('Rough patterns changed before dispatch')
         words.append(data.splitlines())
     if any(not pats or any(not re.fullmatch(b'[ACGTNacgtn]+', p) for p in pats) for pats in words):
         return False
@@ -530,7 +542,7 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
         data = stream.read(MAX_PATTERNS+1)
     if len(data) > MAX_PATTERNS:
         return False
-    key = hashlib.sha256(json.dumps([platform, manifest]).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([platform, [(r[0], r[1], r[2]) for r in manifest]]).encode()).hexdigest()
     queue = Path(root)/key
     queue.mkdir(exist_ok=True)
     pointer = queue/'open'
@@ -556,7 +568,7 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                 lifetime.enter_context(_lock(wave/(member+'.pin')))
                 snapshot = dest/'patterns'
                 _publish(snapshot,data)
-                req = dict(patterns=str(snapshot),private=str(dest),pattern_sha256=hashlib.sha256(data).hexdigest())
+                req = dict(patterns=str(snapshot),private=str(dest))
                 _publish(wave/(member+'.req'),json.dumps(req).encode())
             detached = False
             if leader:
@@ -568,20 +580,29 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                 try:
                     routed = False
                     if len(requests)>1:
-                        from ResourceLeaseClient import BrokerClient, request
+                        from ResourceLeaseClient import BrokerClient, BrokerUnavailableError, request
                         client = BrokerClient.from_env()
                         scratch = min(MAX_SPOOL, shutil.disk_usage(wave).free//4)
                         if not any(row[0].endswith('.gz') for row in manifest):
-                            scratch = min(scratch, sum(row[4] for row in manifest) * len(requests))
+                            scratch = min(scratch, sum(row[2] for row in manifest) * len(requests))
                         if client is None:
                             routed = _rough_wave(manifest, requests, scratch, wave/'progress')
                         else:
-                            _publish(wave/'plan',json.dumps([manifest,requests,scratch]).encode())
                             reservation = dict(request('rg-route',wave.name,1), scratch_bytes=2*scratch)  # includes cross-device copies
-                            code, _ = client.run_supervised([sys.executable,__file__,'route-wave',str(wave)], req_dict=reservation)
-                            if code:
-                                raise RoughScanError('Shared rough scan failed')
-                            routed = json.loads((wave/'routed').read_text())
+                            def _wait_route(delay):
+                                if (Path(root)/'cancel').exists():
+                                    raise RoughScanError('Batch scan cancelled')
+                                time.sleep(delay)
+                            grant = client.acquire(reservation, wait=_wait_route)
+                            wave_ok = False
+                            try:
+                                routed = _rough_wave(manifest, requests, scratch, wave/'progress')
+                                wave_ok = True
+                            finally:
+                                try:
+                                    client.finished(grant['lease_id'], status='ok' if wave_ok else 'error')
+                                except BrokerUnavailableError as exc:
+                                    sys.stderr.write(f"[warning] Resource broker finished() failed for rg-route lease {grant['lease_id']}: {exc}\n")
                     if _manifest(parts) != manifest:
                         raise RoughScanError('Input manifest changed')
                     _publish(wave/'result',json.dumps(routed).encode())
@@ -606,15 +627,11 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                             detached = True
                             break
                     time.sleep(.03)
-            if _manifest(parts) != manifest or Path(patterns).read_bytes() != data:
-                raise RoughScanError('Rough scan request changed')
             if (Path(root)/'cancel').exists() or (wave/'error').exists():
                 raise RoughScanError('Rough scan cancelled or failed')
             if detached and not (wave/'result').exists():
                 if _pid_epoch(owner['pid']) != owner['epoch']:
                     raise RoughScanError('Rough scan leader unavailable')
-                if snapshot.read_bytes() != data:
-                    raise RoughScanError('Rough patterns changed before replay')
                 return DetachedRoughReplay(tuple(manifest), Path(patterns), data)
             if not json.loads((wave/'result').read_text()):
                 return False

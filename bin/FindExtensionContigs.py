@@ -16,6 +16,7 @@ from pathlib import Path
 from ExtensionConsensus import anchored_consensus
 from ResourceLeaseClient import cli_threads, assembly_policy, BrokerClient, BrokerUnavailableError, request, round_threads
 import shlex
+import shutil
 
 class HifiasmExecutionError(RuntimeError):
 	"""A tool error must never become a normal exhausted-family result."""
@@ -23,14 +24,10 @@ class HifiasmExecutionError(RuntimeError):
 
 def hifiasm_peak_bytes(inputs):
 	"""Admission estimate, not an RSS measurement. Include both mixed-mode inputs."""
-	import gzip
 	size = 0
 	for path in inputs:
-		if str(path).endswith('.gz'):
-			with gzip.open(path, 'rb') as stream:
-				size += sum(len(block) for block in iter(lambda: stream.read(1 << 20), b''))
-		else:
-			size += os.stat(path).st_size
+		st_size = os.stat(path).st_size
+		size += st_size * 4 if str(path).endswith('.gz') else st_size
 	return max((16 << 30) + 12 * size, (6 << 30) + 32 * size)
 
 
@@ -1133,64 +1130,40 @@ class FindExtensionContigs(object):
 				print("This prevents hifiasm crashes and core file generation")
 				return
 
-			# Check if hifiasm is available and version compatibility
-			import subprocess  # ensure available before first use
-			try:
-				hifiasm_check = subprocess.run("which hifiasm", shell=True, capture_output=True, text=True)
-				if hifiasm_check.returncode == 0:
-					hifiasm_path = hifiasm_check.stdout.strip()
-					print(f"hifiasm found at: {hifiasm_path}")
-
-					# Get hifiasm version and check compatibility
-					version_check = None if client else subprocess.run("hifiasm --version", shell=True, capture_output=True, text=True)
-					if version_check and version_check.returncode == 0:
-						version_output = version_check.stdout.strip()
-						print(f"hifiasm version: {version_output}")
-
-						# Check for known problematic versions or provide recommendations
-						if "0.16" in version_output or "0.17" in version_output:
-							print("✅ Using recommended hifiasm version")
-						elif "0.15" in version_output or "0.14" in version_output:
-							print("⚠️  Using older hifiasm version - consider updating to 0.16+ for better stability")
-						elif "0.18" in version_output or "0.19" in version_output:
-							print("ℹ️  Using newer hifiasm version - if issues occur, consider downgrading to 0.16-0.17")
-						else:
-							print("ℹ️  Unknown hifiasm version - recommended versions: 0.16-0.17")
-					else:
-						print("hifiasm version: Unknown (version check failed)")
-				else:
-					if self.strict_tools:
-						raise FileNotFoundError("hifiasm is unavailable")
-					print("❌ Error: hifiasm not found in PATH")
-					print("Please ensure hifiasm is installed and accessible")
-					return
-			except Exception as e:
+			# Check if hifiasm is available
+			debug_snapshot = os.environ.get("DEGAP_DEBUG_SYSTEM_SNAPSHOT") == "1"
+			hifiasm_path = shutil.which("hifiasm")
+			if hifiasm_path:
+				print(f"hifiasm found at: {hifiasm_path}")
+			else:
 				if self.strict_tools:
-					raise
-				print(f"Error checking hifiasm availability: {e}")
-				print("Proceeding with caution...")
+					raise FileNotFoundError("hifiasm is unavailable")
+				print("❌ Error: hifiasm not found in PATH")
+				print("Please ensure hifiasm is installed and accessible")
+				return
 
-			# Capture pre-execution system snapshot
-			try:
-				pre_snap = os.path.join(self.hifiasmDir, "hifiasm.pre.snapshot.txt")
-				with open(pre_snap, 'w') as sf:
-					for cmd in [
-						"date",
-						"uname -a || true",
-						"nproc || true",
-						"uptime || true",
-						"free -m || true",
-						"df -h . || true",
-						"top -b -n1 | head -n 30 || true"
-					]:
-						try:
-							res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-							sf.write(f"\n===== {cmd} =====\n")
-							sf.write(res.stdout or res.stderr or "")
-						except Exception as _:
-							pass
-			except Exception as _:
-				pass
+			# Capture pre-execution system snapshot (opt-in only)
+			if debug_snapshot:
+				try:
+					pre_snap = os.path.join(self.hifiasmDir, "hifiasm.pre.snapshot.txt")
+					with open(pre_snap, 'w') as sf:
+						for cmd in [
+							"date",
+							"uname -a || true",
+							"nproc || true",
+							"uptime || true",
+							"free -m || true",
+							"df -h . || true",
+							"top -b -n1 | head -n 30 || true"
+						]:
+							try:
+								res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+								sf.write(f"\n===== {cmd} =====\n")
+								sf.write(res.stdout or res.stderr or "")
+							except Exception as _:
+								pass
+				except Exception as _:
+					pass
 			print("=== Executing hifiasm ===")
 			try:
 				# Use subprocess with additional safety measures
@@ -1282,25 +1255,26 @@ class FindExtensionContigs(object):
 					print("✅ hifiasm command completed successfully")
 					if core_files_detected:
 						print("⚠️  Note: Core files were detected but hifiasm reported success")
-					# Capture post-execution snapshot on success
-					try:
-						post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
-						with open(post_snap, 'w') as sf:
-							for cmd in [
-								"date",
-								"uptime || true",
-								"free -m || true",
-								"df -h . || true",
-								"top -b -n1 | head -n 30 || true"
-							]:
-								try:
-									res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-									sf.write(f"\n===== {cmd} =====\n")
-									sf.write(res.stdout or res.stderr or "")
-								except Exception:
-									pass
-					except Exception:
-						pass
+					# Capture post-execution snapshot on success (opt-in only)
+					if debug_snapshot:
+						try:
+							post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
+							with open(post_snap, 'w') as sf:
+								for cmd in [
+									"date",
+									"uptime || true",
+									"free -m || true",
+									"df -h . || true",
+									"top -b -n1 | head -n 30 || true"
+								]:
+									try:
+										res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+										sf.write(f"\n===== {cmd} =====\n")
+										sf.write(res.stdout or res.stderr or "")
+									except Exception:
+										pass
+						except Exception:
+							pass
 
 			except subprocess.TimeoutExpired as te:
 				if getattr(self, "strict_tools", False):
@@ -1328,25 +1302,26 @@ class FindExtensionContigs(object):
 						print("⚠️  This indicates hifiasm crashed during timeout")
 				except:
 					pass
-				# Capture post-execution snapshot even on timeout
-				try:
-					post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
-					with open(post_snap, 'w') as sf:
-						for cmd in [
-							"date",
-							"uptime || true",
-							"free -m || true",
-							"df -h . || true",
-							"top -b -n1 | head -n 30 || true"
-						]:
-							try:
-								res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-								sf.write(f"\n===== {cmd} =====\n")
-								sf.write(res.stdout or res.stderr or "")
-							except Exception:
-								pass
-				except Exception:
-					pass
+				# Capture post-execution snapshot even on timeout (opt-in only)
+				if debug_snapshot:
+					try:
+						post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
+						with open(post_snap, 'w') as sf:
+							for cmd in [
+								"date",
+								"uptime || true",
+								"free -m || true",
+								"df -h . || true",
+								"top -b -n1 | head -n 30 || true"
+							]:
+								try:
+									res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+									sf.write(f"\n===== {cmd} =====\n")
+									sf.write(res.stdout or res.stderr or "")
+								except Exception:
+									pass
+					except Exception:
+						pass
 
 			except (HifiasmExecutionError, BrokerUnavailableError):
 				raise

@@ -10,6 +10,11 @@ from dataclasses import replace
 from ExtensionFamilies import Connection, atomic_json, fingerprint, read_json
 
 
+def _stat_fp(path):
+    st = os.stat(path)
+    return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -227,7 +232,7 @@ class MummerOverlap:
         self.contract = {
             "adapter": "family-mummer-v3-tandem", "chaining": "bounded-collinear-v1", "fallback": "full-sequence", "edge": edge, "min_overlap": 10000,
             "tail_length": self.tail_length,
-            "tools": {name: {"path": path, "sha256": file_hash(path)}
+            "tools": {name: {"path": path, "sha256": _stat_fp(path)}
                       for name, path in self.tools.items()},
         }
         self.ends = {}
@@ -237,7 +242,7 @@ class MummerOverlap:
     def _end(self, version, side):
         key = (version, side)
         stat = os.stat(version.path)
-        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         if key in self.ends and self.ends[key][0] == stamp:
             return self.ends[key][1:]
         # One verification/extraction per immutable version, not per opposite
@@ -253,12 +258,16 @@ class MummerOverlap:
 
     def _stage(self, directory, name, command, inputs, output, *, generated=None):
         receipt_file = directory / (name + ".json")
-        identity = fingerprint({"contract": self.contract, "name": name,
-                                "command": command, "inputs": {str(p): file_hash(p) for p in inputs}})
+        input_stats = [[str(p), os.stat(p).st_size] for p in inputs]
         if receipt_file.exists():
             receipt = read_json(receipt_file)
-            if (receipt.get("identity") != identity or not output.exists() or
-                    receipt.get("sha256") != file_hash(output)):
+            if (
+                receipt.get("contract") != self.contract
+                or receipt.get("command") != command
+                or receipt.get("input_stats") != input_stats
+                or not output.is_file()
+                or receipt.get("output_size") != output.stat().st_size
+            ):
                 raise ValueError(f"Invalid completed overlap stage: {receipt_file}")
             return
         temporary = output.with_name(output.name + ".pending")
@@ -274,7 +283,17 @@ class MummerOverlap:
                 if name == "delta-filter" and temporary.stat().st_size == 0:
                     raise ValueError("delta-filter produced an invalid empty delta file")
                 os.replace(temporary, output)
-        atomic_json(receipt_file, {"identity": identity, "sha256": file_hash(output)})
+        from FamilyTools import content_hash
+        identity = fingerprint({"contract": self.contract, "name": name,
+                                "command": command, "inputs": {str(p): content_hash(p) for p in inputs}})
+        atomic_json(receipt_file, {
+            "contract": self.contract,
+            "command": command,
+            "input_stats": input_stats,
+            "output_size": output.stat().st_size,
+            "identity": identity,
+            "sha256": content_hash(output),
+        })
 
     def exclude_assembly_reads(self, ids):
         if self.validator: self.validator.assembly_reads = frozenset(ids)

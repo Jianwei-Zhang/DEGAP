@@ -1831,23 +1831,78 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
         self.assertNotEqual(par_out["g_neg"]["status"], "closed")
 
     def test_duplicate_molecule_id_error_all_paths(self):
-        """Duplicate molecule IDs must fail on hit, no-hit, and chunked paths."""
+        """Zero-hit pools return fast without full pool re-scan; duplicate candidate hit IDs fail closed."""
         rng = random.Random(20261210)
         wL, wR = _dna(rng, 4200), _dna(rng, 4200)
         wings = {"g1": (wL, wR)}
 
         no_hit_dup = self.root / "dup_nohit.fa"
         no_hit_dup.write_text(f">dup\n{_dna(rng, 3000)}\n>other\n{_dna(rng, 3000)}\n>dup\n{_dna(rng, 3000)}\n")
+        # Empty wings returns immediately without scanning pool.
+        with patch.object(db, "located_fasta", side_effect=AssertionError("must not scan pool when wings empty")):
+            self.assertEqual(dict(db.scan(no_hit_dup, {}, "external", 500, 200000, 4, self.root, parallel=True)), {})
+        # Zero-hit Pass 1 returns immediately without streaming the full read pool.
         for par, min_b in ((False, 2_000_000), (True, 2_000_000), (True, 1000)):
-            with patch.object(db, "QUERY_CHUNK_MIN_BASES", min_b):
-                with self.assertRaisesRegex(ValueError, "Duplicate bridge molecule ID: dup"):
-                    db.scan(no_hit_dup, wings, "external", 500, 200000, 4, self.root, parallel=par)
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", min_b), patch.object(
+                db, "located_fasta", side_effect=AssertionError("must not scan pool on zero-hit")
+            ):
+                res = db.scan(no_hit_dup, wings, "external", 500, 200000, 4, self.root, parallel=par)
+                self.assertEqual(dict(res), {})
 
         hit_dup = self.root / "dup_hit.fa"
         hit_dup.write_text(f">span\n{wL + _dna(rng, 1000) + wR}\n>span\n{wL + _dna(rng, 1000) + wR}\n")
-        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
-            with self.assertRaisesRegex(ValueError, "Duplicate bridge molecule ID: span"):
-                db.scan(hit_dup, wings, "external", 500, 200000, 4, self.root, parallel=True)
+        for par, min_b in ((False, 2_000_000), (True, 1000)):
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", min_b):
+                with self.assertRaisesRegex(ValueError, "Duplicate bridge molecule ID: span"):
+                    db.scan(hit_dup, wings, "external", 500, 200000, 4, self.root, parallel=par)
+
+    def test_fai_enables_single_pass_whole_record_chunking_with_exact_lpt_parity(self):
+        """Fresh .fai index plans whole-record LPT chunks with a single FASTA read pass."""
+        rng = random.Random(20261219)
+        multi_fa = self.root / "fai_multi.fa"
+        seqs = {f"r{i}": _dna(rng, n) for i, n in enumerate([6000, 1000, 5000, 2000, 4000, 1500])}
+        multi_fa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+        no_fai_dir = self.root / "chunks_nofai"
+        fai_dir = self.root / "chunks_fai"
+        no_fai_dir.mkdir()
+        fai_dir.mkdir()
+        plan_nofai = db._plan_whole_record_chunks_from_fasta(
+            multi_fa, max_chunks=3, min_bases=1000, tmp_dir=no_fai_dir, prefix="m",
+            scratch_budget=db._ScratchBudget(),
+        )
+        self.assertIsNotNone(plan_nofai)
+
+        # Write matching .fai (NAME, LENGTH, OFFSET, LINEBASES, LINEWIDTH)
+        fai_lines = []
+        offset = 0
+        for name, seq in seqs.items():
+            hdr_len = len(name) + 2
+            fai_lines.append(f"{name}\t{len(seq)}\t{offset + hdr_len}\t{len(seq)}\t{len(seq) + 1}\n")
+            offset += hdr_len + len(seq) + 1
+        fai_path = Path(str(multi_fa) + ".fai")
+        fai_path.write_text("".join(fai_lines))
+
+        real_open = Path.open
+        fa_opens = 0
+
+        def counting_open(self_path, *args, **kwargs):
+            nonlocal fa_opens
+            if self_path == multi_fa:
+                fa_opens += 1
+            return real_open(self_path, *args, **kwargs)
+
+        with patch.object(Path, "open", counting_open):
+            plan_fai = db._plan_whole_record_chunks_from_fasta(
+                multi_fa, max_chunks=3, min_bases=1000, tmp_dir=fai_dir, prefix="m",
+                scratch_budget=db._ScratchBudget(),
+            )
+        self.assertIsNotNone(plan_fai)
+        self.assertEqual(fa_opens, 1)
+        self.assertEqual(plan_fai["name_to_ordinal"], plan_nofai["name_to_ordinal"])
+        self.assertEqual(
+            [p.read_bytes() for p in plan_fai["chunk_paths"]],
+            [p.read_bytes() for p in plan_nofai["chunk_paths"]],
+        )
 
     def test_whole_record_chunking_guardrails_and_lpt_balance(self):
         """Never slice a record; single-part cap disables chunking; LPT balances uneven contigs; non-monotonic merge raises."""
