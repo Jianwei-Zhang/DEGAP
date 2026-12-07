@@ -57,6 +57,7 @@ class _MockResourceBroker:
         token="secret-token",
         grant_cpu=2,
         override_grant_cpu=None,
+        override_peak_bytes=None,
         override_expires_mono=None,
         omit_grant_fields=(),
         queue_first_n=0,
@@ -76,6 +77,7 @@ class _MockResourceBroker:
         self.token = token
         self.grant_cpu = grant_cpu
         self.override_grant_cpu = override_grant_cpu
+        self.override_peak_bytes = override_peak_bytes
         self.override_expires_mono = override_expires_mono
         self.omit_grant_fields = set(omit_grant_fields)
         self.queue_first_n = queue_first_n
@@ -199,7 +201,11 @@ class _MockResourceBroker:
                     "status": "grant",
                     "lease_id": lease_id,
                     "cpu": granted,
-                    "peak_bytes": int(msg["peak_bytes"]),
+                    "peak_bytes": (
+                        self.override_peak_bytes
+                        if self.override_peak_bytes is not None
+                        else int(msg["peak_bytes"])
+                    ),
                     "epoch": 1,
                     "expires_mono": expires,
                     "source": "FastSample",
@@ -732,13 +738,295 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             with self.assertRaisesRegex(db.BrokerUnavailableError, "expired"):
                 client.acquire(attempt="a4", stage="minimap2", desired_cpu=1, peak_bytes=1024)
 
-        # 7) Missing required grant fields
-        for missing_field in ("lease_id", "peak_bytes", "epoch", "expires_mono", "source"):
+        # 7) Missing required grant fields (including headroom_bytes!)
+        for missing_field in ("lease_id", "peak_bytes", "epoch", "expires_mono", "source", "headroom_bytes"):
             with self.subTest(missing_field=missing_field):
                 with _MockResourceBroker(sock, token="t6", omit_grant_fields=(missing_field,)):
                     client = db._BrokerClient(sock, "t6", "gap.degap:f6")
                     with self.assertRaises(db.BrokerUnavailableError):
                         client.acquire(attempt="a5", stage="minimap2", desired_cpu=1, peak_bytes=1024)
+
+    def test_r2_finding1_conditional_cigar_wrapper_declines_chunking(self):
+        """R2 Finding 1: wrapper injecting -I 1 -K 1 ONLY on -c must decline Pass 2 chunking and match serial PAFs."""
+        rng = random.Random(20261219)
+        real_mm2 = shutil.which("minimap2")
+        self.assertIsNotNone(real_mm2)
+
+        w0L, w0R = _dna(rng, 2300), _dna(rng, 2300)
+        w1L, w1R = _dna(rng, 2300), _dna(rng, 2300)
+        qa = w0L + _dna(rng, 400) + w0R
+        qb = w1L + _dna(rng, 400) + w1R
+        pool = self.root / "cond_c_pool.fa"
+        pool.write_text(f">qb\n{qb}\n>qa\n{qa}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+        wings = {"g0": (w0L, w0R), "g1": (w1L, w1R)}
+
+        # Conditional wrapper: uses normal -I on Pass 1 screen, but injects -I 1 -K 1 when -c is passed (Pass 2)!
+        wrap_dir = self.root / "wrap_cond_c"
+        wrap_dir.mkdir()
+        wrapper = wrap_dir / "minimap2"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$arg\" = \"-c\" ]; then\n"
+            f"    exec {real_mm2} -I 1 -K 1 \"$@\"\n"
+            "  fi\n"
+            "done\n"
+            f"exec {real_mm2} \"$@\"\n"
+        )
+        os.chmod(wrapper, 0o755)
+
+        # Direct transparency check assertions
+        self.assertTrue(db._is_transparent_minimap2_exe(real_mm2))
+        self.assertFalse(db._is_transparent_minimap2_exe(str(wrapper)))
+
+        cond_path = str(wrap_dir) + os.pathsep + os.environ.get("PATH", "")
+        with patch.dict(os.environ, {"PATH": cond_path}, clear=False):
+            ser_pafs = {}
+            ser_found = db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
+            # Confirm Pass 1 was [qb, qa] while Pass 2 (-c) flipped to [qa, qb]
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["screen_L.paf"].decode().splitlines()], ["qb", "qa"])
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["align_asm20_L.paf"].decode().splitlines()], ["qa", "qb"])
+
+            par_pafs = {}
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
+                par_found = db.scan(pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
+            self.assertEqual(par_pafs, ser_pafs)
+            self.assertEqual(dict(par_found), dict(ser_found))
+
+    def test_r2_finding2_guardian_startup_cancel_never_runs_command(self):
+        """R2 Finding 2: back-to-back spec + cancel byte before guardian reads must never run the marker command."""
+        sock = self.root / "r2_f2.sock"
+        for mode, broker_kw in (
+            ("granting", {"token": "t2", "grant_cpu": 1}),
+            ("indefinitely_queued", {"token": "t2", "grant_cpu": 1, "queue_attempts": {"startup_cancel"}}),
+        ):
+            with self.subTest(mode=mode):
+                marker = self.root / f"should_never_exist_{mode}.flag"
+                with _MockResourceBroker(sock, **broker_kw) as brk:
+                    parent_sock, child_sock = socket.socketpair()
+                    with parent_sock, child_sock:
+                        gproc = subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-B",
+                                os.path.abspath(db.__file__),
+                                "--broker-guardian",
+                                str(child_sock.fileno()),
+                            ],
+                            pass_fds=(child_sock.fileno(),),
+                            start_new_session=True,
+                        )
+                        child_sock.close()
+                        spec_bytes = db._encode_json_line(
+                            {
+                                "address": str(sock),
+                                "token": "t2",
+                                "scope": "gap.degap:r2f2",
+                                "attempt": f"startup_cancel_{mode}",
+                                "stage": "minimap2",
+                                "min_cpu": 1,
+                                "desired_cpu": 1,
+                                "peak_bytes": 256 * 1024 * 1024,
+                                "scratch_bytes": 1024 * 1024,
+                                "caller_pid": os.getpid(),
+                                "cmd_template": [
+                                    sys.executable,
+                                    "-c",
+                                    f"open({str(marker)!r}, 'w').write('ran')",
+                                ],
+                                "cpu_sentinel": "__CGAT_GRANTED_CPU__",
+                            }
+                        )
+                        # Send spec AND cancel back-to-back before guardian reads!
+                        parent_sock.sendall(spec_bytes)
+                        parent_sock.sendall(b"C")
+                        t0 = time.monotonic()
+                        result = db._read_raw_json_line(parent_sock)
+                        elapsed = time.monotonic() - t0
+                        gproc.wait(timeout=5.0)
+                    self.assertTrue(result.get("cancelled"), f"Lost early cancel ({mode}): {result}")
+                    self.assertLess(elapsed, 2.0)
+                    self.assertFalse(marker.exists(), f"Command executed despite startup cancel ({mode})")
+                    self.assertEqual(len(brk.active_leases), 0)
+
+    def test_r2_finding3_os_spawn_failure_never_strands_lease(self):
+        """R2 Finding 3: OS spawn failure (EAGAIN) before exec must acquire 0 leases and strand 0 leases."""
+        sock = self.root / "r2_f3.sock"
+        with _MockResourceBroker(sock, token="t3", grant_cpu=1) as brk:
+            parent_sock, child_sock = socket.socketpair()
+            with parent_sock, child_sock:
+                with patch.object(
+                    db.subprocess, "Popen", side_effect=BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+                ):
+                    spec = {
+                        "address": str(sock),
+                        "token": "t3",
+                        "scope": "gap.degap:r2f3",
+                        "attempt": "eagain_spawn",
+                        "stage": "minimap2",
+                        "min_cpu": 1,
+                        "desired_cpu": 1,
+                        "peak_bytes": 256 * 1024 * 1024,
+                        "scratch_bytes": 1024 * 1024,
+                        "caller_pid": os.getppid(),
+                        "cmd_template": [sys.executable, "-c", "pass"],
+                        "cpu_sentinel": "__CGAT_GRANTED_CPU__",
+                    }
+                    with self.assertRaises(BlockingIOError):
+                        db._run_broker_guardian(child_sock, spec)
+            self.assertEqual(len(brk.requests), 0, "Guardian must pre-spawn gated child BEFORE requesting a lease")
+            self.assertEqual(len(brk.active_leases), 0)
+
+    def test_r2_finding4_standalone_driver_sigterm_terminates_mapper(self):
+        """R2 Finding 4: sending SIGTERM to standalone driver process group must terminate mapper before delayed write."""
+        import signal
+
+        ready_flag = self.root / "mapper_ready.pid"
+        done_flag = self.root / "mapper_delayed_done.flag"
+        mapper_stub = self.root / "slow_mapper.py"
+        mapper_stub.write_text(
+            "import os, time\n"
+            f"open({str(ready_flag)!r}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(2.5)\n"
+            f"open({str(done_flag)!r}, 'w').write('should_not_exist')\n"
+        )
+        driver_script = self.root / "standalone_driver.py"
+        driver_script.write_text(
+            f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'bin')!r})\n"
+            "import DirectBridge as db\n"
+            f"db._run_standalone_process([sys.executable, {str(mapper_stub)!r}], stdout_path={str(self.root / 'out.paf')!r})\n"
+        )
+
+        driver = subprocess.Popen([sys.executable, str(driver_script)], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready_flag.exists(), "Standalone mapper never reported ready")
+            mapper_pid = int(ready_flag.read_text().strip())
+            os.killpg(driver.pid, signal.SIGTERM)
+            rc = driver.wait(timeout=5.0)
+            self.assertEqual(rc, -signal.SIGTERM)
+            # Allow bounded cleanup time for guardian drain, then verify mapper is dead and never wrote done_flag.
+            end = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < end:
+                try:
+                    os.kill(mapper_pid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"Standalone mapper pid={mapper_pid} survived driver SIGTERM!")
+            time.sleep(0.3)
+            self.assertFalse(done_flag.exists(), "Standalone mapper continued writing after driver SIGTERM!")
+        finally:
+            if driver.poll() is None:
+                try:
+                    os.killpg(driver.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                driver.wait(timeout=3.0)
+
+    def test_r2_finding5_undersized_peak_and_missing_headroom_fail_closed(self):
+        """R2 Finding 5: 1-byte peak grant for 1 GiB request or missing headroom_bytes must fail closed and retire lease without running command."""
+        sock = self.root / "r2_f5.sock"
+        gib = 1 << 30
+
+        # Case 1: 1-byte peak_bytes grant for 1 GiB request
+        marker1 = self.root / "undersized_peak_ran.flag"
+        with _MockResourceBroker(sock, token="t5", grant_cpu=1, override_peak_bytes=1) as brk:
+            client = db._BrokerClient(sock, "t5", "gap.degap:r2f5")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "peak_bytes"):
+                client.run_supervised(
+                    lambda cpu: [sys.executable, "-c", f"open({str(marker1)!r}, 'w').write('bad')"],
+                    attempt="directbridge.undersized",
+                    stage="minimap2",
+                    desired_cpu=1,
+                    peak_bytes=gib,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "f5_1.out",
+                )
+            self.assertFalse(marker1.exists(), "Command must never run on undersized peak_bytes grant")
+            self.assertEqual(len(brk.active_leases), 0, "Rejected grant reservation must be retired cleanly")
+
+        # Case 2: missing headroom_bytes in grant
+        marker2 = self.root / "missing_headroom_ran.flag"
+        with _MockResourceBroker(sock, token="t5", grant_cpu=1, omit_grant_fields=("headroom_bytes",)) as brk:
+            client = db._BrokerClient(sock, "t5", "gap.degap:r2f5")
+            with self.assertRaisesRegex(db.BrokerUnavailableError, "headroom_bytes"):
+                client.run_supervised(
+                    lambda cpu: [sys.executable, "-c", f"open({str(marker2)!r}, 'w').write('bad')"],
+                    attempt="directbridge.no_headroom",
+                    stage="minimap2",
+                    desired_cpu=1,
+                    peak_bytes=gib,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "f5_2.out",
+                )
+            self.assertFalse(marker2.exists(), "Command must never run on grant missing headroom_bytes")
+            self.assertEqual(len(brk.active_leases), 0, "Rejected grant reservation must be retired cleanly")
+
+    def test_r2_finding6_shared_scratch_serializes_concurrent_libraries_without_enospc(self):
+        """R2 Finding 6: 3 MiB free scratch with two 2 MiB HiFi/ONT waves must serialize cleanly without ENOSPC."""
+        rng = random.Random(20261220)
+        wL, wR = _dna(rng, 4200), _dna(rng, 4200)
+        wings = {"g1": (wL, wR)}
+        hf_fa = self.root / "hf_cap.fa"
+        ont_fa = self.root / "ont_cap.fa"
+        # Use non-hitting reads so each library runs one 2-output Pass 1 wave (2 * 1 MiB = 2 MiB estimated each).
+        hf_fa.write_text(f">h1\n{_dna(rng, 3000)}\n")
+        ont_fa.write_text(f">o1\n{_dna(rng, 3000)}\n")
+
+        mib = 1024 * 1024
+        cap_bytes = 3 * mib
+        live_lock = threading.Lock()
+        live_files = {}  # path -> virtual size (1 MiB per PAF output)
+        peak_live = 0
+        real_standalone = db._run_standalone_process
+        real_unlink = Path.unlink
+
+        def virtual_avail(_path):
+            with live_lock:
+                used = sum(live_files.values())
+                return max(0, cap_bytes - used)
+
+        def capacity_checked_standalone(cmd, *, stdout_path, stderr_path=None, cancel=None):
+            nonlocal peak_live
+            key = str(Path(stdout_path).resolve())
+            with live_lock:
+                if sum(live_files.values()) + mib > cap_bytes:
+                    raise OSError(errno.ENOSPC, "Simulated 3 MiB scratch capacity exceeded!")
+                live_files[key] = mib
+                peak_live = max(peak_live, sum(live_files.values()))
+            time.sleep(0.05)
+            return real_standalone(cmd, stdout_path=stdout_path, stderr_path=stderr_path, cancel=cancel)
+
+        def tracked_unlink(self_path, *args, **kwargs):
+            key = str(self_path.resolve())
+            with live_lock:
+                live_files.pop(key, None)
+            return real_unlink(self_path, *args, **kwargs)
+
+        fresh_budget = db._ScratchBudget()
+        with patch.object(db, "_SCRATCH_BUDGET", fresh_budget), patch.object(
+            db, "_available_scratch_bytes", side_effect=virtual_avail
+        ), patch.object(
+            db, "_run_standalone_process", side_effect=capacity_checked_standalone
+        ), patch.object(Path, "unlink", tracked_unlink):
+            res = db.scan_libraries(
+                [("hifi", hf_fa), ("ont", ont_fa)],
+                wings,
+                500,
+                200000,
+                4,
+                self.root,
+                parallel=True,
+            )
+        self.assertEqual(dict(res), {})
+        self.assertLessEqual(peak_live, cap_bytes)
+        self.assertEqual(sum(live_files.values()), 0)
 
     def test_finding7_scratch_budget_and_uncapped_peak_ram_accounting(self):
         """Finding 7: peak RAM scales uncapped with target/query/CIGAR/CPU, stat errors fail closed, scratch is checked before staging."""
@@ -1053,6 +1341,18 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                 return AttemptResult(stop_reason="no_extension_contigs")
 
             outcomes = {}
+            consumer_calls = {"plan_winner": 0, "read_bridge": 0}
+            orig_pw = mod.plan_winner
+            orig_rb = mod.read_bridge
+
+            def spy_pw(*a, **kw):
+                consumer_calls["plan_winner"] += 1
+                return orig_pw(*a, **kw)
+
+            def spy_rb(*a, **kw):
+                consumer_calls["read_bridge"] += 1
+                return orig_rb(*a, **kw)
+
             for j in jobs:
                 g = j["job_name"]
                 jdir = Path(j["job_dir"])
@@ -1078,7 +1378,13 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                     "code": {},
                     "tools": {},
                 }
-                with patch("FamilyGap.prepare_context", return_value=context), patch(
+                # Explicitly bind sys.modules["DirectBridge"] to `mod` so FamilyGap.run_gap's
+                # dynamic import genuinely executes `base_db` in the base arm and `db` in HEAD!
+                with patch.dict(sys.modules, {"DirectBridge": mod}), patch.object(
+                    mod, "plan_winner", side_effect=spy_pw
+                ), patch.object(mod, "read_bridge", side_effect=spy_rb), patch(
+                    "FamilyGap.prepare_context", return_value=context
+                ), patch(
                     "FamilyGap.SingleRound", return_value=no_ext
                 ):
                     res = run_gap(base_cfg).result
@@ -1095,10 +1401,14 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                         else None
                     ),
                 }
-            return ext_wins, outcomes
+            return ext_wins, outcomes, consumer_calls
 
-        base_wins, base_out = run_pipeline(base_db, "base", threads=1)
-        par_wins, par_out = run_pipeline(db, "par", threads=4, parallel_flag=True)
+        base_wins, base_out, base_calls = run_pipeline(base_db, "base", threads=1)
+        par_wins, par_out, par_calls = run_pipeline(db, "par", threads=4, parallel_flag=True)
+
+        self.assertGreater(base_calls["plan_winner"], 0, "Base arm must invoke base_db.plan_winner")
+        self.assertGreater(base_calls["read_bridge"], 0, "Base arm must invoke base_db.read_bridge")
+        self.assertEqual(par_calls, base_calls)
 
         self.assertEqual(par_wins, base_wins)
         self.assertEqual(par_wins, {"g_ext"})
