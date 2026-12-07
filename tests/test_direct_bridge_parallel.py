@@ -1904,6 +1904,50 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             [p.read_bytes() for p in plan_nofai["chunk_paths"]],
         )
 
+    def test_wrong_fai_swapped_names_and_wrong_lengths_fall_back_cleanly(self):
+        """Finding #6: Swapped-name or wrong-length .fai falls back to exact LPT bins and ordinal order."""
+        rng = random.Random(20261221)
+        # Multiline CRLF FASTA ordered a (5000), b (3000), c (2000) -> LPT into 2 bins: [a] vs [b, c]
+        seqs = {"a": _dna(rng, 5000), "b": _dna(rng, 3000), "c": _dna(rng, 2000)}
+        fa = self.root / "crlf_abc.fa"
+        raw_parts = []
+        for name, seq in seqs.items():
+            raw_parts.append(f">{name}\r\n".encode())
+            for i in range(0, len(seq), 100):
+                raw_parts.append((seq[i : i + 100] + "\r\n").encode())
+        fa.write_bytes(b"".join(raw_parts))
+
+        ref_dir = self.root / "ref_abc"; ref_dir.mkdir()
+        ref_plan = db._plan_whole_record_chunks_from_fasta(
+            fa, max_chunks=2, min_bases=1000, tmp_dir=ref_dir, prefix="ref",
+            scratch_budget=db._ScratchBudget(),
+        )
+        self.assertIsNotNone(ref_plan)
+        self.assertEqual(ref_plan["name_to_ordinal"], {"a": 0, "b": 1, "c": 2})
+
+        fai = Path(str(fa) + ".fai")
+        # Case 1: swapped names (b, a, c)
+        fai.write_text("b\t5000\t0\t100\t102\na\t3000\t0\t100\t102\nc\t2000\t0\t100\t102\n")
+        d1 = self.root / "swap_abc"; d1.mkdir()
+        p1 = db._plan_whole_record_chunks_from_fasta(
+            fa, max_chunks=2, min_bases=1000, tmp_dir=d1, prefix="s",
+            scratch_budget=db._ScratchBudget(),
+        )
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1["name_to_ordinal"], {"a": 0, "b": 1, "c": 2})
+        self.assertEqual([p.read_bytes() for p in p1["chunk_paths"]], [p.read_bytes() for p in ref_plan["chunk_paths"]])
+
+        # Case 2: two-column .fai with correct names and wrong lengths (would put [c] vs [a, b])
+        fai.write_text("a\t1000\nb\t1000\nc\t9000\n")
+        d2 = self.root / "badlen_abc"; d2.mkdir()
+        p2 = db._plan_whole_record_chunks_from_fasta(
+            fa, max_chunks=2, min_bases=1000, tmp_dir=d2, prefix="l",
+            scratch_budget=db._ScratchBudget(),
+        )
+        self.assertIsNotNone(p2)
+        self.assertEqual(p2["name_to_ordinal"], {"a": 0, "b": 1, "c": 2})
+        self.assertEqual([p.read_bytes() for p in p2["chunk_paths"]], [p.read_bytes() for p in ref_plan["chunk_paths"]])
+
     def test_whole_record_chunking_guardrails_and_lpt_balance(self):
         """Never slice a record; single-part cap disables chunking; LPT balances uneven contigs; non-monotonic merge raises."""
         rng = random.Random(20261211)

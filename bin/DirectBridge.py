@@ -1802,12 +1802,13 @@ def _plan_whole_record_chunks_from_fasta(
     n_outputs=2,
     has_cigar=False,
     scratch_budget=None,
+    _allow_fai=True,
 ):
     """Stream-split a query FASTA into K disjoint whole-record chunk FASTAs.
 
     Never slices a record. Uses a fresh .fai index for 1-pass chunking when available,
-    otherwise scans record headers/lengths without an extra duplicate set and preserves
-    exact LPT bin assignment and original query ordinal metadata.
+    validating every record ID and base length during the single copy pass and falling
+    back cleanly to the non-.fai planner on any mismatch.
     """
     if max_chunks < 2:
         return None
@@ -1825,9 +1826,10 @@ def _plan_whole_record_chunks_from_fasta(
         return None
 
     kept = False
+    retry_without_fai = False
     chunk_paths = []
     try:
-        fai_plan = _read_fai_index(src)
+        fai_plan = _read_fai_index(src) if _allow_fai else None
         used_fai = fai_plan is not None
         if used_fai:
             names, lengths, total_bases, name_to_ordinal = fai_plan
@@ -1868,30 +1870,52 @@ def _plan_whole_record_chunks_from_fasta(
         try:
             rec_idx = -1
             cur_bin = -1
+            cur_seq_len = 0
             with src.open("rb") as stream:
                 for line in stream:
                     if line.startswith(b">"):
+                        if used_fai and rec_idx >= 0 and cur_seq_len != lengths[rec_idx]:
+                            retry_without_fai = True
+                            break
                         rec_idx += 1
                         if rec_idx >= n_records:
+                            if used_fai:
+                                retry_without_fai = True
+                                break
                             return None
+                        if used_fai:
+                            header_parts = line[1:].split()
+                            try:
+                                rec_name = header_parts[0].decode() if header_parts else ""
+                            except UnicodeDecodeError:
+                                rec_name = ""
+                            if rec_name != names[rec_idx]:
+                                retry_without_fai = True
+                                break
+                            cur_seq_len = 0
                         cur_bin = assignment[rec_idx]
                         if needs_nl[cur_bin]:
                             handles[cur_bin].write(b"\n")
-                    elif cur_bin < 0:
-                        raise ValueError("Invalid bridge FASTA header")
+                    else:
+                        if cur_bin < 0:
+                            raise ValueError("Invalid bridge FASTA header")
+                        if used_fai:
+                            cur_seq_len += len(line.strip())
                     handles[cur_bin].write(line)
                     needs_nl[cur_bin] = not line.endswith(b"\n")
-            if used_fai and rec_idx + 1 != n_records:
-                return None
+            if used_fai and not retry_without_fai:
+                if rec_idx + 1 != n_records or (rec_idx >= 0 and cur_seq_len != lengths[rec_idx]):
+                    retry_without_fai = True
         finally:
             for fh in handles:
                 fh.close()
-        kept = True
-        return dict(
-            chunk_paths=chunk_paths,
-            name_to_ordinal=name_to_ordinal,
-            scratch_token=res_token,
-        )
+        if not retry_without_fai:
+            kept = True
+            return dict(
+                chunk_paths=chunk_paths,
+                name_to_ordinal=name_to_ordinal,
+                scratch_token=res_token,
+            )
     finally:
         if not kept:
             for p in chunk_paths:
@@ -1900,6 +1924,21 @@ def _plan_whole_record_chunks_from_fasta(
                 except OSError:
                     pass
             sb.release(res_token)
+    if retry_without_fai:
+        return _plan_whole_record_chunks_from_fasta(
+            fasta_path,
+            max_chunks=max_chunks,
+            min_bases=min_bases,
+            tmp_dir=tmp_dir,
+            prefix=prefix,
+            max_file_bytes=max_file_bytes,
+            min_mean_bp=min_mean_bp,
+            n_outputs=n_outputs,
+            has_cigar=has_cigar,
+            scratch_budget=scratch_budget,
+            _allow_fai=False,
+        )
+    return None
 
 
 def _plan_whole_record_chunks_from_records(
@@ -3184,7 +3223,7 @@ def scan(
                     found[gap].append(next(iter(pairs.values())))
     if pending:
         from TandemTail import genomic_unique, placed, seal
-        from FamilyTools import content_hash
+        from FamilyTools import fast_file_fingerprint
 
         words = {
             w
@@ -3194,7 +3233,7 @@ def scan(
             for _, w in a["probes"]
         }
         unique = genomic_unique(baseline, words)
-        baseline_hash = content_hash(baseline)
+        baseline_hash = fast_file_fingerprint(baseline)
         for gap, plans in pending.items():
             for plan in plans.values():
                 anchors = plan["source"]["anchors"]
@@ -4168,7 +4207,7 @@ def _batch_locus_census(jobs, found, wings, pools, baseline):
     Final winners (including late attempt reads) must still replay their CIGARs.
     """
     from types import SimpleNamespace
-    from FamilyTools import content_hash
+    from FamilyTools import fast_file_fingerprint
     from TandemTail import genomic_unique, seal
 
     if not baseline:
@@ -4210,7 +4249,7 @@ def _batch_locus_census(jobs, found, wings, pools, baseline):
         return {}
     if not Path(baseline).is_file() or Path(baseline).stat().st_size == 0:
         raise ValueError("Missing or empty baseline genome for batched probe census")
-    digest = content_hash(baseline)
+    digest = fast_file_fingerprint(baseline)
     locations = genomic_unique(baseline, set.union(*by_job.values()), locations=True)
     result = {}
     for name, words in by_job.items():
@@ -4220,7 +4259,7 @@ def _batch_locus_census(jobs, found, wings, pools, baseline):
 
 
 def _certify_locus(base, wings, group, local, cache):
-    from FamilyTools import content_hash
+    from FamilyTools import content_hash, fast_file_fingerprint
     from TandemTail import genomic_unique, placed
 
     path = base.tandem_baseline
@@ -4229,8 +4268,9 @@ def _certify_locus(base, wings, group, local, cache):
         raise ValueError("Invalid gap locus")
     if not Path(path).is_file() or Path(path).stat().st_size == 0:
         raise ValueError("Missing or empty baseline genome for locus proof")
-    digest = content_hash(path)
-    if getattr(base, 'locus_baseline_sha256', digest) != digest:
+    digest = fast_file_fingerprint(path)
+    expected_base = getattr(base, 'locus_baseline_sha256', None)
+    if expected_base is not None and expected_base != digest and expected_base != content_hash(path):
         raise ValueError("Baseline changed since search preparation")
     nominations = [m for row in group if (m := _nominate_molecule(row, local[row['platform'], row['id']], wings, span))]
     words = _probe_words(nominations)
@@ -4321,10 +4361,10 @@ def read_bridge(search, base, wings):
             raise ValueError("Read bridge plan flank mismatch")
         cache = rplan.get('locus_census') if baseline else None
         if cache is not None:
-            from FamilyTools import content_hash
+            from FamilyTools import fast_file_fingerprint
             from TandemTail import seal
             if (cache['sha256'] != seal({k:v for k,v in cache.items() if k != 'sha256'})
-                    or cache['baseline_sha256'] != content_hash(baseline)):
+                    or cache['baseline_sha256'] != fast_file_fingerprint(baseline)):
                 raise ValueError('Changed read bridge locus census')
         pools = rplan.get("pools", {})
         pool_paths = {}

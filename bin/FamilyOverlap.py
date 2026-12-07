@@ -257,8 +257,9 @@ class MummerOverlap:
         return tail, offset
 
     def _stage(self, directory, name, command, inputs, output, *, generated=None):
+        from FamilyTools import content_hash, fast_file_fingerprint
         receipt_file = directory / (name + ".json")
-        input_stats = [[str(p), os.stat(p).st_size] for p in inputs]
+        input_stats = [[str(p), fast_file_fingerprint(p)] for p in inputs]
         if receipt_file.exists():
             receipt = read_json(receipt_file)
             if (
@@ -267,6 +268,7 @@ class MummerOverlap:
                 or receipt.get("input_stats") != input_stats
                 or not output.is_file()
                 or receipt.get("output_size") != output.stat().st_size
+                or receipt.get("output_stamp") != fast_file_fingerprint(output)
             ):
                 raise ValueError(f"Invalid completed overlap stage: {receipt_file}")
             return
@@ -283,7 +285,6 @@ class MummerOverlap:
                 if name == "delta-filter" and temporary.stat().st_size == 0:
                     raise ValueError("delta-filter produced an invalid empty delta file")
                 os.replace(temporary, output)
-        from FamilyTools import content_hash
         identity = fingerprint({"contract": self.contract, "name": name,
                                 "command": command, "inputs": {str(p): content_hash(p) for p in inputs}})
         atomic_json(receipt_file, {
@@ -291,6 +292,7 @@ class MummerOverlap:
             "command": command,
             "input_stats": input_stats,
             "output_size": output.stat().st_size,
+            "output_stamp": fast_file_fingerprint(output),
             "identity": identity,
             "sha256": content_hash(output),
         })

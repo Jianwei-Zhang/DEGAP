@@ -44,12 +44,15 @@ class Broker(socketserver.UnixStreamServer):
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
                 msg = json.loads(self.rfile.readline())
+                if server.drop_op == msg.get('op'):
+                    return  # simulate genuine transport drop (EOF without reply)
                 reply = server.dispatch(msg)
                 self.wfile.write(json.dumps(reply).encode()+b'\n')
         super().__init__(str(path), Handler)
         self.events = []
         self.live = {}
         self.deny = None
+        self.drop_op = None
         self.started_event = threading.Event()
         self.queued_event = threading.Event()
 
@@ -128,10 +131,205 @@ class GrantTests(unittest.TestCase):
             self.client.acquire(request('hifiasm','retry',2,6<<30))
 
     def test_post_exit_finished_ack_hiccup_does_not_fail_completed_rc0_command(self):
+        # Finding #4: explicit negative protocol refusal on finished MUST fail closed.
         self.server.deny = 'finished'
-        code, grant = self.client.run_supervised(['true'], req_dict=request('fixture', 'rc0-ack-hiccup', 1))
+        with self.assertRaises(BrokerUnavailableError):
+            self.client.run_supervised(['true'], req_dict=request('fixture', 'rc0-explicit-deny', 1))
+        self.server.deny = None
+        # Genuine post-exit transport drop after proven non-cancelled completion returns rc=0 cleanly.
+        self.server.drop_op = 'finished'
+        try:
+            code, grant = self.client.run_supervised(['true'], req_dict=request('fixture', 'rc0-ack-drop', 1))
+            self.assertEqual(code, 0)
+            self.assertEqual(grant['cpu'], 1)
+        finally:
+            self.server.drop_op = None
+
+    def test_live_cancel_and_broker_loss_before_poll_fail_closed(self):
+        """Finding #4: Live cancel or socket unlink before next poll MUST NOT return rc=0."""
+        # Case 1: live cancel while child waits, then release immediately (well before 1s poll)
+        ready1, release1 = self.root / 'ready1', self.root / 'rel1'
+        with ThreadPoolExecutor(1) as pool:
+            f = pool.submit(
+                self.client.run_supervised,
+                ['sh', '-c', f'touch {ready1}; while [ ! -f {release1} ]; do sleep .01; done'],
+                req_dict=request('fixture', 'live-cancel-fast', 1),
+            )
+            until(ready1.exists)
+            self.assertEqual(self.client.cancel()['cancelled'], 1)
+            release1.touch()
+            with self.assertRaises(BrokerUnavailableError):
+                f.result(timeout=8)
+        self.assertFalse(self.server.live)
+        self.assertEqual(self.server.events[-1][1]['exit_status'], 'error')
+
+        # Case 2: socket unlinked while child waits, then release immediately
+        ready2, release2 = self.root / 'ready2', self.root / 'rel2'
+        with ThreadPoolExecutor(1) as pool:
+            f = pool.submit(
+                self.client.run_supervised,
+                ['sh', '-c', f'touch {ready2}; while [ ! -f {release2} ]; do sleep .01; done'],
+                req_dict=request('fixture', 'broker-loss-fast', 1),
+            )
+            until(ready2.exists)
+            os.unlink(self.client.path)
+            release2.touch()
+            with self.assertRaises(BrokerUnavailableError):
+                f.result(timeout=8)
+
+    def test_strict_guarded_prepare_protocol_and_managed_rough_wave_clean_shutdown(self):
+        """Finding #3: Strict prepare/ready_group/guarded=True protocol completes with 0 leaked leases."""
+        class StrictGuardedBroker(socketserver.UnixStreamServer):
+            def __init__(self, path):
+                srv = self
+                class H(socketserver.StreamRequestHandler):
+                    def handle(self):
+                        msg = json.loads(self.rfile.readline())
+                        self.wfile.write(json.dumps(srv.dispatch(msg)).encode() + b'\n')
+                super().__init__(str(path), H)
+                self.prep = None
+                self.live = {}
+                self.count = 0
+                self.ops = []
+            def dispatch(self, msg):
+                op = msg['op']
+                assert msg.pop('token') == 'strict-tok'
+                self.ops.append(op)
+                if op == 'prepare':
+                    if self.prep is not None:
+                        return dict(status='queued', retry_after=.02)
+                    self.prep = f'prep-{self.count}'
+                    return dict(status='ready', prep_id=self.prep)
+                if op == 'release_prepare':
+                    if msg.get('prep_id') == self.prep:
+                        self.prep = None
+                    return dict(status='ok')
+                if op == 'request':
+                    guarded = 'ready_group' in msg
+                    if guarded:
+                        assert msg.get('prep_id') == self.prep
+                        rg = msg['ready_group']
+                        assert os.getpgid(rg['pid']) == rg['pgid'] == rg['pid']
+                        self.prep = None
+                    self.count += 1
+                    lid = f'L{self.count}'
+                    self.live[lid] = dict(guarded=guarded, pid=msg['ready_group']['pid'] if guarded else None)
+                    return dict(status='grant', lease_id=lid, cpu=msg['min_cpu'], peak_bytes=msg['peak_bytes'])
+                if op == 'started':
+                    row = self.live[msg['lease_id']]
+                    if msg.get('guarded', False) != row['guarded']:
+                        return dict(status='denied', reason='supervision_mode_changed')
+                    if row['pid'] is None:
+                        row['pid'] = msg['pid']
+                    return dict(status='ok')
+                if op == 'status':
+                    row = self.live.get(msg.get('lease_id'))
+                    return dict(status='ok', active_leases=len(self.live), cancelled=False if (not msg.get('lease_id') or row) else True, draining=False)
+                if op == 'finished':
+                    row = self.live.get(msg['lease_id'])
+                    if not row or not row['pid']:
+                        return dict(status='denied', reason='exit_unverified')
+                    try:
+                        os.killpg(row['pid'], 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        return dict(status='denied', reason='exit_unverified')
+                    del self.live[msg['lease_id']]
+                    return dict(status='ok')
+                return dict(status='denied', reason='unknown_op')
+
+        sock = self.root / 'strict.sock'
+        srv = StrictGuardedBroker(sock)
+        t = threading.Thread(target=srv.serve_forever, kwargs=dict(poll_interval=.01)); t.start()
+        self.addCleanup(srv.server_close); self.addCleanup(t.join); self.addCleanup(srv.shutdown)
+        strict_env = dict(CGAT_RESOURCE_BROKER=str(sock), CGAT_RESOURCE_TOKEN='strict-tok', CGAT_RESOURCE_SCOPE='strict:run')
+        with patch.dict(os.environ, strict_env):
+            c = BrokerClient.from_env()
+            code, _ = c.run_supervised(['true'], req_dict=request('fixture', 'strict-true', 1))
+            self.assertEqual(code, 0)
+            self.assertIn('prepare', srv.ops)
+            self.assertEqual(srv.live, {})
+            self.assertIsNone(srv.prep)
+            # Two-member broker-managed rough wave must leave 0 active leases and allow follow-up requests
+            rt = self.root / 'strict-rt'; rt.mkdir()
+            part = self.root / 'one.fa'; part.write_text('>r1\nACACACAC\n')
+            reqs = []
+            for i in range(2):
+                d = self.root / f'm{i}'; d.mkdir()
+                pat = d / 'p'; pat.write_text('ACAC\n')
+                reqs.append(('hifi', [part], pat, d))
+            with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(rt)), ThreadPoolExecutor(2) as pool:
+                res = list(pool.map(lambda a: tools.batched_rough_inputs(*a, window=.2), reqs))
+            self.assertEqual(res, [True, True])
+            self.assertEqual(srv.live, {})
+            self.assertIsNone(srv.prep)
+            # Follow-up request must still run cleanly
+            code2, _ = c.run_supervised(['true'], req_dict=request('fixture', 'after-wave', 1))
+            self.assertEqual(code2, 0)
+            self.assertEqual(srv.live, {})
+
+    def test_missing_proc_thread_self_children_still_waits_for_adopted_writer(self):
+        """Finding #5: Unreadable /proc/thread-self/children falls back to /proc PPID scan."""
+        from ResourceLeaseClient import _children
+        orig_read_text = Path.read_text
+        def hide_children(self_p, *a, **kw):
+            s = str(self_p)
+            if s == '/proc/thread-self/children' or s.endswith('/children'):
+                raise FileNotFoundError(s)
+            return orig_read_text(self_p, *a, **kw)
+        child = subprocess.Popen(['sleep', '10'])
+        try:
+            with patch.object(Path, 'read_text', hide_children):
+                found = _children()
+            self.assertIn(child.pid, found)
+        finally:
+            child.kill(); child.wait()
+
+        # End-to-end guardian test with hidden /proc/*/children via sitecustomize
+        hook_dir = self.root / 'hook_pkg'; hook_dir.mkdir()
+        (hook_dir / 'sitecustomize.py').write_text(
+            "from pathlib import Path\n"
+            "_orig = Path.read_text\n"
+            "def _patched(self, *a, **kw):\n"
+            "    s = str(self)\n"
+            "    if s == '/proc/thread-self/children' or s.endswith('/children'):\n"
+            "        raise FileNotFoundError(s)\n"
+            "    return _orig(self, *a, **kw)\n"
+            "Path.read_text = _patched\n"
+        )
+        marker = self.root / 'adopted_done'
+        env = dict(os.environ, PYTHONPATH=str(hook_dir) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+        code, _ = self.client.run_supervised(
+            ['bash', '-c', f'(setsid sh -c "sleep .25; touch {marker}") </dev/null >/dev/null 2>&1 &'],
+            req_dict=request('scan', 'adopted-fallback', 1),
+            env=env,
+        )
         self.assertEqual(code, 0)
-        self.assertEqual(grant['cpu'], 1)
+        self.assertTrue(marker.is_file())
+
+    def test_hifiasm_debug_snapshot_env_populates_pre_snapshot(self):
+        """Smaller defect: DEGAP_DEBUG_SYSTEM_SNAPSHOT=1 must not fail with UnboundLocalError on subprocess."""
+        fa = self.root / 'snap.fa'; fa.write_text('>r\nACGT\n')
+        obj = FindExtensionContigs.__new__(FindExtensionContigs)
+        obj.data_type, obj.strict_tools = 'hifi', False
+        obj.extensionReads = NS(roundInput=NS(elongation=NS(roundDir=str(self.root / 'snap_run'), base=NS(thread=1))))
+        obj.prepareHifiasmReads = lambda: str(fa)
+        def fake_run(cmd, **kw):
+            if isinstance(cmd, str) and cmd.startswith('hifiasm '):
+                gfa = self.root / 'snap_run/hifiasm/PotentialExtensionContig.asm.p_ctg.gfa'
+                gfa.write_text('S\tc1\tACGT\n')
+            return subprocess.CompletedProcess(cmd, 0, 'ok-snap\n', '')
+        with patch.dict(os.environ, {'DEGAP_DEBUG_SYSTEM_SNAPSHOT': '1', 'CGAT_RESOURCE_BROKER': ''}), \
+             patch('FindExtensionContigs.shutil.which', return_value='/fixture/hifiasm'), \
+             patch('FindExtensionContigs.subprocess.run', side_effect=fake_run):
+            obj.hifiasm()
+        pre = self.root / 'snap_run/hifiasm/hifiasm.pre.snapshot.txt'
+        post = self.root / 'snap_run/hifiasm/hifiasm.post.snapshot.txt'
+        self.assertTrue(pre.is_file() and post.is_file())
+        self.assertGreater(pre.stat().st_size, 0)
+        self.assertIn('ok-snap', pre.read_text())
+        self.assertIn('ok-snap', post.read_text())
 
     def test_hifiasm_peak_bytes_gz_uses_stat_estimate_without_decompression(self):
         fake_gz = self.root / 'reads.fa.gz'
@@ -744,6 +942,51 @@ class ScanTests(unittest.TestCase):
             for f in futures:
                 with self.assertRaises((OSError,EOFError)):
                     f.result(timeout=10)
+
+    def test_wave_handoff_rejects_member_pattern_and_shard_mutation(self):
+        """Finding #10: Per-member handoff rejects pattern or shard changes before accepting spools."""
+        shard = self.root / 'handoff.fa'
+        shard.write_text('>1\nAAAA\n>2\nCCCC\n')
+        orig_wave = tools._rough_wave
+
+        # Case 1: member 2 pattern changes from AAAA to CCCC before _rough_wave finishes
+        d1, d2 = self.root / 'h1', self.root / 'h2'
+        d1.mkdir(); d2.mkdir()
+        p1, p2 = d1 / 'pat', d2 / 'pat'
+        p1.write_text('AAAA\n'); p2.write_text('AAAA\n')
+        def mutate_member2_pattern(*args):
+            p2.write_text('CCCC\n')
+            return orig_wave(*args)
+        with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(self.runtime)), \
+             patch.object(tools, '_rough_wave', side_effect=mutate_member2_pattern), \
+             ThreadPoolExecutor(2) as pool:
+            f1 = pool.submit(tools.batched_rough_inputs, 'hifi', [shard], p1, d1, window=.3)
+            f2 = pool.submit(tools.batched_rough_inputs, 'hifi', [shard], p2, d2, window=.3)
+            self.assertTrue(f1.result(timeout=8))
+            with self.assertRaisesRegex(tools.RoughScanError, 'Rough scan request changed'):
+                f2.result(timeout=8)
+            self.assertFalse((d2 / 'handoff.fa.raw').exists())
+
+        # Case 2: shard replaced after leader's _manifest check, before handoff
+        d3, d4 = self.root / 'h3', self.root / 'h4'
+        d3.mkdir(); d4.mkdir()
+        p3, p4 = d3 / 'pat', d4 / 'pat'
+        p3.write_text('AAAA\n'); p4.write_text('AAAA\n')
+        orig_publish = tools._publish
+        def mutate_shard_on_result(path, data):
+            if path.name == 'result':
+                shard.write_text('>1\nTTTT\n>2\nGGGG\n')
+            return orig_publish(path, data)
+        with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(self.runtime)), \
+             patch.object(tools, '_publish', side_effect=mutate_shard_on_result), \
+             ThreadPoolExecutor(2) as pool:
+            f3 = pool.submit(tools.batched_rough_inputs, 'hifi', [shard], p3, d3, window=.3)
+            f4 = pool.submit(tools.batched_rough_inputs, 'hifi', [shard], p4, d4, window=.3)
+            for f in (f3, f4):
+                with self.assertRaisesRegex(tools.RoughScanError, 'Rough scan request changed'):
+                    f.result(timeout=8)
+            self.assertFalse((d3 / 'handoff.fa.raw').exists())
+            self.assertFalse((d4 / 'handoff.fa.raw').exists())
 
 
 class InterruptionTests(unittest.TestCase):

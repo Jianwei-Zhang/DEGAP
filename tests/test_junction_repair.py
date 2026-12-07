@@ -116,17 +116,51 @@ class JunctionLogicTests(unittest.TestCase):
 
     def test_small_and_recent_input_hashes_do_not_trust_stat_only_cache(self):
         import hashlib
-        from FamilyTools import content_hash, stat_fingerprint
+        from FamilyTools import content_hash, stat_fingerprint, fast_file_fingerprint
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"reads.fastq";p.write_bytes(b"AAAA")
             self.assertEqual(content_hash(p),hashlib.sha256(b"AAAA").hexdigest())
             p.write_bytes(b"CCCC")
             self.assertEqual(content_hash(p),hashlib.sha256(b"CCCC").hexdigest())
-            p.write_bytes(b"G"*(1024*1024+1))
-            with patch("FamilyTools._read_hash",side_effect=AssertionError("must not read >=1MiB file")):
-                digest=content_hash(p)
-            self.assertEqual(len(digest),64)
-            self.assertEqual(digest,stat_fingerprint(p))
+            big = b"G"*(1024*1024+1)
+            p.write_bytes(big)
+            expected_big = hashlib.sha256(big).hexdigest()
+            self.assertEqual(content_hash(p), expected_big)
+            # Second call on unchanged >=1 MiB file uses process-local memoization (no re-read)
+            with patch("FamilyTools._read_hash",side_effect=AssertionError("must hit memoized sha256")):
+                self.assertEqual(content_hash(p), expected_big)
+                fp = fast_file_fingerprint(p)
+            self.assertEqual(len(fp), 64)
+            self.assertEqual(fp, stat_fingerprint(p))
+
+    def test_boundary_verifier_accepts_unchanged_reads_both_sides_of_4mib_threshold(self):
+        """Finding #2: BoundaryVerifier uses one fast stat algorithm on both sides of 4 MiB."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left_seed = root / "left.fa"; left_seed.write_text(">L\n" + "ACGT" * 200 + "\n")
+            right_seed = root / "right.fa"; right_seed.write_text(">R\n" + "TGCA" * 200 + "\n")
+            ref = root / "draft.fa"; ref.write_text(">draft\n" + "ACGT" * 200 + "\n")
+            for label, n_bases in (("under_4mib", 1_048_576), ("over_4mib", 5_242_880)):
+                with self.subTest(label=label):
+                    reads = root / f"{label}.fa"
+                    reads.write_bytes(b">r1\n" + (b"A" * n_bases) + b"\n")
+                    base = SimpleNamespace(reads_info={"working_hifi": str(reads)}, thread=1)
+                    bv = BoundaryVerifier(base, [("L", "rightward", str(left_seed)), ("R", "leftward", str(right_seed))], root / f"j_{label}")
+                    bv.tool = "/fake/minimap2"
+                    _, src_path, src_hash = bv.sources[0]
+                    out_dir = root / f"run_{label}"; out_dir.mkdir()
+                    def fake_run(cmd, stdout=None, **kw):
+                        return subprocess.CompletedProcess(cmd, 0)
+                    class FakePopen:
+                        def __init__(self, *a, **kw): self.stdout = iter(())
+                        def __enter__(self): return self
+                        def __exit__(self, *a): return False
+                        def wait(self): return 0
+                    with patch("JunctionRepair.subprocess.run", side_effect=fake_run), \
+                         patch("JunctionRepair.subprocess.Popen", FakePopen):
+                        paf = bv._align_window(out_dir, "win", ref, src_path, "map-hifi", (0, 500), src_hash)
+                    self.assertTrue(paf.is_file())
     def test_read_consensus_keeps_boundary_substitutions_but_not_ambiguous_indels(self):
         ref="A"*5999+"C"+"G"*4000
         records=[("hifi",{"name":str(i),"primary":True,"mapq":60,"identity":.99,"ts":0,"te":10000,

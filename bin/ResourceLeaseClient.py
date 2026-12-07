@@ -16,6 +16,10 @@ class BrokerUnavailableError(RuntimeError):
     pass
 
 
+class BrokerProtocolError(BrokerUnavailableError):
+    """Explicit negative protocol response from the broker (denied/cancelled/exit_unverified)."""
+
+
 # Set only in a TelSeeker endpoint worker; the provider reads the same shared
 # remaining count used by its target-batch dispatcher, not another CPU ledger.
 _round_provider = None
@@ -101,15 +105,54 @@ class BrokerClient:
     def _ok(self, op, **fields):
         response = self._rpc(op, **fields)
         if response["status"] != "ok":
-            raise BrokerUnavailableError(f"Resource broker refused {op}")
+            reason = response.get("reason", response["status"])
+            raise BrokerProtocolError(f"Resource broker refused {op}: {reason}")
         return response
 
-    def acquire(self, req_dict, *, timeout_seconds=None, poll_interval=0.25, wait=time.sleep):
+    def prepare(self, req_dict, *, timeout_seconds=None, poll_interval=0.25, wait=time.sleep):
+        """Negotiate a guarded preparation ticket if supported by the broker; returns prep_id or None."""
         if positive(req_dict["min_cpu"]) > positive(req_dict["desired_cpu"]):
             raise ValueError("minimum CPUs exceed desired CPUs")
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         while True:
-            result = self._rpc("request", **dict(req_dict, scope=self.scope, wait_seconds=0.0))
+            result = self._rpc("prepare", **dict(req_dict, scope=self.scope, wait_seconds=0.0))
+            status = result["status"]
+            if status == "ready":
+                prep_id = result.get("prep_id")
+                if not isinstance(prep_id, str) or not prep_id:
+                    raise BrokerProtocolError("Invalid resource preparation response")
+                return prep_id
+            if status == "queued":
+                retry = result.get("retry_after", poll_interval)
+                if not isinstance(retry, (int, float)) or retry < 0:
+                    raise BrokerUnavailableError("Invalid resource queue response")
+                delay = max(0.01, min(5.0, retry))
+                if deadline is not None:
+                    if time.monotonic() >= deadline:
+                        raise BrokerUnavailableError("Resource prepare wait timed out")
+                    delay = min(delay, max(0, deadline - time.monotonic()))
+                wait(delay)
+                continue
+            reason = result.get("reason", "")
+            if status == "ok" or reason in ("unknown_op", "unknown op", "unsupported_op"):
+                return None
+            raise BrokerProtocolError(f"Resource prepare {status}: {reason or 'unknown'}")
+
+    def release_prepare(self, prep_id):
+        self._ok("release_prepare", prep_id=prep_id)
+
+    def acquire(self, req_dict, *, timeout_seconds=None, poll_interval=0.25, wait=time.sleep,
+                ready_group=None, prep_id=None):
+        if positive(req_dict["min_cpu"]) > positive(req_dict["desired_cpu"]):
+            raise ValueError("minimum CPUs exceed desired CPUs")
+        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        fields = dict(req_dict, scope=self.scope, wait_seconds=0.0)
+        if ready_group is not None:
+            fields["ready_group"] = dict(ready_group)
+        if prep_id is not None:
+            fields["prep_id"] = prep_id
+        while True:
+            result = self._rpc("request", **fields)
             if result["status"] == "grant":
                 if (not isinstance(result.get("lease_id"), str) or not result["lease_id"] or
                         type(result.get("cpu")) is not int or type(result.get("peak_bytes")) is not int or
@@ -118,7 +161,7 @@ class BrokerClient:
                     raise BrokerUnavailableError("Invalid resource grant")
                 return result
             if result["status"] != "queued":
-                raise BrokerUnavailableError(f"Resource request {result['status']}: {result.get('reason', 'unknown')}")
+                raise BrokerProtocolError(f"Resource request {result['status']}: {result.get('reason', 'unknown')}")
             retry = result.get("retry_after", poll_interval)
             if not isinstance(retry, (int, float)) or retry < 0:
                 raise BrokerUnavailableError("Invalid resource queue response")
@@ -179,10 +222,16 @@ class BrokerClient:
                 env=child_env, cwd=cwd, stdout=stdout, stderr=stderr, pass_fds=(peer.fileno(),), start_new_session=True)
             peer.close()
             guardian_fd = _pin(proc.pid, pins)
+            prep_id = None
+            prep_consumed = False
             try:
+                if sys.platform.startswith('linux'):
+                    prep_id = self.prepare(req)
                 with ctl.makefile('rb') as stream:
-                    _send(ctl, dict(path=self.path, token=self.token, scope=self.scope, req=req, timeout=timeout, caller=os.getpid()))
+                    _send(ctl, dict(path=self.path, token=self.token, scope=self.scope, req=req,
+                                    timeout=timeout, caller=os.getpid(), prep_id=prep_id))
                     ready = _reply(stream)
+                    prep_consumed = True
                     grant, leader = ready['grant'], ready['leader']
                     leader_fd = _pin(leader, pins, ready['ticks'])
                     cpu = grant['cpu']
@@ -207,6 +256,12 @@ class BrokerClient:
                     proc.wait(timeout=15)
                 except subprocess.TimeoutExpired as exc:
                     raise BrokerUnavailableError('Unresolved guardian drain; reservation retained') from exc
+                finally:
+                    if prep_id is not None and not prep_consumed:
+                        try:
+                            self.release_prepare(prep_id)
+                        except BrokerUnavailableError:
+                            pass
 
     def _await_guardian(self, ctl, lease, timeout):
         """True for a readable reply/EOF; False when custody recovery is needed."""
@@ -305,10 +360,28 @@ def _subreaper():
 
 
 def _children():
-    try:
-        return list(map(int, Path('/proc/thread-self/children').read_text().split()))
-    except OSError:
-        return []
+    candidates = [Path('/proc/thread-self/children')]
+    if hasattr(os, 'gettid'):
+        candidates.append(Path(f'/proc/self/task/{os.gettid()}/children'))
+    for path in candidates:
+        try:
+            return [int(tok) for tok in path.read_text().split()]
+        except OSError:
+            continue
+    # Fallback: scan /proc/<pid>/stat for direct children (including subreaper-adopted descendants)
+    # whose PPID equals our PID. Raise if /proc itself is unreadable (unknown != empty).
+    me = os.getpid()
+    found = []
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            row = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+            if int(row[1]) == me:
+                found.append(int(entry.name))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError, ValueError):
+            continue
+    return found
 
 
 def _drain(proc, *, grace=0):
@@ -372,10 +445,20 @@ def _guardian(control, stream, spec):
                     if os.getppid() != spec['caller'] or select.select([control], [], [], delay)[0]:
                         raise BrokerUnavailableError('Requester disconnected before admission')
                 wait_for_admission(0)
-                grant = client.acquire(req, wait=wait_for_admission)
-                lease = grant['lease_id']
                 ticks = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')',1)[1].split()[19] if sys.platform.startswith('linux') else None
-                client.started(lease, pid=proc.pid, pgid=proc.pid, start_ticks=ticks, guarded=True)
+                prep_id = spec.get('prep_id')
+                guarded = bool(prep_id and sys.platform.startswith('linux') and ticks)
+                if guarded:
+                    grant = client.acquire(
+                        req,
+                        wait=wait_for_admission,
+                        ready_group=dict(pid=proc.pid, pgid=proc.pid, start_ticks=ticks),
+                        prep_id=prep_id,
+                    )
+                else:
+                    grant = client.acquire(req, wait=wait_for_admission)
+                lease = grant['lease_id']
+                client.started(lease, pid=proc.pid, pgid=proc.pid, start_ticks=ticks, guarded=guarded)
                 _send(control, dict(grant=grant, leader=proc.pid, ticks=ticks))
                 end = time.monotonic() + 10
                 while not select.select([control], [], [], .1)[0]:
@@ -413,8 +496,11 @@ def _guardian(control, stream, spec):
                     if now-last_poll >= 1.0:
                         state = client._ok('status', lease_id=lease)
                         if state.get('cancelled') or state.get('draining'):
-                            raise BrokerUnavailableError('Resource broker cancelled native stage')
+                            raise BrokerProtocolError('Resource broker cancelled native stage')
                         last_poll = now
+                state = client._ok('status', lease_id=lease)
+                if state.get('cancelled') or state.get('draining'):
+                    raise BrokerProtocolError('Resource broker cancelled native stage')
                 outcome = 'completed'
         finally:
             primary = sys.exc_info()[1]
@@ -426,10 +512,16 @@ def _guardian(control, stream, spec):
                     ok_exit = outcome == 'completed' and code == 0 and not failed
                     try:
                         client.finished(lease, status='ok' if ok_exit else 'error')
+                    except BrokerProtocolError:
+                        if primary is None:
+                            raise
+                        sys.stderr.write(
+                            f"[warning] Resource broker refused finished() during cleanup of lease {lease}\n"
+                        )
                     except BrokerUnavailableError as exc:
                         if ok_exit or primary is not None:
                             sys.stderr.write(
-                                f"[warning] Resource broker finished() ack failed for lease {lease}: {exc}\n"
+                                f"[warning] Resource broker finished() transport ack failed for lease {lease}: {exc}\n"
                             )
                         else:
                             raise

@@ -1167,10 +1167,8 @@ class FindExtensionContigs(object):
 			print("=== Executing hifiasm ===")
 			try:
 				# Use subprocess with additional safety measures
-				import subprocess
 				import signal
 				import resource
-				import time
 
 				# Set CPU time limit to prevent runaway processes (memory managed by LSF)
 				def set_limits():

@@ -145,6 +145,59 @@ class PreparedReadsTests(unittest.TestCase):
                 validate("ont", [raw], fasta, parts, self.root/"out", m)
             p.write_bytes(original)
 
+    def test_external_cgat_byte_sha256_interop_at_and_above_1mib(self):
+        """Finding #1: ExternalReads.validate matches real byte SHA-256 receipts for >=1 MiB FASTAs."""
+        from ExternalReads import validate
+        import hashlib
+        raw = self.root / "raw_1mib.fa"
+        raw_bytes = b">raw\n" + (b"ACGT" * 262144) + b"\n"  # 1,048,576 bases (> 1 MiB)
+        raw.write_bytes(raw_bytes)
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        binding = dict(
+            recipe="cgat.reads-to-fasta.v2",
+            inputs=[dict(path=str(raw.resolve()), sha256=raw_sha)],
+            id_recipe="cgat_<binding16>_<input_index>_<record_index>",
+        )
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+        fasta = self.root / f"reads_{key}.fa"
+        hdr = f">cgat_{key}_1_1\n"
+        fa_bytes = hdr.encode() + (b"ACGT" * 262144) + b"\n"
+        fasta.write_bytes(fa_bytes)
+        fai = Path(str(fasta) + ".fai")
+        fai_bytes = f"cgat_{key}_1_1\t1048576\t{len(hdr)}\t1048576\t1048577\n".encode()
+        fai.write_bytes(fai_bytes)
+        ids = self.root / "read_ids.tsv.gz"
+        ids_bytes = b"id-map"
+        ids.write_bytes(ids_bytes)
+        m = self.root / "conversion_1mib.json"
+        m_bytes = json.dumps(dict(
+            schema="cgat.refinement-reads",
+            schema_version=1,
+            reads=1,
+            bases=1048576,
+            binding=binding,
+            outputs={
+                fasta.name: hashlib.sha256(fa_bytes).hexdigest(),
+                fai.name: hashlib.sha256(fai_bytes).hexdigest(),
+                ids.name: hashlib.sha256(ids_bytes).hexdigest(),
+            },
+        )).encode()
+        m.write_bytes(m_bytes)
+        parts = self.root / "parts_1mib"
+        parts.mkdir()
+        chunk = parts / "001.fa"
+        chunk.write_bytes(fa_bytes)
+        (parts / "parts.json").write_text(json.dumps(dict(
+            schema="cgat.degap-parts.v1",
+            size=100000,
+            conversion_sha256=hashlib.sha256(m_bytes).hexdigest(),
+            outputs={chunk.name: hashlib.sha256(fa_bytes).hexdigest()},
+        )))
+        info = validate("hifi", [raw], fasta, parts, self.root / "out_1mib", m)
+        self.assertEqual(info["path"], str(fasta))
+        info_no_raw = validate("hifi", [], fasta, parts, self.root / "out_1mib_noraw", m)
+        self.assertEqual(info_no_raw["path"], str(fasta))
+
 
 def external(root, kind):
     root.mkdir()

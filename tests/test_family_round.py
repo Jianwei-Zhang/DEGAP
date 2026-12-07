@@ -35,6 +35,8 @@ class CheckedToolTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("minimap2") and shutil.which("samtools"), "mapping tools required")
     def test_mapping_receipt_reuses_complete_bam_and_rejects_corruption(self):
+        import os
+        import shlex
         import pysam
         import FamilyTools
         with tempfile.TemporaryDirectory() as directory:
@@ -42,18 +44,76 @@ class CheckedToolTests(unittest.TestCase):
             source = root / "reads.fa"
             source.write_text(">read\nACGT\n")
             bam = root / "mapped.bam"
-            def execute(command, strict):
-                with pysam.AlignmentFile(str(bam), "wb", header={"HD": {"VN": "1.0"}, "SQ": [{"SN": "seed", "LN": 4}]}):
+            def write_valid_bam(path, ref_name="seed"):
+                with pysam.AlignmentFile(str(path), "wb", header={"HD": {"VN": "1.0"}, "SQ": [{"SN": ref_name, "LN": 4}]}):
                     pass
+            def execute(command, strict):
+                tokens = shlex.split(command)
+                if ">" in tokens:
+                    target = tokens[tokens.index(">") + 1]
+                elif "-bo" in tokens:
+                    target = tokens[tokens.index("-bo") + 1]
+                else:
+                    raise AssertionError(f"unexpected unstaged command: {command}")
+                self.assertIn(".pending", target)
+                write_valid_bam(target, "a")
                 return 0
+            cmd = f"fixture mapping command > {shlex.quote(str(bam))}"
             with patch.object(FamilyTools, "shell_command", side_effect=execute) as run:
-                FamilyTools.mapped_bam("fixture mapping command", bam, [source])
-                FamilyTools.mapped_bam("fixture mapping command", bam, [source])
+                FamilyTools.mapped_bam(cmd, bam, [source])
+                FamilyTools.mapped_bam(cmd, bam, [source])
                 self.assertEqual(run.call_count, 1)
+                # Finding #8a: regenerated small seed (same bytes, newer mtime) MUST hit cache
+                source.write_text(">read\nACGT\n")
+                os.utime(source, (source.stat().st_atime, source.stat().st_mtime + 5))
+                FamilyTools.mapped_bam(cmd, bam, [source])
+                self.assertEqual(run.call_count, 1)
+                # Finding #8b: replaced same-size valid BAM for a different reference MUST fail
+                other_bam = root / "other.bam"
+                write_valid_bam(other_bam, "b")
+                self.assertEqual(other_bam.stat().st_size, bam.stat().st_size)
+                bam.write_bytes(other_bam.read_bytes())
+                with self.assertRaisesRegex(ValueError, "mapping changed"):
+                    FamilyTools.mapped_bam(cmd, bam, [source])
+                self.assertEqual(run.call_count, 1)
+                # Corrupt BAM bytes MUST fail
                 bam.write_text("corrupt")
                 with self.assertRaisesRegex(ValueError, "mapping changed"):
-                    FamilyTools.mapped_bam("fixture mapping command", bam, [source])
+                    FamilyTools.mapped_bam(cmd, bam, [source])
                 self.assertEqual(run.call_count, 1)
+
+            # Finding #9a: quoted path with spaces (redirect) and -bo flag both stage atomically
+            spaced_dir = root / "dir with space"; spaced_dir.mkdir()
+            for label, make_cmd in (
+                ("redirect_space", lambda p: f"fixture > {shlex.quote(str(p))}"),
+                ("bo_space", lambda p: f"samtools view -bo {shlex.quote(str(p))} in.sam"),
+            ):
+                with self.subTest(label=label):
+                    out_bam = spaced_dir / f"{label}.bam"
+                    with patch.object(FamilyTools, "shell_command", side_effect=execute):
+                        FamilyTools.mapped_bam(make_cmd(out_bam), out_bam, [source])
+                    self.assertTrue(out_bam.is_file())
+                    self.assertFalse(list(spaced_dir.glob("*.pending")))
+
+            # Finding #9b: failing command preserves existing BAM without receipt
+            existing = root / "existing.bam"
+            write_valid_bam(existing, "keep")
+            original_bytes = existing.read_bytes()
+            def failing_exec(command, strict):
+                tokens = shlex.split(command)
+                target = tokens[tokens.index("-bo") + 1]
+                Path(target).write_bytes(b"FAIL")
+                raise subprocess.CalledProcessError(1, command)
+            with patch.object(FamilyTools, "shell_command", side_effect=failing_exec):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    FamilyTools.mapped_bam(f"samtools view -bo {shlex.quote(str(existing))} in.sam", existing, [source])
+            self.assertEqual(existing.read_bytes(), original_bytes)
+            self.assertFalse(list(root.glob("*.pending")))
+
+            # Finding #9c: opaque unstaged command is rejected BEFORE execution
+            with patch.object(FamilyTools, "shell_command", side_effect=AssertionError("must not run opaque cmd")):
+                with self.assertRaisesRegex(ValueError, "atomically staged"):
+                    FamilyTools.mapped_bam("opaque_tool_without_output_flag", root / "opaque.bam", [source])
 
     def test_required_mummer_input_failure_propagates(self):
         with self.assertRaises(FileNotFoundError):

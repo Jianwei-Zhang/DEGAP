@@ -92,6 +92,42 @@ class CoordsTests(unittest.TestCase):
         self.assertEqual(ev["chain_blocks"][0]["left_start"], 37900)
         self.assertEqual(ev["chain_blocks"][1]["right_end"], 12100)
 
+    def test_stage_cache_rejects_same_width_input_and_output_rewrites(self):
+        """Finding #7: MummerOverlap._stage rejects same-width input/output edits."""
+        tools_dir = self.root / "tools"; tools_dir.mkdir()
+        cmds = {}
+        for name in ("nucmer", "delta-filter", "show-coords"):
+            exe = tools_dir / name
+            exe.write_text("#!/bin/sh\ncat \"$@\"\n"); exe.chmod(0o755)
+            cmds[name] = str(exe)
+        ov = MummerOverlap(self.root / "ov", 10, tools=cmds)
+        stage_dir = self.root / "stage"; stage_dir.mkdir()
+        inp = stage_dir / "in.txt"; inp.write_text("AAAA")
+        out = stage_dir / "out.txt"
+        cmd = ["cat", str(inp)]
+        ov._stage(stage_dir, "cat", cmd, [inp], out)
+        self.assertEqual(out.read_text(), "AAAA")
+        # Same-width input edit must NOT silently hit cache
+        inp.write_text("CCCC")
+        with self.assertRaisesRegex(ValueError, "Invalid completed overlap stage"):
+            ov._stage(stage_dir, "cat", cmd, [inp], out)
+        # Restore input, then same-width output edit must NOT hit cache
+        inp.write_text("AAAA")
+        out.write_text("GGGG")
+        with self.assertRaisesRegex(ValueError, "Invalid completed overlap stage"):
+            ov._stage(stage_dir, "cat", cmd, [inp], out)
+
+    def test_content_hash_cross_file_equality_above_1mib(self):
+        """Finding #7: Copied/regenerated >1 MiB files with identical content compare equal."""
+        import os
+        from FamilyTools import content_hash
+        payload = b"ACGT" * 270000  # > 1 MiB
+        a = self.root / "a.delta"; b = self.root / "b.delta"
+        a.write_bytes(payload)
+        b.write_bytes(payload)
+        os.utime(b, (a.stat().st_atime, a.stat().st_mtime + 10))
+        self.assertEqual(content_hash(a), content_hash(b))
+
 
 @unittest.skipUnless(TOOLS_AVAILABLE, "MUMmer tools are required for the real alignment fixtures")
 class RealMummerTests(unittest.TestCase):

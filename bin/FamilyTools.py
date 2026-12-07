@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass
 from contextlib import contextmanager
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 import shlex
 import subprocess
@@ -224,12 +225,26 @@ def stat_fingerprint(path):
     return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
 
 
-def content_hash(path):
-    """Return a 64-hex fingerprint: SHA-256 for small (< 1 MiB) files, fast stat fingerprint for large files."""
+def fast_file_fingerprint(path):
+    """Internal cache key: exact SHA-256 for <1 MiB files, fast (size, mtime_ns) for >=1 MiB."""
     resolved = Path(path).resolve()
     st = resolved.stat()
     if st.st_size >= _STAT_FINGERPRINT_MIN_BYTES:
         return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    return _read_hash(str(resolved))
+
+
+@lru_cache(maxsize=256)
+def _memoized_sha256(path, size, mtime_ns, ino):
+    return _read_hash(path)
+
+
+def content_hash(path):
+    """Return true byte SHA-256 hex digest; memoizes unchanged >=1 MiB files in-process."""
+    resolved = Path(path).resolve()
+    st = resolved.stat()
+    if st.st_size >= _STAT_FINGERPRINT_MIN_BYTES:
+        return _memoized_sha256(str(resolved), st.st_size, st.st_mtime_ns, st.st_ino)
     return _read_hash(str(resolved))
 
 
@@ -274,6 +289,42 @@ def mapped_mapper_bam(command, bam_path, inputs):
     return mapped_bam(command, bam_path, inputs, mapper=True)
 
 
+def _mapped_input_stamp(path):
+    """Content-bind small regenerated inputs (<1 MiB); stat-bind large read pools (>=1 MiB)."""
+    st = os.stat(path)
+    if st.st_size < _STAT_FINGERPRINT_MIN_BYTES:
+        return [str(path), "sha256", content_hash(path)]
+    return [str(path), "stat", st.st_size, st.st_mtime_ns]
+
+
+def _mapped_bam_stamp(bam):
+    """Content-bind small BAMs (<1 MiB); stat-bind large BAMs (>=1 MiB)."""
+    st = bam.stat()
+    if st.st_size < _STAT_FINGERPRINT_MIN_BYTES:
+        return ["sha256", content_hash(bam)]
+    return ["stat", st.st_size, st.st_mtime_ns]
+
+
+def _stage_bam_command(command, bam, pending):
+    """Rewrite a shell redirect or -o/-bo/--output BAM target to a quoted pending path."""
+    bam_str = str(bam)
+    variants = sorted({shlex.quote(bam_str), f"'{bam_str}'", f'"{bam_str}"', bam_str}, key=len, reverse=True)
+    target_alt = "|".join(re.escape(v) for v in variants)
+    quoted_pending = shlex.quote(str(pending))
+    patterns = (
+        re.compile(r'(^|[\s|;&])(1?>\s*)(' + target_alt + r')(?=$|[\s|;&])'),
+        re.compile(r'(^|[\s|;&])(-[A-Za-z]*o\s+|--output(?:\s+|=))(' + target_alt + r')(?=$|[\s|;&])'),
+    )
+    for pat in patterns:
+        matches = list(pat.finditer(command))
+        if len(matches) == 1:
+            m = matches[0]
+            return command[:m.start(3)] + quoted_pending + command[m.end(3):]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous BAM output targets in mapping command: {bam}")
+    raise ValueError(f"Mapping command cannot be atomically staged to {bam}")
+
+
 def mapped_bam(command, bam_path, inputs, *, mapper=False):
     """A completed minimap2/samtools pipeline survives later reads-filter faults."""
     import pysam
@@ -284,7 +335,7 @@ def mapped_bam(command, bam_path, inputs, *, mapper=False):
     for name in ("minimap2", "samtools"):
         if not shutil.which(name):
             raise FileNotFoundError(f"Required mapping tool is unavailable: {name}")
-    input_stats = [[str(p), st.st_size, st.st_mtime_ns] for p, st in ((p, os.stat(p)) for p in inputs)]
+    input_stats = [_mapped_input_stamp(p) for p in inputs]
     if receipt_path.exists():
         receipt = read_json(receipt_path)
         if (
@@ -292,6 +343,7 @@ def mapped_bam(command, bam_path, inputs, *, mapper=False):
             or receipt.get("input_stats") != input_stats
             or not bam.is_file()
             or receipt.get("bam_size") != bam.stat().st_size
+            or receipt.get("bam_stamp") != _mapped_bam_stamp(bam)
         ):
             raise ValueError(f"Completed mapping changed: {bam}")
         try:
@@ -300,24 +352,15 @@ def mapped_bam(command, bam_path, inputs, *, mapper=False):
         except Exception as exc:
             raise ValueError(f"Completed mapping changed: {bam}") from exc
         return 0
-    pending = bam.with_name(bam.name + ".pending")
-    run_cmd = command
-    staged = False
-    for target_tok in (str(bam), shlex.quote(str(bam))):
-        match = re.search(r'(>\s*)' + re.escape(target_tok) + r'\s*$', command)
-        if match:
-            run_cmd = command[:match.start()] + match.group(1) + str(pending)
-            staged = True
-            break
+    pending = bam.with_name(f".{bam.name}.{uuid.uuid4().hex}.pending")
+    run_cmd = _stage_bam_command(command, bam, pending)
     try:
         (mapper_command if mapper else shell_command)(run_cmd, strict=True)
-        out_file = pending if staged else bam
-        with pysam.AlignmentFile(str(out_file), "rb") as alignment:
+        with pysam.AlignmentFile(str(pending), "rb") as alignment:
             alignment.check_truncation()
-        if staged:
-            os.replace(pending, bam)
+        os.replace(pending, bam)
     finally:
-        if staged and pending.exists():
+        if pending.exists():
             try:
                 pending.unlink()
             except OSError:
@@ -326,6 +369,7 @@ def mapped_bam(command, bam_path, inputs, *, mapper=False):
         "command": command,
         "input_stats": input_stats,
         "bam_size": bam.stat().st_size,
+        "bam_stamp": _mapped_bam_stamp(bam),
     })
     return 0
 
@@ -580,7 +624,7 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                 try:
                     routed = False
                     if len(requests)>1:
-                        from ResourceLeaseClient import BrokerClient, BrokerUnavailableError, request
+                        from ResourceLeaseClient import BrokerClient, request
                         client = BrokerClient.from_env()
                         scratch = min(MAX_SPOOL, shutil.disk_usage(wave).free//4)
                         if not any(row[0].endswith('.gz') for row in manifest):
@@ -588,21 +632,12 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                         if client is None:
                             routed = _rough_wave(manifest, requests, scratch, wave/'progress')
                         else:
+                            _publish(wave/'plan',json.dumps([manifest,requests,scratch]).encode())
                             reservation = dict(request('rg-route',wave.name,1), scratch_bytes=2*scratch)  # includes cross-device copies
-                            def _wait_route(delay):
-                                if (Path(root)/'cancel').exists():
-                                    raise RoughScanError('Batch scan cancelled')
-                                time.sleep(delay)
-                            grant = client.acquire(reservation, wait=_wait_route)
-                            wave_ok = False
-                            try:
-                                routed = _rough_wave(manifest, requests, scratch, wave/'progress')
-                                wave_ok = True
-                            finally:
-                                try:
-                                    client.finished(grant['lease_id'], status='ok' if wave_ok else 'error')
-                                except BrokerUnavailableError as exc:
-                                    sys.stderr.write(f"[warning] Resource broker finished() failed for rg-route lease {grant['lease_id']}: {exc}\n")
+                            code, _ = client.run_supervised([sys.executable,__file__,'route-wave',str(wave)], req_dict=reservation)
+                            if code:
+                                raise RoughScanError('Shared rough scan failed')
+                            routed = json.loads((wave/'routed').read_text())
                     if _manifest(parts) != manifest:
                         raise RoughScanError('Input manifest changed')
                     _publish(wave/'result',json.dumps(routed).encode())
@@ -633,6 +668,8 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                 if _pid_epoch(owner['pid']) != owner['epoch']:
                     raise RoughScanError('Rough scan leader unavailable')
                 return DetachedRoughReplay(tuple(manifest), Path(patterns), data)
+            if _manifest(parts) != manifest or Path(patterns).read_bytes() != data:
+                raise RoughScanError('Rough scan request changed')
             if not json.loads((wave/'result').read_text()):
                 return False
             for basename, *_ in manifest:
