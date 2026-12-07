@@ -348,13 +348,11 @@ def _reject_unsafe_bam_shell_syntax(command):
         raise ValueError("Unterminated quote in mapping command")
 
 
-def _stage_bam_command(command, bam, pending):
-    """Rewrite a single mapper/samtools pipeline target (> / -o / -bo / --output) to a quoted pending path."""
-    _reject_unsafe_bam_shell_syntax(command)
+def _count_bam_token_refs(command, bam):
+    """Count parsed shell token / redirection target references that resolve to bam."""
     bam_str = str(bam)
     bam_norm = os.path.normpath(bam_str)
-    bam_resolved = str(bam.resolve())
-    # Reject commands referencing the final BAM path more than once (e.g. tee or post-steps).
+    bam_resolved = str(bam.resolve(strict=False))
     try:
         tokens = shlex.split(command)
     except ValueError as exc:
@@ -373,11 +371,18 @@ def _stage_bam_command(command, bam, pending):
         if (
             candidate == bam_str
             or os.path.normpath(candidate) == bam_norm
-            or (os.path.isabs(candidate) and str(Path(candidate).resolve()) == bam_resolved)
+            or str(Path(candidate).resolve(strict=False)) == bam_resolved
         ):
             refs += 1
-    if refs != 1:
+    return refs
+
+
+def _stage_bam_command(command, bam, pending):
+    """Rewrite a single mapper/samtools pipeline target (> / -o / -bo / --output) to a quoted pending path."""
+    _reject_unsafe_bam_shell_syntax(command)
+    if _count_bam_token_refs(command, bam) != 1:
         raise ValueError(f"Mapping command must reference target BAM exactly once for atomic staging: {bam}")
+    bam_str = str(bam)
     variants = sorted({shlex.quote(bam_str), f"'{bam_str}'", f'"{bam_str}"', bam_str}, key=len, reverse=True)
     target_alt = "|".join(re.escape(v) for v in variants)
     quoted_pending = shlex.quote(str(pending))
@@ -390,7 +395,7 @@ def _stage_bam_command(command, bam, pending):
         raise ValueError(f"Mapping command cannot be atomically staged to {bam}")
     _, m = matches[0]
     staged = command[:m.start(3)] + quoted_pending + command[m.end(3):]
-    if bam_str in staged:
+    if _count_bam_token_refs(staged, bam) != 0:
         raise ValueError(f"Mapping command still references final BAM after staging: {bam}")
     return staged
 

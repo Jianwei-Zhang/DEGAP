@@ -110,6 +110,30 @@ class CheckedToolTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), original_bytes)
             self.assertFalse(list(root.glob("*.pending")))
 
+            # Round-4 positive regressions: relative output BAM in job cwd AND prefix-sharing input path
+            sam_in = root / "in.sam"
+            sam_in.write_text("@HD\tVN:1.0\n@SQ\tSN:a\tLN:4\n")
+            job_dir = root / "rel_job"; job_dir.mkdir()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(job_dir)
+                FamilyTools.mapped_bam(f"samtools view -bo out.bam {shlex.quote(str(sam_in))}", Path("out.bam"), [sam_in])
+                self.assertTrue((job_dir / "out.bam").is_file())
+                self.assertFalse(list(job_dir.glob("*.pending")))
+            finally:
+                os.chdir(prev_cwd)
+
+            prefix_bam = root / "sorted.bam"
+            prefix_in = root / "sorted.bam.unsorted"
+            prefix_in.write_text("@HD\tVN:1.0\n@SQ\tSN:a\tLN:4\n")
+            FamilyTools.mapped_bam(
+                f"samtools view -bo {shlex.quote(str(prefix_bam))} {shlex.quote(str(prefix_in))}",
+                prefix_bam,
+                [prefix_in],
+            )
+            self.assertTrue(prefix_bam.is_file())
+            self.assertFalse(list(root.glob("*.pending")))
+
             # Finding #9c: opaque unstaged command, compound chains, and multi-target commands are rejected BEFORE execution
             with patch.object(FamilyTools, "shell_command", side_effect=AssertionError("must not run unsafe cmd")):
                 with self.assertRaisesRegex(ValueError, "atomic staging|atomically staged"):
