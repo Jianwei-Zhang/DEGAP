@@ -60,7 +60,7 @@ def prepare_context(base, overlap_contract):
             parts = sorted(part_directory.glob("*.fa*"))
             if not parts:
                 raise FileNotFoundError(f"Missing prepared reads parts: {part_directory}")
-            shard_order[platform] = [(part.name, str(part.resolve())) for part in parts]
+            shard_order[platform] = [[part.name, str(part.resolve())] for part in parts]
             for part in parts:
                 files[str(part.resolve())] = content_hash(part)
     for filename in ("HiFi.reads.stat", "ONT.reads.stat"):

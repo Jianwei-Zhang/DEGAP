@@ -190,7 +190,7 @@ class BrokerClient:
                     _send(ctl, command)
                     print(f"[grant] stage={req['stage']} attempt={req['attempt']} threads={cpu} "
                           f"lease={grant['lease_id']} peak_bytes={grant['peak_bytes']}", flush=True)
-                    if timeout is not None and not select.select([ctl], [], [], timeout + 1)[0]:
+                    if not self._await_guardian(ctl, grant['lease_id'], timeout):
                         # Wake a stopped protocol owner. Its direct, unreaped child
                         # pins the native PGID; never signal a guessed native PID.
                         _wake(proc, guardian_fd)
@@ -207,6 +207,23 @@ class BrokerClient:
                     proc.wait(timeout=15)
                 except subprocess.TimeoutExpired as exc:
                     raise BrokerUnavailableError('Unresolved guardian drain; reservation retained') from exc
+
+    def _await_guardian(self, ctl, lease, timeout):
+        """True for a readable reply/EOF; False when custody recovery is needed."""
+        if timeout is not None:
+            return bool(select.select([ctl], [], [], timeout + 1)[0])
+        # A stopped guardian cannot observe its own cancellation. Status may
+        # also say cancelled for a finished lease: only the reply proves exit.
+        while not select.select([ctl], [], [], 1)[0]:
+            try:
+                state = self._ok('status', lease_id=lease)
+            except BrokerUnavailableError:
+                # Revoke our launch even if the broker subsequently recovers.
+                ctl.shutdown(socket.SHUT_WR)
+                return False
+            if state.get('cancelled') or state.get('draining'):
+                return False
+        return True
 
 
 def _pin(pid, stack, ticks=None):

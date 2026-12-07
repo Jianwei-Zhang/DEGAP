@@ -383,7 +383,7 @@ class _RoughRouter:
         return result
 
 
-def _rough_wave(manifest, requests, scratch=None):
+def _rough_wave(manifest, requests, scratch=None, progress=None):
     """Only route canonical records. rg still decides rough hits and longest ties."""
     if len(requests) > MAX_MEMBERS or sum(Path(r['patterns']).stat().st_size for r in requests) > MAX_PATTERNS:
         return False
@@ -402,6 +402,7 @@ def _rough_wave(manifest, requests, scratch=None):
     router = _RoughRouter(words)
     runtime = os.environ.get("DEGAP_SCAN_RUNTIME")
     cancel = Path(runtime)/"cancel" if runtime else None
+    next_update = 0
     for basename, path, *_ in manifest:
         with ExitStack() as stack:
             buffers = [stack.enter_context((Path(req['private']) / (basename+'.raw')).open('wb')) for req in requests]
@@ -412,8 +413,13 @@ def _rough_wave(manifest, requests, scratch=None):
             # An unterminated/malformed line must not allocate a whole shard.
             # Oversized intact records take the original reader, never a prefix.
             for index, header in enumerate(iter(lambda: source.readline(64 << 10), b'')):
-                if cancel and index % 1024 == 0 and cancel.exists():
-                    raise RoughScanError('Batch scan cancelled')
+                if index % 1024 == 0:
+                    if cancel and cancel.exists():
+                        raise RoughScanError('Batch scan cancelled')
+                    if progress is not None and time.monotonic() >= next_update:
+                        now = time.monotonic()
+                        _publish(progress, str(now).encode())
+                        next_update = now + 30
                 seq = source.readline(4 << 20)
                 # Header hits have line-context semantics, potentially reaching
                 # back into a previous record. Do not approximate this case.
@@ -529,6 +535,7 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                 _publish(snapshot,data)
                 req = dict(patterns=str(snapshot),private=str(dest),pattern_sha256=hashlib.sha256(data).hexdigest())
                 _publish(wave/(member+'.req'),json.dumps(req).encode())
+            detached = False
             if leader:
                 time.sleep(max(0,owner['deadline']-time.monotonic()))
                 with _lock(queue/'lock'):
@@ -544,7 +551,7 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                         if not any(row[0].endswith('.gz') for row in manifest):
                             scratch = min(scratch, sum(row[4] for row in manifest) * len(requests))
                         if client is None:
-                            routed = _rough_wave(manifest, requests, scratch)
+                            routed = _rough_wave(manifest, requests, scratch, wave/'progress')
                         else:
                             _publish(wave/'plan',json.dumps([manifest,requests,scratch]).encode())
                             reservation = dict(request('rg-route',wave.name,1), scratch_bytes=2*scratch)  # includes cross-device copies
@@ -559,14 +566,35 @@ def batched_rough_inputs(platform, parts, patterns, private, *, window=0.6):
                     _publish(wave/'error',b'Rough scan failed')
                     raise
             else:
+                idle_limit = 1800
+                check_progress = owner['deadline'] + idle_limit
                 while not (wave/'result').exists():
-                    if (Path(root)/'cancel').exists() or (wave/'error').exists() or _pid_epoch(owner['pid']) != owner['epoch']:
+                    if ((Path(root)/'cancel').exists() or (wave/'error').exists() or
+                            not owner['epoch'] or _pid_epoch(owner['pid']) != owner['epoch']):
                         raise RoughScanError('Rough scan leader unavailable')
-                    if time.monotonic() > owner['deadline']+1800:
-                        raise TimeoutError('Rough scan wave deadline exceeded')
+                    now = time.monotonic()
+                    if now >= check_progress:
+                        # Queueing and scanning are not job deadlines. Follow a
+                        # progressing router, or detach without using its spools.
+                        progress = wave/'progress'
+                        if progress.exists():
+                            check_progress = float(progress.read_text()) + idle_limit
+                        if now >= check_progress:
+                            detached = True
+                            break
                     time.sleep(.03)
             if _manifest(parts) != manifest or Path(patterns).read_bytes() != data:
                 raise RoughScanError('Rough scan request changed')
+            if (Path(root)/'cancel').exists() or (wave/'error').exists():
+                raise RoughScanError('Rough scan cancelled or failed')
+            if detached and not (wave/'result').exists():
+                if _pid_epoch(owner['pid']) != owner['epoch']:
+                    raise RoughScanError('Rough scan leader unavailable')
+                if snapshot.read_bytes() != data:
+                    raise RoughScanError('Rough patterns changed before replay')
+                # The strict caller now runs its private exact reader with the
+                # normal admission checks; this is not permission to launch.
+                return False
             if not json.loads((wave/'result').read_text()):
                 return False
             for basename, *_ in manifest:
@@ -596,7 +624,7 @@ if __name__ == "__main__":
         wave = Path(sys.argv[2])
         with _lock(wave/'writer.pin'):
             manifest,requests,scratch = json.loads((wave/'plan').read_text())
-            routed = _rough_wave(manifest, requests, scratch)
+            routed = _rough_wave(manifest, requests, scratch, wave/'progress')
             _publish(wave/'routed',json.dumps(routed).encode())
         raise SystemExit(0)
     raise SystemExit("Usage: FamilyTools.py (stream-part|route-wave) <path>")

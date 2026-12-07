@@ -68,6 +68,14 @@ class Broker(socketserver.UnixStreamServer):
             self.live[lease] = msg
             self.events.append((op, msg))
             return dict(status='grant', lease_id=lease, cpu=msg['min_cpu'], peak_bytes=msg['peak_bytes'])
+        if op == 'cancel':
+            rows = [row for row in self.live.values() if row['scope'] == msg['scope']]
+            for row in rows:
+                row['cancelled'] = True
+            return dict(status='ok', cancelled=len(rows))
+        if op == 'status':
+            row = self.live.get(msg.get('lease_id'))
+            return dict(status='ok', active_leases=len(self.live), cancelled=not row or row.get('cancelled', False))
         if op == 'started':
             assert os.getpgid(msg['pid']) == msg['pgid'] == msg['pid']
             assert Path(f"/proc/{msg['pid']}/stat").read_text().rsplit(')', 1)[1].split()[19] == msg['start_ticks']
@@ -159,6 +167,28 @@ class GrantTests(unittest.TestCase):
                     f.result(timeout=8)
             self.assertFalse(Path('/proc',marker.read_text().strip()).exists())
             self.assertFalse(self.server.live)
+
+    def test_cancel_stopped_protocol_guardian_without_timeout(self):
+        marker = self.root/'pids'
+        with ThreadPoolExecutor(1) as pool:
+            f = pool.submit(self.client.run_supervised,
+                            ['sh', '-c', f'sleep 30 & echo "$$ $!" > {marker}; wait'],
+                            req_dict=request('fixture', 'no-timeout', 1))
+            until(lambda: marker.exists() and marker.stat().st_size)
+            leader, child = map(int, marker.read_text().split())
+            guardian = int(Path(f'/proc/{leader}/stat').read_text().rsplit(')', 1)[1].split()[1])
+            stat = Path(f'/proc/{guardian}/stat')
+            os.kill(guardian, signal.SIGSTOP)
+            try:
+                until(lambda: stat.read_text().rsplit(')', 1)[1].split()[0] == 'T')
+                self.assertEqual(self.client.cancel()['cancelled'], 1)
+                with self.assertRaisesRegex(BrokerUnavailableError, 'cancelled'):
+                    f.result(timeout=8)
+                self.assertFalse(any(Path(f'/proc/{pid}').exists() for pid in (leader, child)))
+                self.assertEqual(self.client.status()['active_leases'], 0)
+            finally:
+                if not f.done():  # failed watchdog only; never help the success case
+                    os.kill(guardian, signal.SIGCONT)
 
     def test_invalid_threads_do_not_launch(self):
         from ResourceLeaseClient import set_round_provider
@@ -328,6 +358,34 @@ pathlib.Path(str(out)+'.p_ctg.gfa').write_text('S\\tfixture\\tACGT\\n')
         self.assertEqual(actual, [4,4,4,5,6,10,20])
         self.assertEqual(tel._map_ends(lambda:tel._current_threads(1), [()], 5,20), [20])
         self.assertIsNone(tel._stage_grant)
+
+
+class CtgResumeTests(unittest.TestCase):
+    def test_filtering_enabled_resume_and_changed_shard(self):
+        from FamilyCtgLinker import CtgFamilyPipeline
+        from tests.test_family_ctglinker import ExactOverlap
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            truth = ''.join(random.Random(9913).choices('ACGT', k=100))
+            genome, reads_file, out = root/'genome.fa', root/'reads.fa', root/'out'
+            genome.write_text(f'>one\n{truth[:30]}\n>two\n{truth[18:48]}\n')
+            reads_file.write_text(f'>read\n{truth}\n')
+            shard = out/'hifi_reads_part'/'shard.fa'
+            shard.parent.mkdir(parents=True)
+            shutil.copyfile(reads_file, shard)
+            base = NS(out=str(out), genomeSeq=str(genome), data_type='hifi', reads=str(reads_file),
+                      readsDict={}, ont_reads=None, ont_readsDict=None, thread=1, seedLen=1,
+                      hifiSeedLen=1, ontSeedLen=None, edge=5, kmer_filter=True, kmer_size=5,
+                      kmer_num=4, MaximumExtensionRound=0, MaximunExtensionLength=None)
+            def pipeline():
+                return CtgFamilyPipeline(base, overlap=ExactOverlap(), extend=lambda *_: self.fail('assembly'))
+            first = pipeline().run()
+            resumed = pipeline()
+            self.assertEqual(resumed.run(), first)
+            self.assertFalse(resumed.overlap.calls, 'resume repeated a completed search')
+            shard.write_text(shard.read_text().replace(truth, truth[::-1]))
+            with self.assertRaisesRegex(ValueError, 'input, parameters or code changed'):
+                pipeline().run()
 
 
 class HookedExecutor(JobExecutor):
@@ -545,6 +603,33 @@ class ScanTests(unittest.TestCase):
         with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(self.runtime)), ThreadPoolExecutor(3) as pool:
             self.assertEqual(list(pool.map(scan,[('hifi',self.parts),('ont',self.parts),('hifi',self.parts[::-1])])),[False]*3)
         self.assertEqual(len(list(self.runtime.glob('*'))),3)
+
+    def test_healthy_delayed_wave_replays_exact_reader(self):
+        expected = self.pipeline('reference', 1)
+        routing, detached = threading.Event(), threading.Event()
+        follower = threading.current_thread()
+        clock = NS(sleep=time.sleep, monotonic=lambda: time.monotonic() +
+                   (1801 if routing.is_set() and threading.current_thread() is follower else 0))
+        route = tools._rough_wave
+        def delayed(*args):
+            routing.set()
+            self.assertTrue(detached.wait(8), 'healthy follower did not detach')
+            return route(*args)
+        def observe(*args):
+            result = tools.batched_rough_inputs(*args)
+            self.assertFalse(result)
+            self.assertFalse(list(Path(args[3]).iterdir()), 'partial spools published')
+            detached.set()
+            return result
+        word = self.root/'pattern'; word.write_text('ACAC\n')
+        with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(self.runtime)), \
+                patch.object(tools, 'time', clock), patch.object(tools, '_rough_wave', delayed), \
+                patch.object(reads, 'batched_rough_inputs', observe), ThreadPoolExecutor(1) as pool:
+            leader = pool.submit(tools.batched_rough_inputs, 'hifi', self.parts, word, self.root, window=.6)
+            until(lambda: list(self.runtime.rglob('*.req')))
+            self.assertEqual(self.pipeline('follower', 1), expected)
+            self.assertTrue(leader.result(timeout=5))
+        self.assertFalse(list(self.runtime.rglob('wave-*')))
 
     def test_corrupt_gzip_fails_all_waiters_and_reference(self):
         self.parts[0].write_bytes(self.parts[0].read_bytes()[:-5])
