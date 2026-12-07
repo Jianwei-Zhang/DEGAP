@@ -72,6 +72,8 @@ class _MockResourceBroker:
         malformed_json=False,
         unterminated_json=False,
         oversized_json=False,
+        support_prepare=False,
+        drop_grant_reply_once=False,
     ):
         self.sock_path = str(sock_path)
         self.token = token
@@ -92,12 +94,18 @@ class _MockResourceBroker:
         self.malformed_json = malformed_json
         self.unterminated_json = unterminated_json
         self.oversized_json = oversized_json
+        self.support_prepare = support_prepare
+        self.drop_grant_reply_once = drop_grant_reply_once
+        self._dropped_grant = False
         self.requests = []
+        self.prepare_msgs = []
         self.started_msgs = []
         self.finished_msgs = []
-        self.active_leases = {}  # lease_id -> dict(key, pid)
+        self.active_leases = {}  # lease_id -> dict(key, pid, prep_id)
+        self.pending_preps = {}  # prep_id -> dict(key)
         self._lock = threading.Lock()
         self._lease_seq = 0
+        self._prep_seq = 0
         self._queued_sent = 0
         self._stop = threading.Event()
         self._server = None
@@ -156,6 +164,14 @@ class _MockResourceBroker:
                     continue
                 msg = json.loads(bytes(buf).split(b"\n", 1)[0].decode("utf-8"))
                 resp = self._handle(msg)
+                if (
+                    self.drop_grant_reply_once
+                    and not self._dropped_grant
+                    and isinstance(resp, dict)
+                    and resp.get("status") == "grant"
+                ):
+                    self._dropped_grant = True
+                    continue
                 wire = json.dumps(resp).encode("utf-8")
                 if not self.unterminated_json:
                     wire += b"\n"
@@ -166,6 +182,28 @@ class _MockResourceBroker:
             return {"status": "denied", "reason": "invalid_token"}
         op = msg.get("op")
         with self._lock:
+            if op == "prepare":
+                if not self.support_prepare:
+                    return {"status": "denied", "reason": "unknown_op"}
+                self.prepare_msgs.append(msg)
+                if self.deny_reason:
+                    return {"status": "denied", "reason": self.deny_reason}
+                if self.unsupported_reason:
+                    return {
+                        "status": "unsupported",
+                        "reason": self.unsupported_reason,
+                        "detail": "test cap",
+                    }
+                key = (msg["scope"], msg["attempt"], msg["stage"])
+                self._prep_seq += 1
+                pid_ticket = f"prep-{self._prep_seq}"
+                self.pending_preps[pid_ticket] = {"key": key}
+                return {"status": "ready", "prep_id": pid_ticket}
+            if op == "release_prepare":
+                if not self.support_prepare:
+                    return {"status": "denied", "reason": "unknown_op"}
+                self.pending_preps.pop(msg.get("prep_id"), None)
+                return {"status": "ok"}
             if op == "request":
                 self.requests.append(msg)
                 if self.deny_reason:
@@ -184,6 +222,14 @@ class _MockResourceBroker:
                 if self._queued_sent < self.queue_first_n:
                     self._queued_sent += 1
                     return {"status": "queued", "reason": "memory_headroom", "retry_after": 0.02}
+                bound_pid = None
+                prep_id = msg.get("prep_id")
+                if "ready_group" in msg:
+                    if not self.support_prepare or prep_id not in self.pending_preps:
+                        return {"status": "denied", "reason": "invalid_request"}
+                    rg = msg["ready_group"]
+                    bound_pid = int(rg["pid"])
+                    self.pending_preps.pop(prep_id, None)
                 self._lease_seq += 1
                 lease_id = f"lease-{self._lease_seq}"
                 granted = (
@@ -196,7 +242,7 @@ class _MockResourceBroker:
                     if self.override_expires_mono is not None
                     else (time.monotonic() + 60.0)
                 )
-                self.active_leases[lease_id] = {"key": key, "pid": None}
+                self.active_leases[lease_id] = {"key": key, "pid": bound_pid, "prep_id": prep_id}
                 reply = {
                     "status": "grant",
                     "lease_id": lease_id,
@@ -240,7 +286,16 @@ class _MockResourceBroker:
                 self.finished_msgs.append(msg)
                 if self.reject_finished:
                     return {"status": "denied", "reason": "exit_unverified"}
-                lid = msg["lease_id"]
+                lid = msg.get("lease_id")
+                if lid is None and self.support_prepare and msg.get("prep_id"):
+                    target_prep = msg["prep_id"]
+                    target_key = (msg.get("scope"), msg.get("attempt"), msg.get("stage"))
+                    for cand_lid, cand_entry in list(self.active_leases.items()):
+                        if cand_entry.get("prep_id") == target_prep and cand_entry["key"] == target_key:
+                            lid = cand_lid
+                            break
+                if lid is None:
+                    return {"status": "denied", "reason": "invalid_request"}
                 entry = self.active_leases.get(lid)
                 if entry is None:
                     return {"status": "ok"}
@@ -1025,6 +1080,284 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                 parallel=True,
             )
         self.assertEqual(dict(res), {})
+        self.assertLessEqual(peak_live, cap_bytes)
+        self.assertEqual(sum(live_files.values()), 0)
+
+    def test_r3_finding1_python_interpreter_launcher_declines_chunking(self):
+        """R3 Finding 1: single-line `exec /abs/python3 /abs/site_mapper.py "$@"` must NOT pass transparency and must preserve Pass-2 qa,qb order."""
+        rng = random.Random(20261221)
+        real_mm2 = shutil.which("minimap2")
+        self.assertIsNotNone(real_mm2)
+
+        w0L, w0R = _dna(rng, 2300), _dna(rng, 2300)
+        w1L, w1R = _dna(rng, 2300), _dna(rng, 2300)
+        qa = w0L + _dna(rng, 400) + w0R
+        qb = w1L + _dna(rng, 400) + w1R
+        pool = self.root / "r3_py_launch_pool.fa"
+        pool.write_text(f">qb\n{qb}\n>qa\n{qa}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+        wings = {"g0": (w0L, w0R), "g1": (w1L, w1R)}
+
+        # Dispatcher injects -I 1 -K 1 ONLY for CIGAR jobs with non-empty queries (so empty 0-query probe stays single-part!).
+        site_mapper = self.root / "site_mapper.py"
+        site_mapper.write_text(
+            "import os, sys\n"
+            f"mm2 = {str(real_mm2)!r}\n"
+            "args = sys.argv[1:]\n"
+            "qpath = args[-1] if args else ''\n"
+            "qsize = os.path.getsize(qpath) if qpath and os.path.exists(qpath) else 0\n"
+            "if '-c' in args and qsize > 0:\n"
+            "    os.execvp(mm2, [mm2, '-I', '1', '-K', '1', *args])\n"
+            "os.execvp(mm2, [mm2, *args])\n"
+        )
+        wrap_dir = self.root / "wrap_py_launcher"
+        wrap_dir.mkdir()
+        wrapper = wrap_dir / "minimap2"
+        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {site_mapper} \"$@\"\n")
+        os.chmod(wrapper, 0o755)
+
+        # Positive & negative transparency assertions
+        self.assertTrue(db._is_transparent_minimap2_exe(real_mm2))
+        self.assertFalse(db._is_transparent_minimap2_exe(sys.executable))
+        self.assertFalse(db._is_transparent_minimap2_exe(str(wrapper)))
+
+        # Benign static-flag shim still qualifies
+        benign = self.root / "minimap2_static_shim"
+        benign.write_text(f"#!/bin/sh\nexec {real_mm2} -f 0.0002 \"$@\"\n")
+        os.chmod(benign, 0o755)
+        self.assertTrue(db._is_transparent_minimap2_exe(str(benign)))
+
+        launch_path = str(wrap_dir) + os.pathsep + os.environ.get("PATH", "")
+        with patch.dict(os.environ, {"PATH": launch_path}, clear=False):
+            ser_pafs = {}
+            ser_found = db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["screen_L.paf"].decode().splitlines()], ["qb", "qa"])
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["align_asm20_L.paf"].decode().splitlines()], ["qa", "qb"])
+            self.assertEqual([l.split("\t")[0] for l in ser_pafs["align_asm20_R.paf"].decode().splitlines()], ["qa", "qb"])
+
+            par_pafs = {}
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
+                par_found = db.scan(pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
+            self.assertEqual(par_pafs, ser_pafs)
+            self.assertEqual(dict(par_found), dict(ser_found))
+
+    def test_r3_finding2_prepare_ready_group_and_dropped_grant_reply_reconciles(self):
+        """R3 Finding 2: prepare + ready_group pre-binds gated leader at admission and reconciles dropped grant replies after verified exit."""
+        sock = self.root / "r3_f2.sock"
+
+        # 1) Happy path with prepare + ready_group
+        ok_marker = self.root / "r3_f2_ok.flag"
+        with _MockResourceBroker(sock, token="t2", grant_cpu=2, support_prepare=True) as brk:
+            client = db._BrokerClient(sock, "t2", "gap.degap:r3f2")
+            rc, grant = client.run_supervised(
+                lambda cpu: [
+                    sys.executable,
+                    "-c",
+                    f"import sys; open({str(ok_marker)!r}, 'w').write(sys.argv[1])",
+                    str(cpu),
+                ],
+                attempt="directbridge.r3f2.ok",
+                stage="minimap2",
+                desired_cpu=2,
+                peak_bytes=256 * 1024 * 1024,
+                scratch_bytes=1024 * 1024,
+                stdout_path=self.root / "r3f2_ok.out",
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(grant["cpu"], 2)
+            self.assertEqual(ok_marker.read_text(), "2")
+            self.assertEqual(len(brk.prepare_msgs), 1)
+            self.assertEqual(len(brk.requests), 1)
+            self.assertIn("ready_group", brk.requests[0])
+            self.assertIn("prep_id", brk.requests[0])
+            self.assertEqual(len(brk.active_leases), 0)
+            self.assertEqual(len(brk.pending_preps), 0)
+
+        # 2) Dropped grant reply AFTER real ledger admission: fail closed, marker absent, verified exit, 0 stranded leases
+        drop_marker = self.root / "r3_f2_dropped.flag"
+        with _MockResourceBroker(
+            sock, token="t2", grant_cpu=2, support_prepare=True, drop_grant_reply_once=True
+        ) as brk:
+            client = db._BrokerClient(sock, "t2", "gap.degap:r3f2")
+            with self.assertRaises(db.BrokerUnavailableError):
+                client.run_supervised(
+                    lambda cpu: [sys.executable, "-c", f"open({str(drop_marker)!r}, 'w').write('bad')"],
+                    attempt="directbridge.r3f2.dropped",
+                    stage="minimap2",
+                    desired_cpu=2,
+                    peak_bytes=256 * 1024 * 1024,
+                    scratch_bytes=1024 * 1024,
+                    stdout_path=self.root / "r3f2_drop.out",
+                )
+            self.assertFalse(drop_marker.exists(), "Payload must never execute when grant reply drops")
+            self.assertEqual(len(brk.requests), 1)
+            self.assertIn("ready_group", brk.requests[0])
+            self.assertEqual(len(brk.active_leases), 0, "Dropped grant reply must reconcile to 0 active leases after verified exit")
+            self.assertEqual(len(brk.pending_preps), 0)
+
+    def test_r3_finding3_standalone_cancellation_controls_including_group_sigkill_and_term_resistant_descendant(self):
+        """R3 Finding 3: driver-group SIGTERM, direct-driver SIGKILL, and driver-group SIGKILL all kill mapper + SIGTERM-resistant descendant."""
+        import signal
+
+        for mode in ("group_sigterm", "direct_sigkill", "group_sigkill"):
+            with self.subTest(mode=mode):
+                ready_flag = self.root / f"r3f3_ready_{mode}.pids"
+                done_flag = self.root / f"r3f3_done_{mode}.flag"
+                gc_stub = self.root / f"r3f3_gc_{mode}.py"
+                gc_stub.write_text(
+                    "import signal, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "time.sleep(2.5)\n"
+                    f"open({str(done_flag)!r}, 'w').write('gc_survived')\n"
+                )
+                mapper_stub = self.root / f"r3f3_mapper_{mode}.py"
+                mapper_stub.write_text(
+                    "import os, subprocess, sys, time\n"
+                    f"gc = subprocess.Popen([sys.executable, {str(gc_stub)!r}])\n"
+                    f"open({str(ready_flag)!r}, 'w').write(f'{{os.getpid()}} {{gc.pid}}')\n"
+                    "time.sleep(2.5)\n"
+                    f"open({str(done_flag)!r}, 'w').write('mapper_survived')\n"
+                )
+                driver_script = self.root / f"r3f3_driver_{mode}.py"
+                driver_script.write_text(
+                    f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'bin')!r})\n"
+                    "import DirectBridge as db\n"
+                    f"db._run_standalone_process([sys.executable, {str(mapper_stub)!r}], stdout_path={str(self.root / f'r3f3_{mode}.paf')!r})\n"
+                )
+
+                driver = subprocess.Popen([sys.executable, str(driver_script)], start_new_session=True)
+                mapper_pid = gc_pid = None
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while (not ready_flag.exists() or len(ready_flag.read_text().split()) < 2) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(ready_flag.exists(), f"Mapper never reported ready ({mode})")
+                    mapper_pid, gc_pid = map(int, ready_flag.read_text().split())
+                    if mode == "group_sigterm":
+                        os.killpg(driver.pid, signal.SIGTERM)
+                    elif mode == "direct_sigkill":
+                        os.kill(driver.pid, signal.SIGKILL)
+                    else:
+                        os.killpg(driver.pid, signal.SIGKILL)
+                    driver.wait(timeout=5.0)
+
+                    # Wait briefly for standalone guardian to drain mapper + TERM-resistant grandchild
+                    end = time.monotonic() + 2.5
+                    while time.monotonic() < end:
+                        still_alive = []
+                        for pid in (mapper_pid, gc_pid):
+                            try:
+                                os.kill(pid, 0)
+                                still_alive.append(pid)
+                            except ProcessLookupError:
+                                pass
+                        if not still_alive:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(still_alive, [], f"Processes survived {mode}: {still_alive}")
+                    time.sleep(0.25)
+                    self.assertFalse(done_flag.exists(), f"Delayed marker written after {mode}!")
+                finally:
+                    if driver.poll() is None:
+                        try:
+                            os.killpg(driver.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        driver.wait(timeout=3.0)
+                    for pid in (mapper_pid, gc_pid):
+                        if pid:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+
+    def test_r3_finding4_positive_hit_dual_fa_and_pass2_shared_scratch_matches_serial(self):
+        """R3 Finding 4: 1 spanning 7 kb molecule per library under 4 MiB + 10,000 B free must serialize cleanly and match serial candidates."""
+        rng = random.Random(20261222)
+        wL, wR = _dna(rng, 3200), _dna(rng, 3200)
+        ins_hf = _dna(rng, 600)
+        ins_ont = _dna(rng, 600)
+        wings = {"g1": (wL, wR)}
+        hf_fa = self.root / "r3f4_hf.fa"
+        ont_fa = self.root / "r3f4_ont.fa"
+        hf_fa.write_text(f">hf_span\n{wL + ins_hf + wR}\n")
+        ont_fa.write_text(f">ont_span\n{wL + ins_ont + wR}\n")
+        self.assertLess(hf_fa.stat().st_size, 50_000)
+        self.assertLess(ont_fa.stat().st_size, 50_000)
+
+        ser_found = db.scan_libraries(
+            [("hifi", hf_fa), ("ont", ont_fa)],
+            wings,
+            500,
+            200000,
+            1,
+            self.root,
+            parallel=False,
+        )
+        self.assertEqual(len(ser_found["g1"]), 2)
+
+        mib = 1024 * 1024
+        cap_bytes = 4 * mib + 10_000
+        live_lock = threading.Lock()
+        live_files = {}  # path -> modeled size (actual bytes for dual.fa, 1 MiB per PAF output)
+        peak_live = 0
+        real_standalone = db._run_standalone_process
+        real_open = Path.open
+        real_unlink = Path.unlink
+
+        def virtual_avail(_path):
+            with live_lock:
+                return max(0, cap_bytes - sum(live_files.values()))
+
+        def tracked_open(self_path, mode="r", *args, **kwargs):
+            fh = real_open(self_path, mode, *args, **kwargs)
+            if self_path.name == "dual.fa" and "w" in mode:
+                orig_close = fh.close
+
+                def _close_and_track():
+                    nonlocal peak_live
+                    orig_close()
+                    sz = self_path.stat().st_size if self_path.exists() else 0
+                    key = str(self_path.resolve())
+                    with live_lock:
+                        live_files[key] = sz
+                        peak_live = max(peak_live, sum(live_files.values()))
+
+                fh.close = _close_and_track
+            return fh
+
+        def capacity_checked_standalone(cmd, *, stdout_path, stderr_path=None, cancel=None):
+            nonlocal peak_live
+            key = str(Path(stdout_path).resolve())
+            with live_lock:
+                if sum(live_files.values()) + mib > cap_bytes:
+                    raise OSError(errno.ENOSPC, "Simulated 4 MiB + 10,000 B scratch capacity exceeded!")
+                live_files[key] = mib
+                peak_live = max(peak_live, sum(live_files.values()))
+            return real_standalone(cmd, stdout_path=stdout_path, stderr_path=stderr_path, cancel=cancel)
+
+        def tracked_unlink(self_path, *args, **kwargs):
+            key = str(self_path.resolve())
+            with live_lock:
+                live_files.pop(key, None)
+            return real_unlink(self_path, *args, **kwargs)
+
+        fresh_budget = db._ScratchBudget()
+        with patch.object(db, "_SCRATCH_BUDGET", fresh_budget), patch.object(
+            db, "_available_scratch_bytes", side_effect=virtual_avail
+        ), patch.object(
+            db, "_run_standalone_process", side_effect=capacity_checked_standalone
+        ), patch.object(Path, "open", tracked_open), patch.object(Path, "unlink", tracked_unlink):
+            par_found = db.scan_libraries(
+                [("hifi", hf_fa), ("ont", ont_fa)],
+                wings,
+                500,
+                200000,
+                4,
+                self.root,
+                parallel=True,
+            )
+        self.assertEqual(dict(par_found), dict(ser_found))
         self.assertLessEqual(peak_live, cap_bytes)
         self.assertEqual(sum(live_files.values()), 0)
 
