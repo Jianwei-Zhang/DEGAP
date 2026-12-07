@@ -59,11 +59,7 @@ _INTERPRETER_RE = re.compile(
     r"^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|sh|dash|bash|zsh|ksh|csh|tcsh|perl\d*|ruby\d*|node|nodejs|env|awk|gawk|mawk|lua\d*|rscript)$",
     re.IGNORECASE,
 )
-_SAFE_MM2_VAL_RE = re.compile(r"^[A-Za-z0-9_.,:+-]+$")
-_SAFE_MM2_LONG_OPT_RE = re.compile(r"^--[a-z0-9][a-z0-9-]*(?:=[A-Za-z0-9_.,:+-]+)?$")
-_SAFE_MM2_SHORT_VALUE_OPTS = set("fkwnmgGrABOEzsuFpMNU")
-_SAFE_MM2_SHORT_BOOL_OPTS = set("cHLQY")
-_DISALLOWED_MM2_LONG_PREFIXES = ("--split-prefix", "--version", "--help", "--idx-no-seq")
+_SAFE_MM2_F_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)$")
 _MM2_BINARY_IDENTITY_CACHE = {}
 _MACH_O_MAGICS = {
     b"\xfe\xed\xfa\xce",
@@ -1439,41 +1435,23 @@ def _is_verified_minimap2_binary(path):
 
 
 def _is_safe_static_mm2_args(tokens):
-    """Allow ONLY parsed static minimap2 option flags; reject positional/script operands and split/index overrides."""
+    """Strict allowlist of tested record-independent shim flags (ONLY -f <num> / -f<num>); reject all others."""
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
-        if not tok or not tok.startswith("-") or "/" in tok or "$" in tok or ".." in tok:
-            return False
-        if tok == "--":
-            return False
-        if tok.startswith("--"):
-            if any(tok == p or tok.startswith(p + "=") for p in _DISALLOWED_MM2_LONG_PREFIXES):
+        if tok == "-f":
+            if i + 1 >= n:
                 return False
-            if not _SAFE_MM2_LONG_OPT_RE.match(tok):
+            val = tokens[i + 1]
+            if not _SAFE_MM2_F_NUM_RE.match(val):
                 return False
-            i += 1
+            i += 2
             continue
-        # Short option: must be a known safe minimap2 option (never -I, -K, -d, -o, -x, -t).
-        if len(tok) < 2:
-            return False
-        flag = tok[1]
-        rest = tok[2:]
-        if flag in _SAFE_MM2_SHORT_VALUE_OPTS:
-            if rest:
-                if not _SAFE_MM2_VAL_RE.match(rest) or "/" in rest:
-                    return False
-                i += 1
-            else:
-                if i + 1 >= n:
-                    return False
-                val = tokens[i + 1]
-                if not val or val.startswith("-") or "/" in val or "$" in val or not _SAFE_MM2_VAL_RE.match(val):
-                    return False
-                i += 2
-            continue
-        if flag in _SAFE_MM2_SHORT_BOOL_OPTS and not rest:
+        if tok.startswith("-f") and len(tok) > 2:
+            val = tok[2:]
+            if not _SAFE_MM2_F_NUM_RE.match(val):
+                return False
             i += 1
             continue
         return False

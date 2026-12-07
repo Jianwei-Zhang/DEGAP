@@ -1141,6 +1141,83 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             self.assertEqual(par_pafs, ser_pafs)
             self.assertEqual(dict(par_found), dict(ser_found))
 
+    def test_r4_frag_yes_shim_declines_chunking_and_matches_base_oracle(self):
+        """R4 Blocking fix: static `--frag=yes` shim must be rejected by strict allowlist, preserving PAFs, winner set, and v2 plan vs base 6443902b."""
+        rng = random.Random(20261223)
+        real_mm2 = shutil.which("minimap2")
+        self.assertIsNotNone(real_mm2)
+
+        wL = _dna(rng, 3000)
+        ins = _dna(rng, 140)
+        wR = _dna(rng, 3200)
+        donor = wL + ins + wR
+        pool = self.root / "r4_frag_pair.fa"
+        pool.write_text(f">pair/1\n{donor}\n>pair/2\n{db.rc(donor)}\n")
+        self.assertLess(pool.stat().st_size, 50_000)
+        wings = {"g": (wL, wR)}
+
+        wrap_dir = self.root / "wrap_frag_yes"
+        wrap_dir.mkdir()
+        wrapper = wrap_dir / "minimap2"
+        wrapper.write_text(f"#!/bin/sh\nexec {real_mm2} --frag=yes \"$@\"\n")
+        os.chmod(wrapper, 0o755)
+
+        # Strict allowlist checks: ONLY empty or -f <num> / -f<num> pass; --frag=yes and all other flags fail.
+        self.assertTrue(db._is_safe_static_mm2_args([]))
+        self.assertTrue(db._is_safe_static_mm2_args(["-f", "0.0002"]))
+        self.assertTrue(db._is_safe_static_mm2_args(["-f0.0002"]))
+        self.assertTrue(db._is_safe_static_mm2_args(["-f", "1000"]))
+        self.assertFalse(db._is_safe_static_mm2_args(["--frag=yes"]))
+        self.assertFalse(db._is_safe_static_mm2_args(["--secondary=no"]))
+        self.assertFalse(db._is_safe_static_mm2_args(["-k", "15"]))
+        self.assertFalse(db._is_safe_static_mm2_args(["-f"]))
+        self.assertFalse(db._is_transparent_minimap2_exe(str(wrapper)))
+
+        base_db = _load_base_direct_bridge()
+        self.assertIsNotNone(base_db)
+
+        frag_path = str(wrap_dir) + os.pathsep + os.environ.get("PATH", "")
+        with patch.dict(os.environ, {"PATH": frag_path}, clear=False):
+            ser_pafs = {}
+            ser_found = db.scan(pool, wings, "external", 500, 200000, 1, self.root, parallel=False, paf_out=ser_pafs)
+            par_pafs = {}
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
+                par_found = db.scan(pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=par_pafs)
+
+            self.assertEqual(par_pafs, ser_pafs)
+            self.assertEqual(dict(par_found), dict(ser_found))
+            # Verify fragment-paired naming (/1/1, /2/2) actually triggered under --frag=yes in whole-query PAFs
+            screen_qnames = {
+                line.split("\t")[0]
+                for side in ("screen_L.paf", "screen_R.paf")
+                for line in ser_pafs[side].decode().splitlines()
+                if line
+            }
+            self.assertTrue(any(q.endswith("/1/1") or q.endswith("/2/2") for q in screen_qnames), screen_qnames)
+
+            base_dir = self.root / "r4_base"
+            ser_dir = self.root / "r4_ser"
+            par_dir = self.root / "r4_par"
+            base_jobs = [self._write_job(base_dir, "g", wL, wR)]
+            ser_jobs = [self._write_job(ser_dir, "g", wL, wR)]
+            par_jobs = [self._write_job(par_dir, "g", wL, wR)]
+
+            base_wins = base_db.batch_plan(base_jobs, pool, 500, 200000, 1, base_dir)
+            with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000):
+                ser_wins = db.batch_plan(ser_jobs, pool, 500, 200000, 1, ser_dir, parallel=False)
+                par_wins = db.batch_plan(par_jobs, pool, 500, 200000, 4, par_dir, parallel=True)
+
+            self.assertEqual(base_wins, set())
+            self.assertEqual(ser_wins, base_wins)
+            self.assertEqual(par_wins, base_wins)
+
+            base_plan = (base_dir / "g" / "bridge-input.json").read_text()
+            ser_plan = (ser_dir / "g" / "bridge-input.json").read_text()
+            par_plan = (par_dir / "g" / "bridge-input.json").read_text()
+            self.assertEqual(ser_plan, base_plan)
+            self.assertEqual(par_plan, base_plan)
+            self.assertIsNone(json.loads(par_plan)["winner"])
+
     def test_r3_finding2_prepare_ready_group_and_dropped_grant_reply_reconciles(self):
         """R3 Finding 2: prepare + ready_group pre-binds gated leader at admission and reconciles dropped grant replies after verified exit."""
         sock = self.root / "r3_f2.sock"
