@@ -6,9 +6,18 @@ The reference of a PAF is the set of original gap-facing windows.
 
 import difflib
 import hashlib
+import heapq
+import json
+import os
+import queue
 import re
+import signal
+import socket
 import subprocess
+import sys
+import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,7 +30,517 @@ REPEAT_COSINE_FLOOR = 0.85
 # Cap minimap2 mid_occ on short (50 kb) wings so pure-satellite flanks cannot
 # escalate quantile(1-f) to the default 500 ceiling and livelock chaining.
 WING_MINIMIZER_BOUNDS = "40,50"
+# Single-part target guardrail (minimap2 default -I is 4G = 4,000,000,000 bases).
+SINGLE_PART_TARGET_MAX_BASES = 2_000_000_000
+QUERY_CHUNK_MIN_THREADS = 4
+QUERY_CHUNK_MIN_BASES = 2_000_000
+QUERY_CHUNK_MAX_READ_POOL_BYTES = 512 * 1024 * 1024
+QUERY_CHUNK_READ_MIN_MEAN_BP = 50_000
+QUERY_CHUNK_MAX_CHUNKS = 8
 _CIGAR_RE = re.compile(r"(\d+)([=XID])")
+
+
+class BrokerUnavailableError(RuntimeError):
+    """Raised when CGAT_RESOURCE_BROKER is configured but unavailable or denies a lease."""
+
+
+def _proc_start_ticks(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        rparen = stat.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat[rparen + 2 :].split()
+        return fields[19] if len(fields) > 19 else None
+    except OSError:
+        return None
+
+
+def _reap_process_group(pgid, proc):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait()
+    except OSError:
+        pass
+
+
+def _wait_process(proc):
+    """Wait for a child process and return (returncode, observed_peak_bytes_or_none)."""
+    if hasattr(os, "wait4"):
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            if os.WIFSIGNALED(status):
+                rc_code = -os.WTERMSIG(status)
+            else:
+                rc_code = os.WEXITSTATUS(status)
+            proc.returncode = rc_code
+            rss_mult = 1 if sys.platform == "darwin" else 1024
+            peak = int(rusage.ru_maxrss) * rss_mult if getattr(rusage, "ru_maxrss", 0) else None
+            return rc_code, peak
+        except (ChildProcessError, OSError):
+            pass
+    return proc.wait(), None
+
+
+class _BrokerClient:
+    """Compact stdlib-only Unix-socket client for CGAT_RESOURCE_BROKER (fail-closed)."""
+
+    def __init__(self, socket_path, token, scope):
+        self.socket_path = str(socket_path)
+        self.token = str(token)
+        self.scope = str(scope)
+
+    @classmethod
+    def from_env(cls, env=None):
+        mapping = os.environ if env is None else env
+        sock = (mapping.get("CGAT_RESOURCE_BROKER") or "").strip()
+        if not sock:
+            return None
+        token = mapping.get("CGAT_RESOURCE_TOKEN", "")
+        scope = (mapping.get("CGAT_RESOURCE_SCOPE") or "directbridge").strip()
+        return cls(sock, token, scope)
+
+    def _rpc(self, payload, *, timeout=30.0):
+        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(self.socket_path)
+                sock.sendall(wire)
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+        except OSError as exc:
+            raise BrokerUnavailableError(
+                f"Resource broker communication failed on {self.socket_path}: {exc}"
+            ) from exc
+        if not buf:
+            raise BrokerUnavailableError("Resource broker closed connection without response")
+        line = bytes(buf).split(b"\n", 1)[0]
+        try:
+            resp = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BrokerUnavailableError("Resource broker returned invalid JSON") from exc
+        if not isinstance(resp, dict):
+            raise BrokerUnavailableError("Resource broker returned non-object response")
+        return resp
+
+    def acquire(
+        self,
+        *,
+        attempt,
+        stage,
+        desired_cpu,
+        peak_bytes,
+        min_cpu=1,
+        scratch_bytes=0,
+        io_class="cpu_mem",
+        retry_class="non_evictable",
+        wait_seconds=5.0,
+        timeout_seconds=None,
+        poll_interval=0.25,
+    ):
+        deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
+        req = {
+            "op": "request",
+            "token": self.token,
+            "scope": self.scope,
+            "attempt": str(attempt),
+            "stage": str(stage),
+            "min_cpu": max(1, int(min_cpu)),
+            "desired_cpu": max(1, int(desired_cpu)),
+            "peak_bytes": max(0, int(peak_bytes)),
+            "scratch_bytes": max(0, int(scratch_bytes)),
+            "io_class": str(io_class),
+            "retry_class": str(retry_class),
+            "wait_seconds": float(wait_seconds),
+        }
+        while True:
+            resp = self._rpc(req)
+            status = resp.get("status")
+            if status == "grant":
+                lease_id = resp.get("lease_id")
+                try:
+                    cpu = int(resp.get("cpu", 0))
+                except (TypeError, ValueError):
+                    cpu = 0
+                if not isinstance(lease_id, str) or not lease_id or cpu < 1:
+                    raise BrokerUnavailableError("Resource broker returned malformed grant")
+                return resp
+            if status == "queued":
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise BrokerUnavailableError(
+                        f"Resource broker timed out waiting for lease ({resp.get('reason', 'queued')})"
+                    )
+                try:
+                    retry_after = float(resp.get("retry_after", poll_interval))
+                except (TypeError, ValueError):
+                    retry_after = poll_interval
+                sleep_s = min(5.0, max(0.01, retry_after))
+                if deadline is not None:
+                    sleep_s = min(sleep_s, max(0.0, deadline - time.monotonic()))
+                time.sleep(sleep_s)
+                continue
+            reason = resp.get("reason") or status or "unknown"
+            detail = resp.get("detail")
+            suffix = f" ({detail})" if detail else ""
+            raise BrokerUnavailableError(f"Resource broker {status or 'error'}: {reason}{suffix}")
+
+    def started(self, lease_id, *, pid, pgid, start_ticks=None):
+        resp = self._rpc(
+            {
+                "op": "started",
+                "token": self.token,
+                "lease_id": lease_id,
+                "pid": int(pid),
+                "pgid": int(pgid),
+                "start_ticks": start_ticks,
+            }
+        )
+        if resp.get("status") != "ok":
+            raise BrokerUnavailableError(
+                f"Resource broker rejected started notification: {resp.get('reason', resp.get('status'))}"
+            )
+
+    def finished(self, lease_id, *, exit_status="ok", observed_peak_bytes=None):
+        resp = self._rpc(
+            {
+                "op": "finished",
+                "token": self.token,
+                "lease_id": lease_id,
+                "exit_status": str(exit_status),
+                "observed_peak_bytes": observed_peak_bytes,
+            }
+        )
+        if resp.get("status") != "ok":
+            raise BrokerUnavailableError(
+                f"Resource broker rejected finished notification: {resp.get('reason', resp.get('status'))}"
+            )
+
+    def run_supervised(
+        self,
+        argv_builder,
+        *,
+        attempt,
+        stage,
+        desired_cpu,
+        peak_bytes,
+        stdout_path,
+        scratch_bytes=0,
+    ):
+        grant = self.acquire(
+            attempt=attempt,
+            stage=stage,
+            desired_cpu=desired_cpu,
+            peak_bytes=peak_bytes,
+            scratch_bytes=scratch_bytes,
+        )
+        lease_id = grant["lease_id"]
+        granted_cpu = max(1, int(grant["cpu"]))
+        cmd = argv_builder(granted_cpu)
+        proc = None
+        pgid = None
+        exit_status = "error"
+        observed_peak = None
+        main_exc = None
+        try:
+            with Path(stdout_path).open("wb") as out:
+                proc = subprocess.Popen(cmd, stdout=out, start_new_session=True)
+                pgid = proc.pid
+                start_ticks = _proc_start_ticks(proc.pid)
+                self.started(lease_id, pid=proc.pid, pgid=pgid, start_ticks=start_ticks)
+                rc_code, observed_peak = _wait_process(proc)
+            if rc_code != 0:
+                exit_status = f"exit_{rc_code}"
+                raise subprocess.CalledProcessError(rc_code, cmd)
+            exit_status = "ok"
+        except BaseException as exc:
+            main_exc = exc
+            if proc is not None and proc.poll() is None and pgid is not None:
+                _reap_process_group(pgid, proc)
+                exit_status = "cancelled"
+            raise
+        finally:
+            try:
+                self.finished(
+                    lease_id,
+                    exit_status=exit_status,
+                    observed_peak_bytes=observed_peak,
+                )
+            except BrokerUnavailableError:
+                if main_exc is None:
+                    raise
+
+
+def _split_threads(total_threads, slots):
+    """Partition total_threads into `min(slots, total_threads)` positive shares summing to total_threads."""
+    total = max(1, int(total_threads))
+    n = max(1, min(int(slots), total))
+    base, rem = divmod(total, n)
+    return [base + (1 if i < rem else 0) for i in range(n)]
+
+
+def _estimate_minimap2_peak_bytes(target_path, query_path):
+    try:
+        t_size = Path(target_path).stat().st_size
+    except OSError:
+        t_size = 0
+    try:
+        q_size = Path(query_path).stat().st_size
+    except OSError:
+        q_size = 0
+    est = 256 * 1024 * 1024 + t_size * 16 + min(q_size, 64 * 1024 * 1024) * 2
+    return min(4 * 1024 * 1024 * 1024, max(256 * 1024 * 1024, est))
+
+
+def _run_minimap2_job(job, desired_cpu, broker):
+    """Execute one minimap2 command into its owned output PAF file."""
+    attempt, target_path, query_path, out_paf, preset, extra_args = job
+
+    def build_cmd(cpu):
+        return [
+            "minimap2",
+            "-x",
+            preset,
+            "-U",
+            WING_MINIMIZER_BOUNDS,
+            *extra_args,
+            "-t",
+            str(max(1, int(cpu))),
+            str(target_path),
+            str(query_path),
+        ]
+
+    if broker is not None:
+        broker.run_supervised(
+            build_cmd,
+            attempt=attempt,
+            stage="minimap2",
+            desired_cpu=desired_cpu,
+            peak_bytes=_estimate_minimap2_peak_bytes(target_path, query_path),
+            stdout_path=out_paf,
+        )
+    else:
+        with Path(out_paf).open("wb") as out:
+            subprocess.run(build_cmd(desired_cpu), stdout=out, check=True)
+
+
+def _run_minimap2_wave(jobs, threads, *, parallel=True, is_chunked=False):
+    """Run independent minimap2 jobs concurrently without ever oversubscribing `threads`."""
+    if not jobs:
+        return
+    broker = _BrokerClient.from_env()
+    budget = max(1, int(threads))
+    if len(jobs) == 1 or not parallel or (broker is None and budget <= 1):
+        for job in jobs:
+            _run_minimap2_job(job, budget, broker)
+        return
+
+    if is_chunked:
+        cap = budget if budget < 8 else max(4, min(16, budget // 2))
+        max_workers = min(len(jobs), cap)
+    else:
+        max_workers = min(len(jobs), budget)
+    slot_cpus = _split_threads(budget, max_workers)
+    slots = queue.Queue()
+    for cpu in slot_cpus:
+        slots.put(cpu)
+
+    def worker(job):
+        cpu = slots.get()
+        try:
+            _run_minimap2_job(job, cpu, broker)
+        finally:
+            slots.put(cpu)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(worker, job) for job in jobs]
+        first_err = None
+        for fut in futures:
+            try:
+                fut.result()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+                    for pending in futures:
+                        pending.cancel()
+        if first_err is not None:
+            raise first_err
+
+
+def _assign_lpt_bins(lengths, k):
+    """Deterministic longest-processing-time-first whole-record bin assignment."""
+    loads = [0] * k
+    assignment = [0] * len(lengths)
+    for orig_idx, seq_len in sorted(enumerate(lengths), key=lambda x: (-x[1], x[0])):
+        bin_id = min(range(k), key=lambda b: (loads[b], b))
+        assignment[orig_idx] = bin_id
+        loads[bin_id] += seq_len
+    return assignment
+
+
+def _plan_whole_record_chunks_from_fasta(
+    fasta_path,
+    *,
+    max_chunks,
+    min_bases,
+    tmp_dir,
+    prefix,
+    max_file_bytes=None,
+    min_mean_bp=0,
+):
+    """Stream-split a query FASTA into K disjoint whole-record chunk FASTAs.
+
+    Never slices a record. Validates FASTA headers and duplicate IDs across the whole
+    pool. Each chunk preserves strictly ascending original record ordinals.
+    """
+    if max_chunks < 2:
+        return None
+    src = Path(fasta_path)
+    size = src.stat().st_size
+    if size == 0 or size < min_bases:
+        return None
+    if max_file_bytes is not None and size > max_file_bytes:
+        return None
+
+    names = []
+    lengths = []
+    seen = set()
+    total_bases = 0
+    with src.open("rb") as stream:
+        line = stream.readline()
+        while line:
+            if not line.startswith(b">"):
+                raise ValueError("Invalid bridge FASTA header")
+            name = line[1:].split()[0].decode()
+            if name in seen:
+                raise ValueError("Duplicate bridge molecule ID: " + name)
+            seen.add(name)
+            seq_len = 0
+            line = stream.readline()
+            while line and not line.startswith(b">"):
+                seq_len += len(line.strip())
+                line = stream.readline()
+            names.append(name)
+            lengths.append(seq_len)
+            total_bases += seq_len
+
+    n_records = len(names)
+    if n_records < 2 or total_bases < min_bases:
+        return None
+    if min_mean_bp > 0 and (total_bases / n_records) < min_mean_bp:
+        return None
+
+    k = min(int(max_chunks), n_records)
+    assignment = _assign_lpt_bins(lengths, k)
+    chunk_paths = [Path(tmp_dir) / f"{prefix}_c{i}.fa" for i in range(k)]
+    handles = [p.open("wb") for p in chunk_paths]
+    needs_nl = [False] * k
+    try:
+        rec_idx = -1
+        cur_bin = -1
+        with src.open("rb") as stream:
+            for line in stream:
+                if line.startswith(b">"):
+                    rec_idx += 1
+                    cur_bin = assignment[rec_idx]
+                    if needs_nl[cur_bin]:
+                        handles[cur_bin].write(b"\n")
+                handles[cur_bin].write(line)
+                needs_nl[cur_bin] = not line.endswith(b"\n")
+    finally:
+        for fh in handles:
+            fh.close()
+    return dict(
+        chunk_paths=chunk_paths,
+        name_to_ordinal={name: i for i, name in enumerate(names)},
+        validated_unique=True,
+    )
+
+
+def _plan_whole_record_chunks_from_records(records_dict, *, max_chunks, min_bases, tmp_dir, prefix):
+    """Split an in-memory ordered dict {name: (seq, orig_offset)} into K whole-record chunk FASTAs."""
+    if max_chunks < 2 or len(records_dict) < 2:
+        return None
+    names = list(records_dict.keys())
+    lengths = [len(records_dict[n][0]) for n in names]
+    total_bases = sum(lengths)
+    if total_bases < min_bases:
+        return None
+
+    k = min(int(max_chunks), len(names))
+    assignment = _assign_lpt_bins(lengths, k)
+    chunk_paths = [Path(tmp_dir) / f"{prefix}_c{i}.fa" for i in range(k)]
+    handles = [p.open("w") for p in chunk_paths]
+    try:
+        for orig_idx, name in enumerate(names):
+            seq, _offset = records_dict[name]
+            handles[assignment[orig_idx]].write(f">{name}\n{seq}\n")
+    finally:
+        for fh in handles:
+            fh.close()
+    return dict(
+        chunk_paths=chunk_paths,
+        name_to_ordinal={name: i for i, name in enumerate(names)},
+        validated_unique=True,
+    )
+
+
+def _merge_chunk_pafs(chunk_pafs, out_paf, name_to_ordinal):
+    """K-way streaming merge of chunk PAFs into exact original query ordinal and intra-query order."""
+    handles = []
+    try:
+        heap = []
+        prev_ord = [-1] * len(chunk_pafs)
+        line_seq = [0] * len(chunk_pafs)
+        for ci, paf in enumerate(chunk_pafs):
+            fh = Path(paf).open("rb")
+            handles.append(fh)
+            line = fh.readline()
+            if line:
+                qname = line.split(b"\t", 1)[0].decode()
+                if qname not in name_to_ordinal:
+                    raise RuntimeError("Unknown query name in chunk PAF: " + qname)
+                ordinal = name_to_ordinal[qname]
+                prev_ord[ci] = ordinal
+                heapq.heappush(heap, (ordinal, 0, ci, line))
+        with Path(out_paf).open("wb") as out:
+            while heap:
+                ordinal, _seq_no, ci, line = heapq.heappop(heap)
+                out.write(line)
+                nxt = handles[ci].readline()
+                if nxt:
+                    qname = nxt.split(b"\t", 1)[0].decode()
+                    if qname not in name_to_ordinal:
+                        raise RuntimeError("Unknown query name in chunk PAF: " + qname)
+                    nxt_ord = name_to_ordinal[qname]
+                    if nxt_ord < prev_ord[ci]:
+                        raise RuntimeError(
+                            "Non-monotonic chunk PAF query order; single-part target invariant violated"
+                        )
+                    prev_ord[ci] = nxt_ord
+                    line_seq[ci] += 1
+                    heapq.heappush(heap, (nxt_ord, line_seq[ci], ci, nxt))
+    finally:
+        for fh in handles:
+            fh.close()
 
 
 def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.80):
@@ -569,7 +1088,20 @@ def _replacement_candidates(fields, names, seq, platform, edge, budget, source, 
                 pending[gap][plan["sha256"]] = plan
 
 
-def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, alternatives=None):
+def scan(
+    pool,
+    wings,
+    platform,
+    edge,
+    budget,
+    threads,
+    work,
+    *,
+    baseline=None,
+    alternatives=None,
+    parallel=True,
+    paf_out=None,
+):
     """Side-independent two-pass mapping + HOR-faithful & negative-gap overlap resolution."""
     found = defaultdict(list)
     seen = set()
@@ -581,6 +1113,7 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
             seen.add(name)
         return found
     preset = {"external": "asm20", "ont": "map-ont", "hifi": "map-hifi"}[platform]
+    thread_budget = max(1, int(threads))
     with TemporaryDirectory(dir=work) as tmp:
         tmp_dir = Path(tmp)
         targets = {"L": tmp_dir / "wings_L.fa", "R": tmp_dir / "wings_R.fa"}
@@ -589,24 +1122,89 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
             for side, seq in zip("LR", pair):
                 key = f"w{i}{side}"
                 names[key] = (gap, side, seq)
+        side_target_bases = {"L": 0, "R": 0}
         for side in ("L", "R"):
             with targets[side].open("w") as out:
                 for key, (gap, s, seq) in names.items():
                     if s == side:
                         out.write(f">{key}\n{seq}\n")
+                        side_target_bases[side] += len(seq)
+        single_part_ok = max(side_target_bases.values()) <= SINGLE_PART_TARGET_MAX_BASES
 
         # Pass 1: map L and R wing sets independently so overlapping/paralogous flanks
         # of the SAME gap never compete against each other and zero out MAPQ.
+        pass1_chunks = None
+        if parallel and single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS:
+            max_p1_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // 2))
+            if platform == "external":
+                pass1_chunks = _plan_whole_record_chunks_from_fasta(
+                    pool,
+                    max_chunks=max_p1_chunks,
+                    min_bases=QUERY_CHUNK_MIN_BASES,
+                    tmp_dir=tmp_dir,
+                    prefix="p1q",
+                )
+            else:
+                pass1_chunks = _plan_whole_record_chunks_from_fasta(
+                    pool,
+                    max_chunks=max_p1_chunks,
+                    min_bases=QUERY_CHUNK_MIN_BASES,
+                    tmp_dir=tmp_dir,
+                    prefix="p1q",
+                    max_file_bytes=QUERY_CHUNK_MAX_READ_POOL_BYTES,
+                    min_mean_bp=QUERY_CHUNK_READ_MIN_MEAN_BP,
+                )
+
+        p1_jobs = []
+        p1_chunk_pafs = {"L": [], "R": []}
+        for side in ("L", "R"):
+            if pass1_chunks is not None:
+                for ci, cpath in enumerate(pass1_chunks["chunk_paths"]):
+                    cpaf = tmp_dir / f"screen_{side}_c{ci}.paf"
+                    p1_chunk_pafs[side].append(cpaf)
+                    p1_jobs.append(
+                        (
+                            f"directbridge.{platform}.pass1.{side}.c{ci}",
+                            targets[side],
+                            cpath,
+                            cpaf,
+                            preset,
+                            ("--secondary=no",),
+                        )
+                    )
+            else:
+                screen_paf = tmp_dir / f"screen_{side}.paf"
+                p1_jobs.append(
+                    (
+                        f"directbridge.{platform}.pass1.{side}",
+                        targets[side],
+                        pool,
+                        screen_paf,
+                        preset,
+                        ("--secondary=no",),
+                    )
+                )
+        _run_minimap2_wave(
+            p1_jobs,
+            thread_budget,
+            parallel=parallel,
+            is_chunked=pass1_chunks is not None,
+        )
+        if pass1_chunks is not None:
+            for side in ("L", "R"):
+                _merge_chunk_pafs(
+                    p1_chunk_pafs[side],
+                    tmp_dir / f"screen_{side}.paf",
+                    pass1_chunks["name_to_ordinal"],
+                )
+
+        # Reduce Pass 1 in exact original L then R order.
         side_seen = defaultdict(lambda: defaultdict(dict))
         one_side_strong = set()
         for side in ("L", "R"):
             screen_paf = tmp_dir / f"screen_{side}.paf"
-            with screen_paf.open("w") as out:
-                subprocess.run(
-                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-t", str(threads), str(targets[side]), str(pool)],
-                    stdout=out,
-                    check=True,
-                )
+            if paf_out is not None:
+                paf_out[screen_paf.name] = screen_paf.read_bytes()
             with screen_paf.open() as stream:
                 for line in stream:
                     f = line.rstrip().split("\t")
@@ -642,13 +1240,15 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
         } | one_side_strong
         if not dual_ids:
             # Still validate no duplicate IDs in pool for external/read integrity.
-            for name, _seq, _offset in located_fasta(pool):
-                if name in seen:
-                    raise ValueError("Duplicate bridge molecule ID: " + name)
-                seen.add(name)
+            if not (pass1_chunks and pass1_chunks.get("validated_unique")):
+                for name, _seq, _offset in located_fasta(pool):
+                    if name in seen:
+                        raise ValueError("Duplicate bridge molecule ID: " + name)
+                    seen.add(name)
             return found
 
-        # Stream pool once: validate IDs, cache candidate records, and write exact-CIGAR subset.
+        # Stream pool once: validate IDs, cache candidate records with exact original byte offsets,
+        # and write exact-CIGAR subset.
         dual_records = {}
         subset = tmp_dir / "dual.fa"
         with subset.open("w") as out:
@@ -664,16 +1264,71 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
         # For ONT, run both map-ont and asm20 so divergent satellite chaining in map-ont
         # never suppresses a high-identity (>=95%) HOR-specific haplotype anchor.
         presets_pass2 = [preset, "asm20"] if platform == "ont" else [preset]
+        pass2_chunks = None
+        if parallel and single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS and len(dual_records) >= 2:
+            base_jobs = len(presets_pass2) * 2
+            max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs // 2)))
+            pass2_chunks = _plan_whole_record_chunks_from_records(
+                dual_records,
+                max_chunks=max_p2_chunks,
+                min_bases=QUERY_CHUNK_MIN_BASES,
+                tmp_dir=tmp_dir,
+                prefix="p2q",
+            )
+
+        p2_jobs = []
+        p2_chunk_pafs = {}
+        for p2 in presets_pass2:
+            for side in ("L", "R"):
+                if pass2_chunks is not None:
+                    p2_chunk_pafs[(p2, side)] = []
+                    for ci, cpath in enumerate(pass2_chunks["chunk_paths"]):
+                        cpaf = tmp_dir / f"align_{p2}_{side}_c{ci}.paf"
+                        p2_chunk_pafs[(p2, side)].append(cpaf)
+                        p2_jobs.append(
+                            (
+                                f"directbridge.{platform}.pass2.{p2}.{side}.c{ci}",
+                                targets[side],
+                                cpath,
+                                cpaf,
+                                p2,
+                                ("--secondary=no", "-c", "--eqx"),
+                            )
+                        )
+                else:
+                    paf = tmp_dir / f"align_{p2}_{side}.paf"
+                    p2_jobs.append(
+                        (
+                            f"directbridge.{platform}.pass2.{p2}.{side}",
+                            targets[side],
+                            subset,
+                            paf,
+                            p2,
+                            ("--secondary=no", "-c", "--eqx"),
+                        )
+                    )
+        _run_minimap2_wave(
+            p2_jobs,
+            thread_budget,
+            parallel=parallel,
+            is_chunked=pass2_chunks is not None,
+        )
+        if pass2_chunks is not None:
+            for p2 in presets_pass2:
+                for side in ("L", "R"):
+                    _merge_chunk_pafs(
+                        p2_chunk_pafs[(p2, side)],
+                        tmp_dir / f"align_{p2}_{side}.paf",
+                        pass2_chunks["name_to_ordinal"],
+                    )
+
+        # Reduce Pass 2 in exact original preset then L/R then PAF line order.
         hits = defaultdict(list)
         for p2 in presets_pass2:
             for side in ("L", "R"):
                 paf = tmp_dir / f"align_{p2}_{side}.paf"
-                with paf.open("w") as out:
-                    subprocess.run(
-                        ["minimap2", "-x", p2, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-c", "--eqx", "-t", str(threads), str(targets[side]), str(subset)],
-                        stdout=out,
-                        check=True,
-                    )
+                if paf_out is not None:
+                    paf_out[paf.name] = paf.read_bytes()
                 with paf.open() as stream:
                     for line in stream:
                         f = line.rstrip().split("\t")
@@ -751,6 +1406,8 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
                             hor_queries[missing_side].add(name)
 
         hor_window_bp = edge + 10000
+        hor_entries = []
+        hor_jobs = []
         for missing_side, qnames in hor_queries.items():
             if not qnames:
                 continue
@@ -770,12 +1427,21 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
                 for qn in sorted(qnames):
                     out.write(f">{qn}\n{dual_records[qn][0]}\n")
             hor_paf = tmp_dir / f"align_10k_{missing_side}.paf"
-            with hor_paf.open("w") as out:
-                subprocess.run(
-                    ["minimap2", "-x", "asm20", "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-c", "--eqx", "-t", str(threads), str(hor_target), str(hor_sub)],
-                    stdout=out,
-                    check=True,
+            hor_entries.append((missing_side, qnames, hor_meta, side_idx, hor_paf))
+            hor_jobs.append(
+                (
+                    f"directbridge.{platform}.pass2b.10k.{missing_side}",
+                    hor_target,
+                    hor_sub,
+                    hor_paf,
+                    "asm20",
+                    ("--secondary=no", "-c", "--eqx"),
                 )
+            )
+        _run_minimap2_wave(hor_jobs, thread_budget, parallel=parallel)
+        for missing_side, qnames, hor_meta, side_idx, hor_paf in hor_entries:
+            if paf_out is not None:
+                paf_out[hor_paf.name] = hor_paf.read_bytes()
             with hor_paf.open() as stream:
                 for line in stream:
                     f = line.rstrip().split("\t")
@@ -1175,7 +1841,79 @@ def _record_lines(stream):
         yield line
 
 
-def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None):
+def scan_libraries(
+    pools,
+    wings,
+    edge,
+    budget,
+    threads,
+    work,
+    *,
+    baseline=None,
+    alternatives=None,
+    parallel=True,
+):
+    """Scan ordered read libraries (e.g., HiFi and ONT), concurrently when budget allows.
+
+    Each library scans into private found/alternatives dicts and merges in exact `pools` order.
+    """
+    found = defaultdict(list)
+    if not pools or not wings:
+        return found
+    total_threads = max(1, int(threads))
+    if len(pools) == 1 or not parallel or total_threads <= 1:
+        for platform, pool in pools:
+            kwargs = {"baseline": baseline, "alternatives": alternatives}
+            if not parallel:
+                kwargs["parallel"] = False
+            res = scan(pool, wings, platform, edge, budget, total_threads, work, **kwargs)
+            for g, rows in res.items():
+                found[g].extend(rows)
+        return found
+
+    shares = _split_threads(total_threads, len(pools))
+    if len(pools) == 2 and pools[0][0] == "hifi" and pools[1][0] == "ont":
+        shares = sorted(shares)
+    per_lib_results = [None] * len(pools)
+    per_lib_alts = [({} if alternatives is not None else None) for _ in pools]
+
+    def run_one(idx):
+        platform, pool = pools[idx]
+        return scan(
+            pool,
+            wings,
+            platform,
+            edge,
+            budget,
+            shares[idx],
+            work,
+            baseline=baseline,
+            alternatives=per_lib_alts[idx],
+        )
+
+    with ThreadPoolExecutor(max_workers=len(pools)) as executor:
+        futures = [executor.submit(run_one, i) for i in range(len(pools))]
+        first_err = None
+        for i, fut in enumerate(futures):
+            try:
+                per_lib_results[i] = fut.result()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    for i in range(len(pools)):
+        res = per_lib_results[i] or {}
+        for g, rows in res.items():
+            found[g].extend(rows)
+        if alternatives is not None and per_lib_alts[i]:
+            for g, plans in per_lib_alts[i].items():
+                alternatives.setdefault(g, []).extend(plans)
+    return found
+
+
+def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, parallel=True):
     from ExtensionFamilies import atomic_json
 
     wings = {
@@ -1187,8 +1925,11 @@ def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None):
         for j in jobs
     }
     alternatives={}
+    scan_kwargs = {"baseline": baseline, "alternatives": alternatives}
+    if not parallel:
+        scan_kwargs["parallel"] = False
     found = (
-        scan(pool, wings, "external", edge, budget, threads, directory, baseline=baseline,alternatives=alternatives) if wings else {}
+        scan(pool, wings, "external", edge, budget, threads, directory, **scan_kwargs) if wings else {}
     )
     winners = external_winners(found)
     for j in jobs:
@@ -1304,22 +2045,11 @@ def polish(seed, group, local, threads, work, rejected=()):
                 out.write(f">m{i}\n{s}\n")
         # Pass 1: fast screen without base-level CIGAR DP to pick unique polishing reads.
         screen = d / "screen.paf"
-        with screen.open("w") as out:
-            subprocess.run(
-                [
-                    "minimap2",
-                    "-x",
-                    "map-ont",
-                    "-U",
-                    WING_MINIMIZER_BOUNDS,
-                    "-t",
-                    str(threads),
-                    str(ref),
-                    str(q),
-                ],
-                stdout=out,
-                check=True,
-            )
+        _run_minimap2_wave(
+            [("directbridge.polish.screen", ref, q, screen, "map-ont", ())],
+            threads,
+            parallel=False,
+        )
         pre = defaultdict(list)
         for line in screen.read_text().splitlines():
             f = line.split("\t")
@@ -1340,24 +2070,11 @@ def polish(seed, group, local, threads, work, rejected=()):
         with q_sub.open("w") as out:
             for i in chosen:
                 out.write(f">m{i}\n{queries[i]}\n")
-        with paf.open("w") as out:
-            subprocess.run(
-                [
-                    "minimap2",
-                    "-x",
-                    "map-ont",
-                    "-U",
-                    WING_MINIMIZER_BOUNDS,
-                    "-c",
-                    "--eqx",
-                    "-t",
-                    str(threads),
-                    str(ref),
-                    str(q_sub),
-                ],
-                stdout=out,
-                check=True,
-            )
+        _run_minimap2_wave(
+            [("directbridge.polish.align", ref, q_sub, paf, "map-ont", ("-c", "--eqx"))],
+            threads,
+            parallel=False,
+        )
         aligned = defaultdict(list)
         for line in paf.read_text().splitlines():
             f = line.split("\t")
@@ -1509,7 +2226,7 @@ def _seek_record(pool_path, offset, expected_id, expected_sha=None):
     return seq
 
 
-def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work):
+def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work, *, parallel=True):
     """Recruit up to 60 unique MAPQ>=20 polishing read pointers per gap in one batched pass."""
     result = defaultdict(list)
     active = {g: seq for g, seq in drafts.items() if seq and _top_kmer_fraction(seq) < REPEAT_TOP_KMER_FRAC}
@@ -1524,15 +2241,24 @@ def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work
                 key = f"b{i}"
                 names[key] = (g, len(seq))
                 out.write(f">{key}\n{seq}\n")
-        for platform, pool in pools:
+        paf_by_idx = []
+        wave_jobs = []
+        for idx, (platform, pool) in enumerate(pools):
             preset = "map-hifi" if platform == "hifi" else "map-ont"
-            paf = tmp_dir / f"polish_{platform}.paf"
-            with paf.open("w") as out:
-                subprocess.run(
-                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-t", str(threads), str(ref), str(pool)],
-                    stdout=out,
-                    check=True,
+            paf = tmp_dir / f"polish_{idx}_{platform}.paf"
+            paf_by_idx.append((platform, pool, paf))
+            wave_jobs.append(
+                (
+                    f"directbridge.polish_recruit.{platform}",
+                    ref,
+                    pool,
+                    paf,
+                    preset,
+                    ("--secondary=no",),
                 )
+            )
+        _run_minimap2_wave(wave_jobs, threads, parallel=parallel)
+        for platform, pool, paf in paf_by_idx:
             by_read = defaultdict(list)
             with paf.open() as stream:
                 for line in stream:
@@ -1579,7 +2305,18 @@ def _resolve_read_pool(base, directory, platform):
     return (Path(directory) / "processed_reads" / f"{platform}_reads.fa").resolve()
 
 
-def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip_gaps=(), baseline=None):
+def batch_read_plan(
+    jobs,
+    preproc_dir,
+    edge,
+    budget,
+    threads,
+    directory,
+    *,
+    skip_gaps=(),
+    baseline=None,
+    parallel=True,
+):
     """Scan prepared HiFi/ONT libraries once across all gaps and seal compact per-job plans."""
     from ExtensionFamilies import atomic_json
 
@@ -1605,10 +2342,17 @@ def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip
     found = defaultdict(list)
     alternatives={}
     if target_wings:
-        for platform, pool in pools:
-            res = scan(pool, target_wings, platform, edge, budget, threads, directory, baseline=baseline,alternatives=alternatives)
-            for g, rows in res.items():
-                found[g].extend(rows)
+        found = scan_libraries(
+            pools,
+            target_wings,
+            edge,
+            budget,
+            threads,
+            directory,
+            baseline=baseline,
+            alternatives=alternatives,
+            parallel=parallel,
+        )
 
     # Nominate draft bridges to recruit library-wide polishing reads in one batched pass.
     drafts = {}
@@ -1623,7 +2367,10 @@ def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip
         choice = choose_reads([dict(r) for r in rows])
         if choice and choice[0]["length"] > 0:
             drafts[g] = choice[0]["seq"]
-    polish_ptrs = _recruit_polishing_pointers(pools, drafts, exclude_ids, threads, directory)
+    recruit_kwargs = {} if parallel else {"parallel": False}
+    polish_ptrs = _recruit_polishing_pointers(
+        pools, drafts, exclude_ids, threads, directory, **recruit_kwargs
+    )
     locus_cache = _batch_locus_census(jobs, found, all_wings, dict(pools), baseline)
     pool_meta = {p: {"size": path.stat().st_size} for p, path in pools}
     for j in jobs:
@@ -1994,6 +2741,7 @@ def read_bridge(search, base, wings):
         if local:
             # Scan attempt-selected reads not already reconstructed from read_bridge_plan.
             planned_keys = {(r["platform"], r["id"]) for r in plan_rows}
+            local_pools = []
             for platform in ("hifi", "ont"):
                 path = Path(tmp) / (platform + ".fa")
                 with path.open("w") as out:
@@ -2001,15 +2749,18 @@ def read_bridge(search, base, wings):
                         if p == platform and (p, k) not in planned_keys:
                             out.write(f">{k}\n{s}\n")
                 if path.stat().st_size:
-                    rows += scan(
-                        path,
-                        {"gap": wings},
-                        platform,
-                        int(base.edge),
-                        budget,
-                        base.thread,
-                        tmp, baseline=baseline, alternatives=alternatives,
-                    ).get("gap", [])
+                    local_pools.append((platform, path))
+            if local_pools:
+                rows += scan_libraries(
+                    local_pools,
+                    {"gap": wings},
+                    int(base.edge),
+                    budget,
+                    base.thread,
+                    tmp,
+                    baseline=baseline,
+                    alternatives=alternatives,
+                ).get("gap", [])
         # The selected-read pool above is temporary. Seal the offset and path
         # of the retained evidence record, not an offset into a deleted subset.
         from TandemTail import seal
@@ -2032,13 +2783,22 @@ def read_bridge(search, base, wings):
                 wpath = reads_info.get("working_" + platform)
                 if wpath and Path(wpath).is_file() and Path(wpath).stat().st_size > 0:
                     direct_pools.append((platform, Path(wpath).resolve()))
-            for platform, wpath in direct_pools:
-                found_direct = scan(
-                    wpath, {"gap": wings}, platform, int(base.edge), budget, base.thread, tmp, baseline=baseline, alternatives=alternatives
+            if direct_pools:
+                pool_map = dict(direct_pools)
+                found_direct = scan_libraries(
+                    direct_pools,
+                    {"gap": wings},
+                    int(base.edge),
+                    budget,
+                    base.thread,
+                    tmp,
+                    baseline=baseline,
+                    alternatives=alternatives,
                 ).get("gap", [])
                 for cand in found_direct:
+                    wpath = pool_map[cand["platform"]]
                     full_seq = _seek_record(wpath, cand["record_offset"], cand["id"], cand["molecule_sha256"])
-                    local.setdefault((platform, cand["id"]), full_seq)
+                    local.setdefault((cand["platform"], cand["id"]), full_seq)
                 rows.extend(found_direct)
             if rows and direct_pools:
                 preview = choose_reads([dict(r) for r in rows])
