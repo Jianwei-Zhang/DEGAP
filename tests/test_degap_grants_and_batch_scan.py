@@ -1029,6 +1029,47 @@ class InterruptionTests(unittest.TestCase):
     def test_dead_wave_follower(self): self.wave('killed')
     def test_withdrawn_wave_follower(self): self.wave('withdrawn')
 
+    def test_collect_waves_closes_pin_before_rmtree_and_tolerates_enotempty(self):
+        import errno
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / 'queue'
+            wave = queue / 'wave-abc123'
+            wave.mkdir(parents=True)
+            pin = wave / 'member.pin'
+            pin.write_text('')
+            (queue / 'open').write_text(wave.name)
+            real_rmtree = shutil.rmtree
+            seen = []
+
+            def nfs_strict_rmtree(path, *args, **kwargs):
+                # Emulate NFS silly-rename failure if caller still holds a lock on member.pin.
+                with pin.open('a') as probe:
+                    try:
+                        import fcntl
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(probe, fcntl.LOCK_UN)
+                    except BlockingIOError as exc:
+                        raise OSError(errno.ENOTEMPTY, 'Directory not empty', str(path)) from exc
+                seen.append(Path(path))
+                return real_rmtree(path, *args, **kwargs)
+
+            with patch.object(tools.shutil, 'rmtree', side_effect=nfs_strict_rmtree):
+                tools._collect_waves(queue)
+            self.assertEqual(seen, [wave])
+            self.assertFalse(wave.exists())
+            self.assertFalse((queue / 'open').exists())
+
+            # Also verify a transient ENOTEMPTY from another process does not raise out of GC.
+            wave2 = queue / 'wave-busy99'
+            wave2.mkdir(parents=True)
+            (wave2 / 'm.pin').write_text('')
+            with patch.object(
+                tools.shutil, 'rmtree',
+                side_effect=OSError(errno.ENOTEMPTY, 'Directory not empty', str(wave2)),
+            ):
+                tools._collect_waves(queue)
+            self.assertTrue(wave2.exists())
+
     def test_bounded_wave_fanout_and_spool(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);part=root/'part';part.write_text('>r\nACGT\n');p=root/'p';p.write_bytes(b'ACGT\n')

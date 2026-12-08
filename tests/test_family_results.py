@@ -399,6 +399,30 @@ class SlippageTests(unittest.TestCase):
         for alt in first[2]:
             self.assertEqual(alt['molecule_ids'], ['orig-'+k for k in alt['molecules']])
 
+    def test_original_id_dedup_resolves_parent_map_from_subtracted_fasta(self):
+        conv_dir = self.root / 'converted' / 'abc123'
+        sub_dir = conv_dir / 'subtracted' / 'def456'
+        sub_dir.mkdir(parents=True)
+        parent_fa = conv_dir / 'reads_abc123.fa'
+        parent_fa.write_text('>r1\nACGT\n')
+        sub_fa = sub_dir / 'filtered_ont.fa'
+        sub_fa.write_text('>r1\nACGT\n')
+        (sub_dir / 'read-subtraction.json').write_text(
+            json.dumps({'parent_fasta': {'path': str(parent_fa)}})
+        )
+        rows = dm_rows() + [row('duplicate', 633)]
+        with gzip.open(conv_dir / 'read_ids.tsv.gz', 'wt') as f:
+            f.write('converted_id\toriginal_id\n')
+            for r in rows:
+                orig = r['id'] if r['id'] != 'duplicate' else rows[0]['id']
+                f.write(f"{r['id']}\torig-{orig} description\n")
+        prepared = self.root / 'processed_reads'
+        prepared.mkdir()
+        (prepared / 'ont_reads.fa').symlink_to(sub_fa)
+        (prepared / 'manifest.json').write_text(json.dumps({'normalized_ids': {'ont': 'o'}}))
+        unique = db.original_molecules(rows, self.base)
+        self.assertEqual(len(unique), 28)
+
     def test_resealed_contradictory_diagnostic_fails_load(self):
         from copy import deepcopy
         from ExtensionFamilies import fingerprint
