@@ -213,3 +213,285 @@ class AdaptiveTests(unittest.TestCase):
         ):
             with self.assertRaises(ReadStoreIntegrityError):
                 FindExtensionReads(f.roundInput, [], [])
+
+    def test_single_process_minimap2_drops_unmapped_and_stages_cleanly(self):
+        from FamilyTools import _stage_bam_command
+
+        f = self.finder
+        f.strict_tools = True
+        seed = self.root / "seed.fa"
+        seed.write_text(">seed\n" + "ACGT" * 50 + "\n")
+        f.roundInput.inputSeq = str(seed)
+        f.roundInput.elongation.base.data_type = "hifi"
+        bam = self.root / "hifi.potential.bam"
+        for threads, expected_sam_t in [(1, 1), ("16", 4), (32, 4)]:
+            f.roundInput.elongation.base.thread = threads
+            captured = {}
+
+            def fake_mapped_bam(cmd, aln, inputs):
+                captured["cmd"] = cmd
+                captured["aln"] = aln
+                captured["inputs"] = inputs
+                return 0
+
+            with patch("FindExtensionReads.mapped_bam", side_effect=fake_mapped_bam):
+                f._single_process_minimap2(str(self.full), str(bam), str(self.root / "ext.fa"))
+            cmd = captured["cmd"]
+            self.assertIn("--sam-hit-only", cmd)
+            self.assertIn(f"samtools view -F 4 -@ {expected_sam_t} -bS >", cmd)
+            staged = _stage_bam_command(cmd, bam, self.root / "pending.bam")
+            self.assertIn("pending.bam", staged)
+            self.assertNotIn(str(bam), staged)
+
+    def test_samfilter_and_extension_finder_fastpath_exact_parity_and_zero_seek(self):
+        from Bio.Seq import Seq
+        from Bio.SeqRecord import SeqRecord
+        from ReadStore import FaiReadStore, ReadStoreIntegrityError
+
+        class FakeRecord:
+            def __init__(
+                self,
+                qname,
+                seq,
+                *,
+                qas,
+                qae,
+                rs,
+                re_pos,
+                cigartuples,
+                is_reverse=False,
+                is_unmapped=False,
+                mq=60,
+                nm=0,
+            ):
+                self.query_name = qname
+                self.query_sequence = seq
+                self.query_length = 0 if seq is None else len(seq)
+                self.query_alignment_start = qas
+                self.query_alignment_end = qae
+                self.query_alignment_length = qae - qas
+                self.query_alignment_sequence = None if seq is None else seq[qas:qae]
+                self.reference_start = rs
+                self.reference_end = re_pos
+                self.cigartuples = cigartuples
+                self.is_reverse = is_reverse
+                self.is_unmapped = is_unmapped
+                self.mapping_quality = mq
+                self.tags = [("NM", nm)]
+
+            def get_tag(self, key):
+                for k, v in self.tags:
+                    if k == key:
+                        return v
+                raise KeyError(key)
+
+        class FakeAlignmentFile:
+            def __init__(self, records=None, sink=None):
+                self._records = list(records or [])
+                self._sink = sink if sink is not None else []
+
+            def __iter__(self):
+                return iter(self._records)
+
+            def write(self, rec):
+                self._sink.append(rec)
+
+            def close(self):
+                pass
+
+        # Build a tiny real FaiReadStore with 5 reads (forward, reverse, hard-clipped, rejected, used).
+        seed_seq = "A" * 1000
+        reads_fa = self.root / "reads_fast.fa"
+        seqs = {
+            "pass_left_fwd": "C" * 500 + "G" * 300,      # qlen=800; align [0,500) on seed [500,1000) -> qd=0, rd=0, ext=300
+            "pass_left_rev": "T" * 300 + "G" * 500,      # revcomp = C*500 + A*300; align [0,500) on seed [500,1000) -> ext=300
+            "pass_hardclip": "A" * 400 + "C" * 300 + "T" * 100,  # hard-clipped BAM record -> must fall back
+            "reject_short":  "A" * 500 + "G" * 5,        # ext=5 < 10 -> rejected without touching disk!
+            "reject_edge":   "T" * 200 + "A" * 400 + "G" * 200,  # qd=200 > 50 -> rejected without touching disk!
+            "used_read":     "C" * 500 + "G" * 300,      # already in usedReads -> rejected without touching disk!
+        }
+        reads_fa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+        ont_seed_fa = self.root / "ont_seed.fa"
+        ont_seed_fa.write_text(f">ont_seed\n{seed_seq}\n")
+
+        # 1. Verify samFilter preserves order, deduplicates O(1), and drops unmapped/low-MQ/short/high-NM.
+        sf_records = [
+            FakeRecord("u1", "A" * 600, qas=0, qae=600, rs=0, re_pos=600, cigartuples=[(0, 600)], is_unmapped=True),
+            FakeRecord("lowmq", "A" * 600, qas=0, qae=600, rs=0, re_pos=600, cigartuples=[(0, 600)], mq=5),
+            FakeRecord("r_a", "A" * 600, qas=0, qae=600, rs=0, re_pos=600, cigartuples=[(0, 600)], mq=30, nm=10),
+            FakeRecord("r_b", "A" * 600, qas=0, qae=600, rs=0, re_pos=600, cigartuples=[(0, 600)], mq=30, nm=70),  # NM/L > 0.1
+            FakeRecord("r_a", "A" * 600, qas=0, qae=600, rs=0, re_pos=600, cigartuples=[(0, 600)], mq=40, nm=0),
+            FakeRecord("r_c", "A" * 550, qas=0, qae=550, rs=0, re_pos=550, cigartuples=[(0, 550)], mq=20, nm=5),
+        ]
+        sf_written = []
+
+        def fake_af_sf(path, mode="rb", **kw):
+            return FakeAlignmentFile(sf_records) if "r" in mode else FakeAlignmentFile(sink=sf_written)
+
+        f = self.finder
+        f.selectMappingQuality = 10
+        f.selectAlignmentLength = 500
+        f.selectNMAlignmentLengthratio = 0.1
+        with patch("FindExtensionReads.AlignmentFile", side_effect=fake_af_sf):
+            ids = f.samFilter("in.bam", "out.bam", file_prefix="hifi")
+        self.assertEqual(ids, ["r_a", "r_c"])
+        self.assertEqual([r.query_name for r in sf_written], ["r_a", "r_a", "r_c"])
+
+        # 2. Verify extensionFinder parity (left + right, ONT seed caching, zero disk reads for rejects).
+        hardclip_seq = seqs["pass_hardclip"][300:]  # 300H removed from BAM SEQ
+        ext_records = [
+            FakeRecord("pass_left_fwd", seqs["pass_left_fwd"], qas=0, qae=500, rs=500, re_pos=1000, cigartuples=[(0, 500), (4, 300)]),
+            FakeRecord("pass_left_rev", str(Seq(seqs["pass_left_rev"]).reverse_complement()), qas=0, qae=500, rs=500, re_pos=1000, cigartuples=[(0, 500), (4, 300)], is_reverse=True),
+            FakeRecord("pass_hardclip", hardclip_seq, qas=0, qae=400, rs=600, re_pos=1000, cigartuples=[(5, 300), (0, 400), (4, 100)]),
+            FakeRecord("reject_short", seqs["reject_short"], qas=0, qae=500, rs=500, re_pos=1000, cigartuples=[(0, 500), (4, 5)]),
+            FakeRecord("reject_edge", seqs["reject_edge"], qas=200, qae=600, rs=600, re_pos=1000, cigartuples=[(4, 200), (0, 400), (4, 200)]),
+            FakeRecord("used_read", seqs["used_read"], qas=0, qae=500, rs=500, re_pos=1000, cigartuples=[(0, 500), (4, 300)]),
+            FakeRecord("pass_left_fwd", seqs["pass_left_fwd"], qas=0, qae=500, rs=500, re_pos=1000, cigartuples=[(0, 500), (4, 300)]),
+        ]
+
+        import types
+
+        fake_pysam = types.ModuleType("pysam")
+        with FaiReadStore(reads_fa, directory=self.root) as store:
+            plain_dict = {k: SeqRecord(Seq(v), id=k, name=k, description=k) for k, v in seqs.items()}
+            for flag in ("left", "right"):
+                f.roundInput.inputSeedSequence = SeqRecord(Seq(seed_seq), id="seed")
+                f.roundInput.ontInputSeq = str(ont_seed_fa)
+                f.roundInput.elongation.base.flag = flag
+                f.roundInput.elongation.base.readsDict = store
+                f.roundInput.elongation.base.ont_readsDict = store
+                f.readsExtensionLength = 10
+                f.extensionReadsEdge = 50
+                f.usedReads = ["used_read"]
+                f.strict_tools = True
+                if hasattr(f, "_ont_seed_cache"):
+                    delattr(f, "_ont_seed_cache")
+
+                fast_written = []
+                ref_written = []
+                fast_fa = self.root / f"fast_{flag}.fa"
+                ref_fa = self.root / f"ref_{flag}.fa"
+
+                fetched_keys = []
+                orig_getitem = FaiReadStore.__getitem__
+
+                def spy_getitem(store_self, key):
+                    fetched_keys.append(key)
+                    return orig_getitem(store_self, key)
+
+                def fake_af_fast(path, mode="rb", **kw):
+                    return FakeAlignmentFile(ext_records) if "r" in mode else FakeAlignmentFile(sink=fast_written)
+
+                def fake_af_ref(path, mode="rb", **kw):
+                    return FakeAlignmentFile(ext_records) if "r" in mode else FakeAlignmentFile(sink=ref_written)
+
+                fake_pysam.AlignmentFile = fake_af_fast
+                with (
+                    patch.dict(sys.modules, {"pysam": fake_pysam}),
+                    patch.object(FaiReadStore, "__getitem__", spy_getitem),
+                    patch("FindExtensionReads.SeqIO.parse", wraps=__import__("Bio").SeqIO.parse) as parse_spy,
+                ):
+                    fast_ids = f.extensionFinder("in.bam", "out.bam", str(fast_fa), file_prefix="ont")
+                # ONT seed FASTA must be parsed ONCE, not once per read!
+                self.assertEqual(parse_spy.call_count, 1)
+                # Rejected non-hard-clipped reads must NEVER trigger disk reads!
+                for rejected in ("reject_short", "reject_edge", "used_read"):
+                    self.assertNotIn(rejected, fetched_keys)
+
+                # Compare against plain-dict reference path (always uses calculateBoundDistance).
+                f.roundInput.elongation.base.ont_readsDict = plain_dict
+                fake_pysam.AlignmentFile = fake_af_ref
+                with patch.dict(sys.modules, {"pysam": fake_pysam}):
+                    ref_ids = f.extensionFinder("in.bam", "out.bam", str(ref_fa), file_prefix="ont")
+
+                self.assertEqual(fast_ids, ref_ids)
+                self.assertEqual(fast_fa.read_text(), ref_fa.read_text())
+                self.assertEqual([r.query_name for r in fast_written], [r.query_name for r in ref_written])
+
+            # 3. Mutated FASTA is caught by _check() even when all reads are rejected.
+            f.roundInput.elongation.base.flag = "left"
+            f.roundInput.elongation.base.readsDict = store
+            only_reject = [ext_records[3]]
+            fake_pysam.AlignmentFile = lambda path, mode="rb", **kw: (
+                FakeAlignmentFile(only_reject) if "r" in mode else FakeAlignmentFile()
+            )
+            reads_fa.write_text(reads_fa.read_text() + ">extra\nACGT\n")
+            with patch.dict(sys.modules, {"pysam": fake_pysam}):
+                with self.assertRaises(ReadStoreIntegrityError):
+                    f.extensionFinder("in.bam", "out.bam", str(self.root / "mut.fa"), file_prefix="hifi")
+
+    def test_real_pysam_bam_samfilter_and_extension_finder_parity(self):
+        import pysam
+        from Bio.Seq import Seq
+        from Bio.SeqRecord import SeqRecord
+        from ReadStore import FaiReadStore
+
+        seed_seq = "A" * 1000
+        reads_fa = self.root / "real_reads.fa"
+        seqs = {
+            "pass_fwd": "C" * 500 + "G" * 300,
+            "pass_rev": "T" * 300 + "G" * 500,
+            "reject_mid": "T" * 200 + "A" * 400 + "G" * 200,
+            "unmapped_r": "ACGT" * 150,
+        }
+        reads_fa.write_text("".join(f">{k}\n{v}\n" for k, v in seqs.items()))
+        in_bam = self.root / "real_in.bam"
+        filt_bam = self.root / "real_filt.bam"
+        header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "seed", "LN": 1000}]}
+
+        def make_rec(name, seq, flag, ref_start, cigar, mq=60, nm=2):
+            a = pysam.AlignedSegment()
+            a.query_name = name
+            a.query_sequence = seq
+            a.flag = flag
+            a.reference_id = -1 if (flag & 4) else 0
+            a.reference_start = -1 if (flag & 4) else ref_start
+            a.mapping_quality = 0 if (flag & 4) else mq
+            if not (flag & 4):
+                a.cigarstring = cigar
+                a.set_tag("NM", nm)
+            return a
+
+        with pysam.AlignmentFile(str(in_bam), "wb", header=header) as out:
+            out.write(make_rec("unmapped_r", seqs["unmapped_r"], 4, -1, ""))
+            out.write(make_rec("pass_fwd", seqs["pass_fwd"], 0, 500, "500M300S", mq=60, nm=5))
+            out.write(make_rec("pass_rev", str(Seq(seqs["pass_rev"]).reverse_complement()), 16, 500, "500M300S", mq=50, nm=3))
+            out.write(make_rec("reject_mid", seqs["reject_mid"], 0, 600, "200S400M200S", mq=60, nm=0))
+
+        f = self.finder
+        f.selectMappingQuality = 0
+        f.selectAlignmentLength = 400
+        f.selectNMAlignmentLengthratio = 0.1
+        sf_ids = f.samFilter(str(in_bam), str(filt_bam), file_prefix="hifi")
+        self.assertEqual(sf_ids, ["pass_fwd", "pass_rev", "reject_mid"])
+
+        f.roundInput.inputSeedSequence = SeqRecord(Seq(seed_seq), id="seed")
+        f.roundInput.elongation.base.flag = "left"
+        f.readsExtensionLength = 10
+        f.extensionReadsEdge = 50
+        f.usedReads = []
+        f.strict_tools = True
+
+        with FaiReadStore(reads_fa, directory=self.root) as store:
+            f.roundInput.elongation.base.readsDict = store
+            fetched = []
+            orig_getitem = FaiReadStore.__getitem__
+
+            def spy(s, k):
+                fetched.append(k)
+                return orig_getitem(s, k)
+
+            fast_fa = self.root / "real_fast.fa"
+            fast_bam = self.root / "real_fast.bam"
+            with patch.object(FaiReadStore, "__getitem__", spy):
+                fast_ids = f.extensionFinder(str(filt_bam), str(fast_bam), str(fast_fa), file_prefix="hifi")
+            self.assertEqual(fast_ids, ["pass_fwd", "pass_rev"])
+            self.assertEqual(fetched, ["pass_fwd", "pass_rev"])
+
+            plain = {k: SeqRecord(Seq(v), id=k, name=k, description=k) for k, v in seqs.items()}
+            f.roundInput.elongation.base.readsDict = plain
+            ref_fa = self.root / "real_ref.fa"
+            ref_bam = self.root / "real_ref.bam"
+            ref_ids = f.extensionFinder(str(filt_bam), str(ref_bam), str(ref_fa), file_prefix="hifi")
+            self.assertEqual(fast_ids, ref_ids)
+            self.assertEqual(fast_fa.read_text(), ref_fa.read_text())
