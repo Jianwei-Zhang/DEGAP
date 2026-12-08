@@ -460,6 +460,60 @@ class FastRefinePrefilterTests(unittest.TestCase):
                 for preset, extra in p2_probes:
                     self.assertEqual(extra, expected_by_preset[preset])
 
+    def test_terminal_n_runs_filtered_by_part2_and_skipped_by_direct_bridge(self):
+        from AutoGapfillerPart2 import GapDetector
+
+        rng = random.Random(20261209)
+        left_flank = _dna(rng, 4000)
+        right_flank = _dna(rng, 4000)
+        genome = self.root / "terminal_n.fa"
+        # Leading 100-N run (left_len=0), one valid internal 100-N gap, and trailing 100-N run (right_len=0)
+        genome.write_text(f">chrT\n{'N'*100}{left_flank}{'N'*100}{right_flank}{'N'*100}\n")
+
+        out_dir = self.root / "gap_det"
+        (out_dir / "01.reads_preprocessor").mkdir(parents=True)
+        (out_dir / "01.reads_preprocessor" / "preprocessing_config.json").write_text(
+            json.dumps({"hifi_stats": {"SeedLength": 1000}})
+        )
+        det = GapDetector(genome_file=str(genome), output_dir=str(out_dir))
+        det.detect()
+
+        self.assertEqual(len(det.filtered_gaps), 1)
+        only_gap = det.filtered_gaps[0]
+        self.assertEqual(only_gap["start"], 4101)
+        self.assertEqual(only_gap["end"], 4200)
+        self.assertGreater(only_gap["left_len"], 0)
+        self.assertGreater(only_gap["right_len"], 0)
+        self.assertEqual(len(list((out_dir / "02.gap_detection" / "gapData").glob("*.fasta"))), 2)
+
+        # Defensive check: DirectBridge.batch_plan & batch_read_plan skip a job missing seqleft.fasta
+        bad_dir = self.root / "job_no_left"
+        bad_dir.mkdir()
+        (bad_dir / "seqright.fasta").write_text(f">r\n{right_flank}\n")
+        good_dir = self.root / "job_good"
+        good_dir.mkdir()
+        (good_dir / "seqleft.fasta").write_text(f">l\n{left_flank}\n")
+        (good_dir / "seqright.fasta").write_text(f">r\n{right_flank}\n")
+        jobs = [
+            {"job_name": "chrT.0.bidirectional", "job_dir": str(bad_dir)},
+            {"job_name": "chrT.1.bidirectional", "job_dir": str(good_dir)},
+        ]
+        pool = self.root / "ext_pool.fa"
+        pool.write_text(f">c1\n{left_flank + _dna(rng, 100) + right_flank}\n")
+        preproc = self.root / "preproc"
+        (preproc / "processed_reads").mkdir(parents=True)
+        (preproc / "processed_reads" / "hifi_reads.fa").write_text(
+            f">r1\n{left_flank + _dna(rng, 100) + right_flank}\n"
+        )
+        closed = db.batch_plan(jobs, pool, 500, 20000, 2, self.root, parallel=False)
+        self.assertIn("chrT.1.bidirectional", closed)
+        self.assertFalse((bad_dir / "bridge-input.json").exists())
+        self.assertTrue((good_dir / "bridge-input.json").exists())
+
+        db.batch_read_plan(jobs, preproc, 500, 20000, 2, self.root, parallel=False)
+        self.assertFalse((bad_dir / "read-bridge-plan.json").exists())
+        self.assertTrue((good_dir / "read-bridge-plan.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
