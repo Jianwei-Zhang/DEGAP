@@ -575,6 +575,36 @@ class SingleRoundTests(unittest.TestCase):
         self.assertEqual(reads.extensionReadsNum, 0)
         self.assertEqual(reads.ont_extensionReadsNum, 2)
         self.assertEqual(reads.mixed_mode_status, "ont_only")
+        self.assertNotIn("_ont_seed_cache", vars(reads))
+
+    def test_single_round_serializes_mixed_ont_fallback_with_seqrecord_seed_cache(self):
+        from Bio.Seq import Seq
+        from Bio.SeqRecord import SeqRecord
+        from FamilyRound import _state
+
+        self.base.data_type = "mixed"
+        self.base.ont_reads = str(self.seed)
+        elongation = self.runner._elongation(self.family, self.attempt)
+        seed = SimpleNamespace(elongation=elongation)
+
+        def fake_ont(inst):
+            inst._ont_seed_cache = (("ont.fa", 123, 456), SeqRecord(Seq("ACGTACGT"), id="seed"))
+            inst.ont_extensionReadsNum = 3
+
+        with patch.object(FindExtensionReads, "minimap2", return_value=None), \
+             patch.object(FindExtensionReads, "processONTExtensionReads", autospec=True, side_effect=fake_ont):
+            reads = FindExtensionReads(seed, [], [], 5, 4, out=self.base.out)
+        self.assertNotIn("_ont_seed_cache", vars(reads))
+        state = _state(reads, ("roundInput",))
+        self.assertEqual(state["mixed_mode_status"], "ont_only")
+        self.assertEqual(state["ont_extensionReadsNum"], 3)
+
+        # Even if a caller populates a transient *_cache holding a SeqRecord,
+        # _state() must exclude it rather than raising TypeError.
+        reads._ont_seed_cache = (("ont.fa", 123, 456), SeqRecord(Seq("ACGTACGT"), id="seed"))
+        state2 = _state(reads, ("roundInput",))
+        self.assertNotIn("_ont_seed_cache", state2)
+        self.assertEqual(state2["mixed_mode_status"], "ont_only")
 
     def test_reads_constructor_handles_input_file_not_found_without_attribute_error(self):
         elongation = self.runner._elongation(self.family, self.attempt)
