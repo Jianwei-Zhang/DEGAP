@@ -495,3 +495,50 @@ class AdaptiveTests(unittest.TestCase):
             ref_ids = f.extensionFinder(str(filt_bam), str(ref_bam), str(ref_fa), file_prefix="hifi")
             self.assertEqual(fast_ids, ref_ids)
             self.assertEqual(fast_fa.read_text(), ref_fa.read_text())
+
+    def test_mixed_mode_lazy_ont_kmer_skips_ont_when_hifi_succeeds_and_runs_on_fallback(self):
+        f = self.finder
+        seed = self.root / "hifi_seed.fa"
+        seed.write_text(">seed\n" + "ACGT" * 200 + "\n")
+        f.roundInput.hifiInputSeq = str(seed)
+        f.roundInput.inputSeq = str(seed)
+        f.roundInput.elongation.base.data_type = "mixed"
+        self.candidate.write_text(">c0\nACGT\n>c1\nACGT\n>c2\nACGT\n")
+
+        # Case 1: mixed mode with hifi kmer=False, ont kmer=True -> minimap2 MUST NOT call kmerfilter at all!
+        f.roundInput.elongation.base.kmer_filter = {"hifi": False, "ont": True}
+        with (
+            patch.object(f, "kmerfilter", side_effect=AssertionError("eager ONT scan!")) as kf,
+            patch.object(f, "_get_reads_path", return_value=str(self.full)),
+            patch.object(f, "_single_process_minimap2", return_value="mapped"),
+        ):
+            self.assertEqual(f.minimap2(), "mapped")
+            self.assertEqual(kf.call_count, 0)
+
+        # Case 2: mixed mode with hifi=True, ont=True -> minimap2 filters ONLY ('hifi',) and leaves _ont_screen_result unset.
+        if hasattr(f, "_ont_screen_result"):
+            delattr(f, "_ont_screen_result")
+        f.roundInput.elongation.base.kmer_filter = {"hifi": True, "ont": True}
+        with (
+            patch.object(f, "kmerfilter_simplified_parallel", return_value=(str(self.candidate), None, {})) as ksp,
+            patch.object(f, "_get_reads_path", return_value=str(self.full)),
+            patch.object(f, "_single_process_minimap2", return_value="mapped"),
+        ):
+            self.assertEqual(f.minimap2(), "mapped")
+            ksp.assert_called_once()
+            self.assertEqual(ksp.call_args.kwargs.get("platforms"), ("hifi",))
+            self.assertFalse(hasattr(f, "_ont_screen_result"))
+
+        # Case 3: HiFi returned 0 reads -> processONTExtensionReads lazily runs kmerfilter(..., platforms=('ont',)) ONCE.
+        with (
+            patch.object(f, "kmerfilter", return_value=str(self.candidate)) as kf,
+            patch.object(f, "_get_reads_path", return_value=str(self.full)),
+            patch.object(f, "_single_process_minimap2", return_value="ont_mapped") as mapper,
+            patch.object(f, "samFilter", return_value=[]),
+        ):
+            f.processONTExtensionReads()
+            kf.assert_called_once_with(
+                str(seed), kmer_size=f.kmer_size, kmer_num=f.kmer_num, platforms=("ont",)
+            )
+            self.assertEqual(mapper.call_args.args[0], str(self.candidate))
+            self.assertEqual(mapper.call_args.kwargs["platform"], "ont")

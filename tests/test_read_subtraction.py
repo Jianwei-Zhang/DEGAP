@@ -710,3 +710,159 @@ class SubtractionTests(unittest.TestCase):
         self.assertIn(31, parallel)
         self.assertNotIn(5, parallel)
         self.assertNotIn(44, parallel)
+
+    def test_minimap_filter_and_mid_occ_bounds_passthrough_and_validation(self):
+        dest_ont = self.root / "ont_f"
+        with self.mapper(1):
+            sub.run(self.parent, self.baseline, "ont", dest_ont, mode="shadow", minimap_filter="0.005")
+        rec_ont = json.loads((dest_ont / "read-subtraction.json").read_text())
+        argv_ont = rec_ont["minimap2"]["argv"]
+        self.assertEqual(argv_ont[argv_ont.index("-f") + 1], "0.005")
+        self.assertEqual(argv_ont[argv_ont.index("-U") + 1], "50,500")
+        self.assertEqual(rec_ont["options"]["minimap_filter"], "0.005")
+        self.assertEqual(rec_ont["options"]["mid_occ_bounds"], [50, 500])
+
+        dest_hifi = self.root / "hifi_f"
+        with self.mapper(1):
+            sub.run(self.parent, self.baseline, "hifi", dest_hifi, mode="shadow", minimap_filter="0.005")
+        rec_hifi = json.loads((dest_hifi / "read-subtraction.json").read_text())
+        argv_hifi = rec_hifi["minimap2"]["argv"]
+        self.assertEqual(argv_hifi[argv_hifi.index("-f") + 1], "0.005")
+        self.assertNotIn("-U", argv_hifi)
+        self.assertNotIn("mid_occ_bounds", rec_hifi["options"])
+
+        dest_custom = self.root / "ont_custom"
+        with self.mapper(1):
+            sub.run(
+                self.parent,
+                self.baseline,
+                "ont",
+                dest_custom,
+                mode="shadow",
+                minimap_filter="0.005",
+                min_mid_occ=80,
+                max_mid_occ=600,
+                score_ratio=0.70,
+            )
+        rec_custom = json.loads((dest_custom / "read-subtraction.json").read_text())
+        argv_custom = rec_custom["minimap2"]["argv"]
+        self.assertEqual(argv_custom[argv_custom.index("-U") + 1], "80,600")
+        self.assertEqual(rec_custom["thresholds"]["score_ratio"], 0.70)
+        self.assertEqual(rec_custom["options"]["score_ratio"], 0.70)
+        with self.assertRaises(ValueError):
+            sub.run(self.parent, self.baseline, "ont", dest_custom, mode="shadow", minimap_filter="0.005")
+
+        for bad in ("-0.005", "--foo", "0", "nan", "abc"):
+            with self.assertRaises(ValueError):
+                sub.run(self.parent, self.baseline, "ont", self.root / "bad_f", mode="shadow", minimap_filter=bad)
+        with self.assertRaises(ValueError):
+            sub.run(
+                self.parent,
+                self.baseline,
+                "ont",
+                self.root / "bad_u",
+                mode="shadow",
+                min_mid_occ=600,
+                max_mid_occ=50,
+            )
+
+    def test_terminal_safe_predicate_and_inline_fai_parity(self):
+        from FamilyTools import content_hash
+
+        reads_fa = self.root / "ts_reads.fa"
+        seqs = {
+            "interior_clean": "C" * 10000,
+            "clipped_high_mq": "C" * 10000,
+            "clipped_low_mq": "C" * 10000,
+            "sec_near_end": "C" * 10000,
+            "prim_near_end": "C" * 10000,
+            "unmapped_r": "A" * 5000,
+            "chain_comp": "C" * 10000,
+        }
+        # Mix wrapped and single-line records to exercise both fast and wrapped write paths.
+        with reads_fa.open("w") as out:
+            for k, v in seqs.items():
+                if k == "clipped_high_mq":
+                    out.write(f">{k} wrapped desc\n" + "\n".join(v[i : i + 100] for i in range(0, len(v), 100)) + "\n")
+                else:
+                    out.write(f">{k} desc\n{v}\n")
+
+        paf_file = self.root / "ts.paf"
+        paf_file.write_text(
+            "".join(
+                [
+                    # 1. Clean interior -> subtracted & NOT terminal_safe
+                    "interior_clean\t10000\t0\t10000\t+\tchr\t800000\t400000\t410000\t9990\t10000\t60\ttp:A:P\ts1:i:1000\ts2:i:0\tdv:f:0.001\n",
+                    # 2. Clipped interior, MAPQ=60, no competition -> retained in filtered, NOT terminal_safe
+                    "clipped_high_mq\t10000\t1500\t10000\t+\tchr\t800000\t400000\t408500\t8490\t8500\t60\ttp:A:P\ts1:i:1000\ts2:i:0\tdv:f:0.001\n",
+                    # 3. Clipped interior AND MAPQ=0 -> MUST BE terminal_safe (tests _FLAG_LOW_MAPQ_OR_CHAIN)
+                    "clipped_low_mq\t10000\t1500\t10000\t+\tchr\t800000\t400000\t408500\t8490\t8500\t0\ttp:A:P\ts1:i:1000\ts2:i:0\tdv:f:0.001\n",
+                    # 4. Clean interior primary + low-score secondary within 200kb of end -> MUST BE terminal_safe
+                    "sec_near_end\t10000\t0\t10000\t+\tchr\t800000\t400000\t410000\t9990\t10000\t60\ttp:A:P\ts1:i:1000\ts2:i:0\tdv:f:0.001\n",
+                    "sec_near_end\t10000\t0\t10000\t+\tchr\t800000\t40000\t50000\t9000\t10000\t0\ttp:A:S\ts1:i:200\n",
+                    # 5. Primary within 200kb of end -> MUST BE terminal_safe
+                    "prim_near_end\t10000\t0\t10000\t+\tchr\t800000\t50000\t60000\t9990\t10000\t60\ttp:A:P\ts1:i:1000\ts2:i:0\tdv:f:0.001\n",
+                    # 6. Chain competition interior -> MUST BE terminal_safe
+                    "chain_comp\t10000\t0\t10000\t+\tchr\t800000\t400000\t410000\t9990\t10000\t60\ttp:A:P\ts1:i:1000\ts2:i:850\tdv:f:0.001\n",
+                ]
+            )
+        )
+        dest = self.root / "ts_out"
+        with self.mapper(1, paf_path=paf_file):
+            out = Path(sub.run(reads_fa, self.baseline, "ont", dest, mode="auto"))
+        receipt = json.loads((dest / "read-subtraction.json").read_text())
+        ts_ids = set(gzip.open(dest / "terminal_safe_ids.txt.gz", "rt").read().splitlines())
+        self.assertEqual(
+            ts_ids,
+            {"clipped_low_mq", "sec_near_end", "prim_near_end", "unmapped_r", "chain_comp"},
+        )
+        self.assertNotIn("interior_clean", ts_ids)
+        self.assertNotIn("clipped_high_mq", ts_ids)
+        self.assertEqual(receipt["terminal_safe"]["reads"], 5)
+        self.assertEqual(receipt["terminal_safe"]["distance_bp"], sub.TERMINAL_SAFE_DIST)
+        # Verify inline-written .fai and streaming SHA-256 match fresh FaiReadStore & content_hash byte-for-byte.
+        inline_fai = (dest / "filtered_ont.fa.fai").read_bytes()
+        rebuilt_dir = self.root / "rebuilt_fai"
+        rebuilt_dir.mkdir()
+        copied = rebuilt_dir / "filtered_ont.fa"
+        shutil.copy2(out, copied)
+        with FaiReadStore(copied, directory=rebuilt_dir):
+            pass
+        self.assertEqual(inline_fai, (rebuilt_dir / "filtered_ont.fa.fai").read_bytes())
+        self.assertEqual(receipt["output_fasta"]["sha256"], content_hash(out))
+        self.assertEqual(receipt["output_fai"]["sha256"], content_hash(dest / "filtered_ont.fa.fai"))
+        # Tampering terminal_safe_ids.txt.gz must fail closed in verify().
+        (dest / "terminal_safe_ids.txt.gz").write_bytes(gzip.compress(b"tampered\n"))
+        with self.assertRaises(ValueError):
+            sub.verify(receipt, platform="ont", parent=reads_fa, baseline=self.baseline)
+
+    def test_iter_record_lengths_single_check_and_preverified_digests(self):
+        from FamilyTools import content_hash
+
+        with FaiReadStore(self.parent, directory=self.root) as store:
+            with patch.object(store, "_check", wraps=store._check) as spy:
+                pairs = list(store.iter_record_lengths())
+                self.assertEqual(spy.call_count, 1)
+                self.assertEqual(pairs, [("keep-z", 3), ("inside", 10000), ("keep-a", 2)])
+
+        p_sha = content_hash(self.parent)
+        b_sha = content_hash(self.baseline)
+        dest_fast = self.root / "fast_pre"
+        dest_strict = self.root / "strict_pre"
+        with self.mapper(1):
+            sub.run(
+                self.parent,
+                self.baseline,
+                "hifi",
+                dest_fast,
+                mode="auto",
+                strict=False,
+                parent_sha256=p_sha,
+                baseline_sha256=b_sha,
+            )
+            sub.run(self.parent, self.baseline, "hifi", dest_strict, mode="auto", strict=True)
+        r_fast = json.loads((dest_fast / "read-subtraction.json").read_text())
+        r_strict = json.loads((dest_strict / "read-subtraction.json").read_text())
+        self.assertEqual(r_fast["output_fasta"]["sha256"], r_strict["output_fasta"]["sha256"])
+        self.assertEqual(r_fast["parent_fasta"]["sha256"], r_strict["parent_fasta"]["sha256"])
+        self.assertEqual(r_fast["baseline_fasta"]["sha256"], r_strict["baseline_fasta"]["sha256"])
