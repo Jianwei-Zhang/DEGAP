@@ -235,7 +235,7 @@ class NativeReadTests(unittest.TestCase):
             genome, out = root / 'genome.fa', root / 'out'
             genome.write_text('>chr\n' + 'A' * 100 + '\n')
             argv = ['DEGAP.py', '--mode', 'telseeker', '-o', str(out), '--genome', str(genome),
-                    '--motif', 'TTTAGGG', '-e', 'chr.R', '--remove', '3']
+                    '--motif', 'TTTAGGG', '-e', 'chr.R', '--remove', '3', '--read-subtraction', 'off']
             inputs = {k: external(root/k, k) for k in kinds}
             for kind, (raw, fasta, parts, manifest) in inputs.items():
                 if kind == 'ont':

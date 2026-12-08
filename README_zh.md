@@ -42,9 +42,9 @@ micromamba env update -f environment.yml --prune
 
 | 模式 | 命令入口 | 用途 | 核心输入 |
 | --- | --- | --- | --- |
-| **GapFiller** | `python bin/DEGAP.py --mode gapfiller` | 基于双向延伸家族填补已知左右两侧序列（flank）之间的单个缺口 | `--seqleft`、`--seqright`、`--hifi`/`--ont`、`-o/--out` |
-| **CtgLinker** | `python bin/DEGAP.py --mode ctglinker` | 使用主家族及正向/反向候选家族，从 contig 边缘连接 contig 并填补缺口 | `--ctgseq`、`--hifi`/`--ont`、`-o/--out` |
-| **TelSeeker** | `python bin/DEGAP.py --mode telseeker` | 将指定的染色体末端（`<chr>.L` / `<chr>.R`）向端粒 reads 进行单端延伸 | `--genome`、`-m/--motif`、`-e/--target_ends`、`--hifi`/`--ont`、`-o/--out` |
+| **GapFiller** | `python bin/DEGAP.py --mode gapfiller` | 基于双向延伸家族填补已知左右两侧序列（flank）之间的单个缺口 | `--seqleft`、`--seqright`、`--hifi`/`--ont`、`-o/--out`（可选 `-g/--genome`） |
+| **CtgLinker** | `python bin/DEGAP.py --mode ctglinker` | 使用主家族及正向/反向候选家族，从 contig 边缘连接 contig 并填补缺口 | `--ctgseq`、`--hifi`/`--ont`、`-o/--out`（可选 `-g/--genome`） |
+| **TelSeeker** | `python bin/DEGAP.py --mode telseeker` | 将指定的染色体末端（`<chr>.L` / `<chr>.R`）向端粒 reads 进行单端延伸 | `-g/--genome`、`-m/--motif`、`-e/--target_ends`、`--hifi`/`--ont`、`-o/--out` |
 | **TelSeeker Ctg** | `python bin/DEGAP.py --mode telseeker_ctg` | 对一个或多个单条记录的 contig 末端（`L` 或 `R`）进行单端延伸，并共享 reads 与端粒缓存 | `--ctg <fasta> <L\|R>`、`-m/--motif`、`--hifi`/`--ont`、`-o/--out` |
 | **AutoGapfiller** | `python bin/AutoGapfiller.py` | 自动检测基因组中的 N 缺口，并为每个缺口运行一个双向缺口填补任务 | `--genome`、`--hifi`/`--ont`、`-o/--output`（可选 `--setup_only`） |
 
@@ -54,7 +54,7 @@ micromamba env update -f environment.yml --prune
 
 DEGAP 2.0 在**所有模式**（`GapFiller`、`AutoGapfiller`、`CtgLinker`、`TelSeeker`、`TelSeeker Ctg`）中均**默认开启**候选读段 k-mer 预筛，可通过 `--no-kmer-filter` 关闭。在 `GapFiller` 和 `AutoGapfiller` 中，每个 gap 的左右两侧延伸共享默认上限：总计最多 10 次延伸尝试（正常失败的尝试也计入次数），以及 500,000 bp 的累计延伸长度预算；最后一次完成的尝试可能会超出该长度预算，且该预算并非输入 gap 大小的截断阈值。可通过 `--MaximumExtensionRound` 和 `--MaximumExtensionLength` 自定义这两项限制，二者均支持传入 `unlimited` 以取消对应限制。
 
-单缺口和全基因组两种入口均可传 `--bridge-contigs donors.fa`（单缺口模式还可附加 `--tandem-baseline genome.fa` 以启用全基因组唯一路标核验，`AutoGapfiller` 自动传入 `--genome`）。流程先检查原翼共线重叠与未用 contig 的精确双翼桥接，均未闭合再进入左右双向读段延伸；若末端 1–500 bp 串联/微卫星尾导致延伸受阻，动态回退会最多内退 20 kb 进入 ≥3 kb 非串联核心序列重搜，并默认严格保护原侧翼零改写。若双向延伸未产出有效 contig，已筛长读段也可经 `DirectBridge` 双翼直桥（单分子要求双侧各 ≥3 kb、MAPQ ≥30；多分子要求双侧各 ≥2 kb、MAPQ ≥20）。来源、方向、切点、支持、置信等级、备选以及需修剪原侧翼的 `diagnostic_only` `tandem_replacement` 方案均封存于 `family-result.json`（可通过 `python bin/evaluate_tandem_plan.py --isolated-evaluation` 独立复核导出），`--remove 1` 后仍保留。闭合不等于已证明重复区的生物学拷贝数。
+单缺口和全基因组两种入口均可传 `--bridge-contigs donors.fa`（单缺口 `gapfiller` 模式推荐可选传入 `-g/--genome genome.fa` 以加速并提升缺口填补效果，同时自动提供全基因组唯一路标基线，`AutoGapfiller` 自动传入 `--genome`）。流程先检查原翼共线重叠与未用 contig 的精确双翼桥接，均未闭合再进入左右双向读段延伸；若末端 1–500 bp 串联/微卫星尾导致延伸受阻，动态回退会最多内退 20 kb 进入 ≥3 kb 非串联核心序列重搜，并默认严格保护原侧翼零改写。若双向延伸未产出有效 contig，已筛长读段也可经 `DirectBridge` 双翼直桥（单分子要求双侧各 ≥3 kb、MAPQ ≥30；多分子要求双侧各 ≥2 kb、MAPQ ≥20）。来源、方向、切点、支持、置信等级、备选以及需修剪原侧翼的 `diagnostic_only` `tandem_replacement` 方案均封存于 `family-result.json`（可通过 `python bin/evaluate_tandem_plan.py --isolated-evaluation` 独立复核导出），`--remove 1` 后仍保留。闭合不等于已证明重复区的生物学拷贝数。
 
 填补已知左右两侧序列（flank）之间的单个缺口（`gapfiller`）：
 
@@ -62,12 +62,15 @@ DEGAP 2.0 在**所有模式**（`GapFiller`、`AutoGapfiller`、`CtgLinker`、`T
 python bin/DEGAP.py --mode gapfiller \
     --seqleft ./left_flank.fa \
     --seqright ./right_flank.fa \
+    -g ./genome.fa \
     --hifi ./hifi_reads.fq.gz \
     --ont ./ont_reads.fq.gz \
     --out ./gap_out \
     --MaximumExtensionRound 25 \
     -t 20
 ```
+
+（`gapfiller` 模式下 `-g/--genome` 为可选参数，传入完整草图基因组 FASTA 可自动加速并提升填补效果。）
 
 任务完成后：
 
