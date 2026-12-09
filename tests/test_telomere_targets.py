@@ -126,10 +126,11 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(item.manifest['builder'],'sequential-postings-then-covering-index')
 
 
-TOOLS=all(shutil.which(t) for t in ('nucmer','delta-filter','show-coords'))
+TOOLS=bool(shutil.which('minimap2'))
+MUMMER_TOOLS=all(shutil.which(t) for t in ('nucmer','delta-filter','show-coords'))
 
 
-@unittest.skipUnless(TOOLS,'MUMmer is required for real batched telomere fixtures')
+@unittest.skipUnless(TOOLS,'minimap2 is required for real batched telomere fixtures')
 class BatchSearchTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
@@ -153,14 +154,20 @@ class BatchSearchTests(unittest.TestCase):
                  ('y-support',self.chrom[-11000:]+self.tail)]
         item=self.targets(records)
         real=subprocess.run
-        with patch('FamilyOverlap.subprocess.run',wraps=real) as calls:
+        with patch('TelomereTargets.subprocess.run',wraps=real) as calls:
             root,result=item.search(self.query,'R')
-        self.assertEqual(len(calls.call_args_list),3)
+        self.assertEqual(len(calls.call_args_list),1)
+        self.assertIn('minimap2', Path(calls.call_args_list[0].args[0][0]).name)
         self.assertEqual(result['read_id'],'z-best')
         self.assertEqual(str(SeqIO.read(result['linker_file'],'fasta').seq),self.chrom+self.tail)
         self.assertEqual(result['support_count_lower_bound'],2)
         d=json.loads((root/'connection-diagnostics.json').read_text())
         self.assertEqual(d['refined_records'],3)
+        self.assertEqual(d['aligner'],'minimap2')
+        self.assertIn('minimap2', d['aligner_tools'])
+        self.assertNotIn('nucmer', d['aligner_tools'])
+        self.assertTrue((root/'batch-000001'/'minimap2.json').is_file())
+        self.assertFalse((root/'batch-000001'/'nucmer.json').exists())
         self.assertIsNone(d['candidate_cap'])
         other=self.targets(list(reversed(records)),name='reordered')
         _,again=other.search(self.query,'R')
@@ -429,7 +436,7 @@ class TerminalSpeedTests(unittest.TestCase):
             finally: index.close()
 
 
-@unittest.skipUnless(all(shutil.which(x) for x in ('nucmer','delta-filter','show-coords')), 'native MUMmer required')
+@unittest.skipUnless(TOOLS, 'native minimap2 required')
 class NativeSpeedTests(unittest.TestCase):
     def test_both_windows_match_full_native_winner_support_coordinates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,7 +473,7 @@ class NativeSpeedTests(unittest.TestCase):
                 d,_=t.search(source,'R'); receipt=json.loads((d/'search.json').read_text())
                 shutil.rmtree(d);third=threading.Event();stage=t.aligner._stage;order=[];eligible=T._eligible
                 def delayed(directory,name,*args,**kw):
-                    if directory.name=='batch-000001' and name=='nucmer': self.assertTrue(third.wait(20))
+                    if directory.name=='batch-000001' and name in ('minimap2','nucmer'): self.assertTrue(third.wait(20))
                     result=stage(directory,name,*args,**kw)
                     if directory.name=='batch-000003' and name=='coords': third.set()
                     return result
@@ -579,7 +586,7 @@ class InwardTandemTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(
-        all(shutil.which(t) for t in ("nucmer", "delta-filter", "show-coords")), "MUMmer required"
+        bool(shutil.which("minimap2")), "minimap2 required"
     )
     def test_inward_batch_lift_and_isolated_threshold(self):
         from TelomereTargets import TelomereTargets
@@ -620,3 +627,255 @@ class InwardTandemTests(unittest.TestCase):
                             Path(result["linker_file"]).read_text().splitlines()[1], core + payload
                         )
                     else:self.assertIsNone(result)
+
+
+def _mutate_seq(seq, *, sub_rate=0.0, indel_rate=0.0, seed=1):
+    rng = random.Random(seed)
+    out = []
+    for base in seq:
+        r = rng.random()
+        if r < indel_rate / 2:
+            continue
+        elif r < indel_rate:
+            out.append(rng.choice('ACGT'))
+            out.append(base)
+        elif r < indel_rate + sub_rate:
+            out.append(rng.choice([b for b in 'ACGT' if b != base]))
+        else:
+            out.append(base)
+    return ''.join(out)
+
+
+class Minimap2TelomereTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_preset_and_aligner_resolution(self):
+        import os
+        self.assertEqual(T.select_minimap2_preset('hifi'), 'map-hifi')
+        self.assertEqual(T.select_minimap2_preset('ont'), 'map-ont')
+        self.assertEqual(T.select_minimap2_preset('mixed'), 'map-ont')
+        self.assertEqual(T.select_minimap2_preset('contig'), 'asm5')
+        self.assertEqual(T.select_minimap2_preset(None), 'map-ont')
+        self.assertEqual(T.select_minimap2_preset('ont', preset='asm20'), 'asm20')
+        with self.assertRaises(ValueError):
+            T.select_minimap2_preset('unknown_platform')
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(T.TEL_ALIGNER_ENV, None)
+            self.assertEqual(T.resolve_tel_aligner(), 'minimap2')
+        with patch.dict(os.environ, {T.TEL_ALIGNER_ENV: 'nucmer'}):
+            self.assertEqual(T.resolve_tel_aligner(), 'nucmer')
+        with patch.dict(os.environ, {T.TEL_ALIGNER_ENV: 'bogus'}):
+            with self.assertRaisesRegex(ValueError, 'Unsupported telomere aligner'):
+                T.resolve_tel_aligner()
+
+    def test_paf_to_coords_forward_reverse_lifting_and_validation(self):
+        paf = self.root / 'sample.paf'
+        coords = self.root / 'sample.coords'
+        paf.write_text(
+            'tel_000000000001\t12000\t100\t11100\t+\tchromosome\t20000\t500\t11500\t10890\t11000\t60\n'
+            'tel_000000000002\t12000\t200\t11200\t-\tchromosome\t20000\t1000\t12000\t10500\t11000\t60\n'
+        )
+        T.paf_to_coords(paf, coords, offset=30000, window_len=20000, full_ref_len=50000)
+        rows = [line.split('\t') for line in coords.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        # Forward strand lifted by offset=30000, 1-based inclusive
+        self.assertEqual(rows[0][:6], ['30501', '41500', '101', '11100', '11000', '11000'])
+        self.assertEqual(rows[0][6:9], ['99.00', '50000', '12000'])
+        self.assertEqual(rows[0][11:13], ['chromosome', 'tel_000000000001'])
+        # Reverse strand preserves show-coords s2 > e2 convention
+        self.assertEqual(rows[1][:6], ['31001', '42000', '11200', '201', '11000', '11000'])
+        self.assertEqual(rows[1][6:9], ['95.45', '50000', '12000'])
+        self.assertEqual(rows[1][11:13], ['chromosome', 'tel_000000000002'])
+        # Reject window length mismatch
+        with self.assertRaisesRegex(ValueError, 'window PAF target length'):
+            T.paf_to_coords(paf, coords, offset=30000, window_len=19999, full_ref_len=50000)
+        # Reject malformed PAF line
+        bad = self.root / 'bad.paf'
+        bad.write_text('too\tfew\tcols\n')
+        with self.assertRaisesRegex(ValueError, 'Malformed PAF'):
+            T.paf_to_coords(bad, coords)
+
+    @unittest.skipUnless(TOOLS, 'minimap2 required')
+    def test_hifi_and_ont_real_minimap2_both_ends_and_window_lifting(self):
+        ref = dna(60000, 311)
+        ref_fa = write_fasta(self.root / 'chr.fa', [('chr', ref)])
+        for read_type, expected_preset, sub_rate, indel_rate in (
+            ('hifi', 'map-hifi', 0.002, 0.002),
+            ('ont', 'map-ont', 0.04, 0.03),
+        ):
+            for end in ('L', 'R'):
+                with self.subTest(read_type=read_type, end=end):
+                    tag = f'{read_type}-{end}'
+                    tail = ('CCCTAAA' * 60 + dna(400, 41)) if end == 'L' else (dna(400, 42) + 'TTTAGGG' * 60)
+                    anchor = ref[:12500] if end == 'L' else ref[-12500:]
+                    # Keep 400 bp at the splice boundary exact so junction projection & unique anchors are clean,
+                    # and introduce realistic HiFi/ONT noise across the body of the overlap.
+                    if end == 'L':
+                        r1_body = anchor[:400] + _mutate_seq(anchor[400:], sub_rate=sub_rate, indel_rate=indel_rate, seed=11)
+                        r2_body = anchor[:400] + _mutate_seq(anchor[400:-500], sub_rate=sub_rate, indel_rate=indel_rate, seed=12)
+                        reads = [('r1', tail + r1_body), ('r2', tail + r2_body)]
+                    else:
+                        r1_body = _mutate_seq(anchor[:-400], sub_rate=sub_rate, indel_rate=indel_rate, seed=13) + anchor[-400:]
+                        r2_body = _mutate_seq(anchor[500:-400], sub_rate=sub_rate, indel_rate=indel_rate, seed=14) + anchor[-400:]
+                        reads = [('r1', r1_body + tail), ('r2', r2_body + tail)]
+                    pool = write_fasta(self.root / f'{tag}.fa', reads)
+                    t = T.TelomereTargets(pool, self.root / 'idx', self.root / f'win-{tag}', read_type=read_type)
+                    self.addCleanup(t.close)
+                    root, hit = t.search(ref_fa, end)
+                    self.assertIsNotNone(hit, f'Expected connection for {tag}')
+                    self.assertEqual(hit['diagnostics']['aligner'], 'minimap2')
+                    self.assertEqual(hit['diagnostics']['aligner_preset'], expected_preset)
+                    self.assertEqual(hit['diagnostics']['read_type'], read_type)
+                    self.assertGreaterEqual(hit['diagnostics']['cropped_records'], 2)
+                    receipt = json.loads((root / 'batch-000001' / 'minimap2.json').read_text())
+                    self.assertEqual(receipt['contract']['aligner'], 'minimap2')
+                    self.assertEqual(receipt['contract']['preset'], expected_preset)
+                    self.assertIn('-x', receipt['command'])
+                    self.assertEqual(receipt['command'][receipt['command'].index('-x') + 1], expected_preset)
+                    self.assertTrue(receipt['contract']['tools']['minimap2']['version'])
+                    linked = str(SeqIO.read(hit['linker_file'], 'fasta').seq)
+                    expected_linked = (tail + ref) if end == 'L' else (ref + tail)
+                    self.assertEqual(linked, expected_linked)
+                    # Compare against unwindowed full-reference run
+                    t_full = T.TelomereTargets(pool, self.root / 'idx', self.root / f'full-{tag}', read_type=read_type)
+                    self.addCleanup(t_full.close)
+                    with patch.object(T, 'terminal_window', side_effect=lambda n, *a: (0, n)):
+                        _, hit_full = t_full.search(ref_fa, end)
+                    self.assertIsNotNone(hit_full)
+                    self.assertEqual(hit['read_id'], hit_full['read_id'])
+                    self.assertEqual(hit['alignment'], hit_full['alignment'])
+
+    @unittest.skipUnless(TOOLS, 'minimap2 required')
+    def test_reverse_complement_reads_rejected_as_inverted_and_secondary_duplication_retained(self):
+        # 1. Reverse-complement reads alone must produce s2 > e2 and reject as inverted_alignment
+        ref = dna(22000, 501)
+        ref_fa = write_fasta(self.root / 'rc_ref.fa', [('chr', ref)])
+        tail = dna(400, 502) + 'TTTAGGG' * 60
+        fwd = ref[-12000:] + tail
+        rev = fwd.translate(T._RC)[::-1]
+        # Seed index requires forward k-mers to trigger alignment; include a tiny forward decoy + main inverted block
+        pool = write_fasta(self.root / 'rc_pool.fa', [('inv1', rev + ref[:100]), ('inv2', rev + ref[:100])])
+        t = T.TelomereTargets(pool, self.root / 'idx', self.root / 'rc-align', read_type='hifi')
+        self.addCleanup(t.close)
+        root, hit = t.search(ref_fa, 'R')
+        self.assertIsNone(hit)
+        diag = json.loads((root / 'connection-diagnostics.json').read_text())
+        self.assertGreaterEqual(diag['rejection_counts'].get('inverted_alignment', 0), 2)
+
+        # 2. Subtelomeric segmental duplication: internal copy matches slightly better (primary),
+        #    terminal copy (secondary) must NOT be dropped when aligning against full reference.
+        dup2 = dna(12000, 610)
+        dup2_term = _mutate_seq(dup2[:-800], sub_rate=0.003, seed=611) + dup2[-800:]
+        ref_dup2 = dna(6000, 612) + dup2 + dna(10000, 613) + dup2_term
+        dup2_fa = write_fasta(self.root / 'dup2_ref.fa', [('chr', ref_dup2)])
+        pool_dup = write_fasta(self.root / 'dup_pool.fa', [('d1', dup2 + tail)])
+        t_dup = T.TelomereTargets(pool_dup, self.root / 'idx', self.root / 'dup-align', read_type='hifi', motif='TTTAGGG')
+        self.addCleanup(t_dup.close)
+        root_dup, _ = t_dup.search(dup2_fa, 'R')
+        coords_lines = (root_dup / 'batch-000001' / 'alignment.coords').read_text().splitlines()
+        self.assertGreaterEqual(len(coords_lines), 2, 'Secondary terminal alignment must be retained')
+
+    @unittest.skipUnless(TOOLS, 'minimap2 required')
+    def test_workspace_read_type_auto_detection_selects_expected_preset(self):
+        ref = dna(16000, 701)
+        tail = dna(400, 702) + 'TTTAGGG' * 60
+        for label, stat_files, expected_rt, expected_preset in (
+            ('hifi-only', ('HiFi.reads.stat',), 'hifi', 'map-hifi'),
+            ('ont-only', ('ONT.reads.stat',), 'ont', 'map-ont'),
+            ('mixed', ('HiFi.reads.stat', 'ONT.reads.stat'), 'mixed', 'map-ont'),
+        ):
+            with self.subTest(label=label):
+                work = self.root / label / 'chr.R'
+                work.mkdir(parents=True)
+                for sf in stat_files:
+                    (work / sf).write_text('SeedLength 10000\nMaxLength 20000\n')
+                seed = write_fasta(work / 'seed.fa', [('chr', ref)])
+                pool = write_fasta(work / 'telo.reads.fa', [('r1', ref[-12000:] + tail), ('r2', ref[-11000:] + tail)])
+                checker = S.TelomereExtensionChecker(
+                    edge=500, cache_directory=work / 'telomere-alignments',
+                    shared_directory=work.parent / '.cache',
+                )
+                self.addCleanup(checker.close)
+                res = checker.check_with_telo_reads(seed, pool, work / 'direct.check', 'R', 0)
+                self.assertIsNotNone(res)
+                self.assertEqual(checker.last_diagnostics['aligner'], 'minimap2')
+                self.assertEqual(checker.last_diagnostics['read_type'], expected_rt)
+                self.assertEqual(checker.last_diagnostics['aligner_preset'], expected_preset)
+
+    @unittest.skipUnless(MUMMER_TOOLS, 'MUMmer required for explicit nucmer fallback test')
+    def test_explicit_nucmer_fallback_via_env_and_arg(self):
+        import os
+        ref = dna(16000, 801)
+        tail = dna(400, 802) + 'TTTAGGG' * 60
+        ref_fa = write_fasta(self.root / 'nref.fa', [('chr', ref)])
+        pool = write_fasta(self.root / 'npool.fa', [('r1', ref[-12000:] + tail), ('r2', ref[-11000:] + tail)])
+        with patch.dict(os.environ, {T.TEL_ALIGNER_ENV: 'nucmer'}):
+            t = T.TelomereTargets(pool, self.root / 'idx', self.root / 'nucmer-align')
+            self.addCleanup(t.close)
+            root, hit = t.search(ref_fa, 'R')
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit['diagnostics']['aligner'], 'nucmer')
+        self.assertIsNone(hit['diagnostics']['aligner_preset'])
+        self.assertIn('nucmer', hit['diagnostics']['aligner_tools'])
+        self.assertTrue((root / 'batch-000001' / 'nucmer.json').is_file())
+        self.assertTrue((root / 'batch-000001' / 'delta-filter.json').is_file())
+        self.assertTrue((root / 'batch-000001' / 'coords.json').is_file())
+        self.assertFalse((root / 'batch-000001' / 'minimap2.json').exists())
+
+    @unittest.skipUnless(TOOLS, 'minimap2 required')
+    def test_align_batch_cli_supports_minimap2_contract(self):
+        ref = dna(16000, 901)
+        win_ref = ref[4000:]
+        batch_dir = self.root / 'cli-batch'
+        batch_dir.mkdir()
+        full_fa = write_fasta(batch_dir / 'chromosome.fa', [('chromosome', ref)])
+        win_fa = write_fasta(batch_dir / 'terminal.fa', [('chromosome', win_ref)])
+        pool_fa = write_fasta(batch_dir / 'candidates.fa', [('tel_000000000001', ref[-11000:] + dna(300, 902))])
+        aligner = T.Minimap2TelomereAligner(batch_dir, 500, preset='map-hifi', read_type='hifi', threads=1)
+        spec = [aligner.tools, aligner.contract, ['-t', '1'],
+                str(batch_dir), str(win_fa), str(pool_fa), str(full_fa), 4000, len(win_ref), len(ref)]
+        res = subprocess.run([sys.executable, T.__file__, 'align-batch', json.dumps(spec)],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((batch_dir / 'minimap2.json').is_file())
+        self.assertTrue((batch_dir / 'coords.json').is_file())
+        fields = (batch_dir / 'alignment.coords').read_text().strip().split('\t')
+        self.assertEqual(len(fields), 13)
+        self.assertEqual(int(fields[0]), 5001)
+        self.assertEqual(int(fields[1]), 16000)
+        self.assertEqual(int(fields[7]), 16000)
+
+    @unittest.skipUnless(TOOLS, 'minimap2 required')
+    def test_connection_checker_minimap2_presets_strict_cache_and_linking(self):
+        ref = dna(16000, 951)
+        tail_r = dna(400, 952) + 'TTTAGGG' * 60
+        tail_l = 'CCCTAAA' * 60 + dna(400, 953)
+        ref_fa = write_fasta(self.root / 'cc_ref.fa', [('chr', ref)])
+        qry_r = write_fasta(self.root / 'cc_qry_r.fa', [('ctg_r', ref[-12000:] + tail_r)])
+        qry_l = write_fasta(self.root / 'cc_qry_l.fa', [('ctg_l', tail_l + ref[:12000])])
+        # Contig-vs-contig uses asm5
+        checker_ctg = S.ConnectionChecker(edge=500, min_alignment_length=10000, strict_tools=True,
+                                          cache_directory=self.root / 'cc-cache', read_type='contig')
+        self.assertEqual(checker_ctg.preset, 'asm5')
+        aln_r = checker_ctg.check_connection(ref_fa, qry_r, self.root / 'cc-out-r', 'R')
+        self.assertIsNotNone(aln_r)
+        self.assertEqual(aln_r['qry_id'], 'ctg_r')
+        out_r = self.root / 'linked_r.fa'
+        self.assertTrue(checker_ctg.create_linked_sequence(ref_fa, qry_r, aln_r, 'R', out_r))
+        self.assertEqual(str(SeqIO.read(out_r, 'fasta').seq), ref + tail_r)
+        aln_l = checker_ctg.check_connection(ref_fa, qry_l, self.root / 'cc-out-l', 'L')
+        self.assertIsNotNone(aln_l)
+        out_l = self.root / 'linked_l.fa'
+        self.assertTrue(checker_ctg.create_linked_sequence(ref_fa, qry_l, aln_l, 'L', out_l))
+        self.assertEqual(str(SeqIO.read(out_l, 'fasta').seq), tail_l + ref)
+        # Non-strict mode on noisy ONT read uses map-ont
+        ont_body = _mutate_seq(ref[-12000:-300], sub_rate=0.04, indel_rate=0.03, seed=955) + ref[-300:]
+        qry_ont = write_fasta(self.root / 'cc_qry_ont.fa', [('ont_r', ont_body + tail_r)])
+        checker_ont = S.ConnectionChecker(edge=500, min_alignment_length=10000, read_type='ont')
+        self.assertEqual(checker_ont.preset, 'map-ont')
+        aln_ont = checker_ont.check_connection(ref_fa, qry_ont, self.root / 'cc-ont-out', 'R')
+        self.assertIsNotNone(aln_ont)
+        self.assertEqual(aln_ont['qry_id'], 'ont_r')
