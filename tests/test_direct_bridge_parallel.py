@@ -379,22 +379,23 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             "        else: buf.append(l.strip())\n"
             "    if n is not None: recs.append((n, ''.join(buf)))\n"
             "    return recs\n"
-            "tname, tseq = read_fa(target)[0]\n"
+            "trecs = read_fa(target)\n"
             "qrecs = read_fa(query)\n"
             f"core_len = {len(core)}\n"
             f"r_len = {len(right_wing)}\n"
             "eqx = '--eqx' in args\n"
-            "for qn, qseq in qrecs:\n"
-            "    ql = len(qseq)\n"
-            "    if tname.endswith('L'):\n"
-            "        cg = (f'{core_len}=' if qseq[:core_len] == tseq[:core_len] else f'{core_len-1}=1X')\n"
-            "        m = core_len if qseq[:core_len] == tseq[:core_len] else core_len - 1\n"
-            "        extra = f'\\tcg:Z:{cg}' if eqx else ''\n"
-            "        print(f'{qn}\\t{ql}\\t0\\t{core_len}\\t+\\t{tname}\\t{len(tseq)}\\t0\\t{core_len}\\t{m}\\t{core_len}\\t60{extra}')\n"
-            "    elif tname.endswith('R'):\n"
-            "        qs = ql - r_len\n"
-            "        extra = f'\\tcg:Z:{r_len}=' if eqx else ''\n"
-            "        print(f'{qn}\\t{ql}\\t{qs}\\t{ql}\\t+\\t{tname}\\t{len(tseq)}\\t0\\t{r_len}\\t{r_len}\\t{r_len}\\t60{extra}')\n"
+            "for tname, tseq in trecs:\n"
+            "    for qn, qseq in qrecs:\n"
+            "        ql = len(qseq)\n"
+            "        if tname.endswith('L'):\n"
+            "            cg = (f'{core_len}=' if qseq[:core_len] == tseq[:core_len] else f'{core_len-1}=1X')\n"
+            "            m = core_len if qseq[:core_len] == tseq[:core_len] else core_len - 1\n"
+            "            extra = f'\\tcg:Z:{cg}' if eqx else ''\n"
+            "            print(f'{qn}\\t{ql}\\t0\\t{core_len}\\t+\\t{tname}\\t{len(tseq)}\\t0\\t{core_len}\\t{m}\\t{core_len}\\t60{extra}')\n"
+            "        elif tname.endswith('R'):\n"
+            "            qs = ql - r_len\n"
+            "            extra = f'\\tcg:Z:{r_len}=' if eqx else ''\n"
+            "            print(f'{qn}\\t{ql}\\t{qs}\\t{ql}\\t+\\t{tname}\\t{len(tseq)}\\t0\\t{r_len}\\t{r_len}\\t{r_len}\\t60{extra}')\n"
         )
         os.chmod(stub, 0o755)
         stub_path = str(stub_dir) + os.pathsep + os.environ.get("PATH", "")
@@ -2100,9 +2101,9 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                 )
             self.assertEqual(broker_pafs, serial_pafs)
             self.assertEqual(dict(broker_found), dict(serial_found))
-            self.assertEqual(len(brk.requests), 6)  # 2 queued + 4 granted
-            self.assertEqual(len(brk.started_msgs), 4)
-            self.assertEqual(len(brk.finished_msgs), 4)
+            self.assertEqual(len(brk.requests), 5)  # 2 queued + 3 granted (1 combined LR Pass-1 + 2 Pass-2)
+            self.assertEqual(len(brk.started_msgs), 3)
+            self.assertEqual(len(brk.finished_msgs), 3)
             self.assertEqual(len(brk.active_leases), 0)
             for req in brk.requests:
                 self.assertEqual(req["scope"], "gap.degap:parity")
@@ -2144,6 +2145,370 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
                     ):
                         with self.assertRaisesRegex(db.BrokerUnavailableError, err_re):
                             db.scan(pool, wings, "external", 500, 200000, 2, self.root, parallel=True)
+
+    def test_opt1_single_combined_lr_pass1_preserves_paralogous_and_asymmetric_overlap_bridges(self):
+        """Opt 1: Pass-1 runs ONE combined wings_LR.fa scan per library and preserves MAPQ=0 paralogous & asymmetric negative-gap bridges."""
+        rng = random.Random(20261230)
+        # 1) High-overlap paralogous L & R flanks (8 kb shared overlap out of 10.5 kb wings):
+        #    Combined wings_LR.fa drops BOTH sides to MAPQ=0 in Pass-1, yet Opt-1 rescues it
+        #    and independent Pass-2 wings_L.fa / wings_R.fa recovers MAPQ=60 on both sides!
+        para_ov = _dna(rng, 8000)
+        para_L = _dna(rng, 2500) + para_ov
+        para_R = para_ov + _dna(rng, 2500)
+        para_mol = para_L + para_R[len(para_ov):]
+
+        # 2) Asymmetric negative-gap overlap: 18 kb L wing + 9 kb R wing sharing a 6.5 kb overlap
+        #    (query overlap = 6.5/9 = 72% > 50% mask-level, score ratio ~ 0.45 < 0.8 default -p).
+        ov = _dna(rng, 6500)
+        ov_mut = list(ov)
+        for pos in range(100, 6400, 150):
+            ov_mut[pos] = "A" if ov_mut[pos] != "A" else "T"
+        ov_R = "".join(ov_mut)
+        asym_L = _dna(rng, 11500) + ov
+        asym_R = ov_R + _dna(rng, 2500)
+        asym_mol = asym_L + asym_R[len(ov_R):]
+
+        # 3) Positive-gap bridge alongside the paralogous gaps
+        pos_L, pos_R = _dna(rng, 4600), _dna(rng, 4600)
+        pos_ins = _dna(rng, 850)
+        pos_mol = pos_L + pos_ins + pos_R
+
+        pool = self.root / "opt1_paralog_asym.fa"
+        pool.write_text(
+            f">para_donor\n{para_mol}\n>asym_donor\n{asym_mol}\n>pos_donor\n{pos_mol}\n"
+        )
+        wings = {
+            "g_para": (para_L, para_R),
+            "g_asym": (asym_L, asym_R),
+            "g_pos": (pos_L, pos_R),
+        }
+
+        seen_calls = []
+        real_job = db._run_minimap2_job
+
+        def spy_job(job, desired_cpu, broker, **kwargs):
+            seen_calls.append((job[0], Path(job[1]).name, desired_cpu))
+            return real_job(job, desired_cpu, broker, **kwargs)
+
+        pafs = {}
+        with patch.object(db, "_run_minimap2_job", side_effect=spy_job):
+            found = db.scan(pool, wings, "external", 500, 200000, 4, self.root, parallel=True, paf_out=pafs)
+
+        pass1_calls = [c for c in seen_calls if ".pass1." in c[0]]
+        pass2_calls = [c for c in seen_calls if ".pass2." in c[0]]
+        self.assertEqual(len(pass1_calls), 1, f"Pass-1 must invoke minimap2 once per library: {pass1_calls}")
+        self.assertEqual(pass1_calls[0][1], "wings_LR.fa")
+        self.assertEqual(pass1_calls[0][2], 4, "Single Pass-1 job must receive full thread budget")
+        self.assertEqual(sorted(c[1] for c in pass2_calls), ["wings_L.fa", "wings_R.fa"])
+        self.assertIn("screen_LR.paf", pafs)
+
+        # Confirm para_donor genuinely had MAPQ=0 in combined Pass-1 yet recovered MAPQ=60 in Pass-2!
+        para_p1_mqs = [
+            int(l.split("\t")[11])
+            for l in pafs["screen_LR.paf"].decode().splitlines()
+            if l.startswith("para_donor\t")
+        ]
+        self.assertTrue(para_p1_mqs and all(m == 0 for m in para_p1_mqs), para_p1_mqs)
+        self.assertEqual(len(found["g_para"]), 1)
+        self.assertEqual(found["g_para"][0]["length"], -8000)
+        self.assertEqual([a["mapq"] for a in found["g_para"][0]["anchors"]], [60, 60])
+
+        self.assertEqual(len(found["g_asym"]), 1)
+        self.assertLess(found["g_asym"][0]["length"], -6000)
+        self.assertEqual(found["g_asym"][0]["right_trim"], len(ov_R))
+
+        self.assertEqual(len(found["g_pos"]), 1)
+        self.assertEqual(found["g_pos"][0]["seq"], pos_ins)
+
+    def test_opt2_one_side_strong_cap_determinism_and_fast_fasta_extractors(self):
+        """Opt 2: per-(gap, side) Top-N cap keeps 100% dual hits + deterministic Top-N one-side reads; fast .fai & binary extractors."""
+        rng = random.Random(20261231)
+        wL, wR = _dna(rng, 6000), _dna(rng, 6000)
+        wings = {"g1": (wL, wR)}
+        ins = _dna(rng, 900)
+
+        # 2 true dual-side bridging reads
+        dual_1 = wL + ins + wR
+        dual_2 = db.rc(wL + _dna(rng, 950) + wR)
+
+        # 6 one-sided strong overhang reads on L with distinct overhang lengths (+ tie-break pair)
+        # Note: all qlen >= 12000, span = 6000 >= 4500, near_gap = True, overhang >= 6000 >= 4500.
+        one_L = [
+            ("oneL_6k", wL + _dna(rng, 6200)),
+            ("oneL_8k_b", wL + _dna(rng, 8000)),
+            ("oneL_8k_a", wL + _dna(rng, 8000)),  # exact tie with oneL_8k_b -> 'oneL_8k_a' wins tie-break!
+            ("oneL_9k", wL + _dna(rng, 9200)),
+            ("oneL_7k", wL + _dna(rng, 7000)),
+            ("oneL_10k", wL + _dna(rng, 10400)),
+        ]
+        # 4 one-sided strong overhang reads on R
+        one_R = [
+            ("oneR_6k", _dna(rng, 6200) + wR),
+            ("oneR_9k", _dna(rng, 9500) + wR),
+            ("oneR_7k", _dna(rng, 7200) + wR),
+            ("oneR_10k", _dna(rng, 10500) + wR),
+        ]
+        all_recs = [("dual_1", dual_1), ("dual_2", dual_2)] + one_L + one_R
+
+        def run_with_order(recs, fname):
+            pool = self.root / fname
+            pool.write_text("".join(f">{k}\n{v}\n" for k, v in recs))
+            captured_dual = []
+            real_job = db._run_minimap2_job
+
+            def capture_dual(job, desired_cpu, broker, **kwargs):
+                if ".pass2." in job[0] and not captured_dual:
+                    captured_dual.extend(k for k, _ in db.fasta(job[2]))
+                return real_job(job, desired_cpu, broker, **kwargs)
+
+            with patch.object(db, "MAX_ONE_SIDE_STRONG_PER_WING", 3), patch.object(
+                db, "_run_minimap2_job", side_effect=capture_dual
+            ):
+                found = db.scan(pool, wings, "ont", 500, 200000, 1, self.root, parallel=False)
+            return set(captured_dual), found
+
+        ids_fwd, found_fwd = run_with_order(all_recs, "cap_fwd.fa")
+        ids_rev, found_rev = run_with_order(list(reversed(all_recs)), "cap_rev.fa")
+
+        expected_dual_ids = {
+            "dual_1", "dual_2",
+            "oneL_10k", "oneL_9k", "oneL_8k_a",  # Top-3 on (g1, L), tie broken by read_id
+            "oneR_10k", "oneR_9k", "oneR_7k",    # Top-3 on (g1, R)
+        }
+        self.assertEqual(ids_fwd, expected_dual_ids)
+        self.assertEqual(ids_rev, expected_dual_ids, "Top-N cap must be order-independent and deterministic")
+        self.assertEqual({r["id"] for r in found_fwd["g1"]}, {"dual_1", "dual_2"})
+        self.assertEqual({r["id"] for r in found_rev["g1"]}, {"dual_1", "dual_2"})
+
+        # Fast extractor torture test: wrapped lines, CRLF, '>' inside description, empty record,
+        # tiny 17-byte scan chunks (splitting '\n>' and headers across chunk boundaries), and .fai seek!
+        fa_path = self.root / "extract_torture.fa"
+        fa_bytes = (
+            b">rec_0 desc>with>arrows\n"
+            b"ACGTACGTAC\nGTTTGCA\n"
+            b">empty_rec\n"
+            b">rec_1 crlf\r\n"
+            b"TTTTAAAA\r\nCCCCGGGG\r\n"
+            b">rec_2 tail_no_nl\n"
+            b"GGCCAA"
+        )
+        fa_path.write_bytes(fa_bytes)
+        oracle = {k: (s, off) for k, s, off in db.located_fasta(fa_path)}
+
+        # 1) Binary chunked scanner with tiny 17-byte chunks
+        with patch.object(db, "_FASTA_SCAN_CHUNK_BYTES", 17):
+            got = db._scan_fasta_wanted_binary(fa_path, {"rec_0", "rec_1", "rec_2", "empty_rec"}, frozenset())
+        self.assertEqual(list(got.keys()), ["rec_0", "empty_rec", "rec_1", "rec_2"])
+        self.assertEqual(got, oracle)
+
+        # 2) Valid .fai index O(1) seek path
+        fa_lf = self.root / "extract_fai.fa"
+        fa_lf.write_bytes(
+            b">r0 note>arrow\nACGTACGT\nTTGGCCAA\n"
+            b">r1\nCCCCCCCC\nGGGGGGGG\n"
+            b">r2\nAAAATTTT\n"
+        )
+        fai_lf = Path(str(fa_lf) + ".fai")
+        # Build exact .fai offsets
+        raw = fa_lf.read_bytes()
+        r0_seq_off = raw.index(b"ACGTACGT")
+        r1_seq_off = raw.index(b"CCCCCCCC")
+        r2_seq_off = raw.index(b"AAAATTTT")
+        fai_lf.write_text(
+            f"r0\t16\t{r0_seq_off}\t8\t9\n"
+            f"r1\t16\t{r1_seq_off}\t8\t9\n"
+            f"r2\t8\t{r2_seq_off}\t8\t9\n"
+        )
+        oracle_lf = {k: (s, off) for k, s, off in db.located_fasta(fa_lf)}
+        with patch.object(db, "_scan_fasta_wanted_binary", side_effect=AssertionError("must use .fai O(1) seek")):
+            got_fai = db._extract_fasta_records(fa_lf, {"r0", "r2"}, check_duplicate_ids={"r0"})
+        self.assertEqual(list(got_fai.keys()), ["r0", "r2"])
+        self.assertEqual(got_fai["r0"], oracle_lf["r0"])
+        self.assertEqual(got_fai["r2"], oracle_lf["r2"])
+
+        # 3) Truncated .fai falls back cleanly to binary scan and catches trailing duplicates
+        fa_dup = self.root / "extract_dup.fa"
+        fa_dup.write_bytes(b">d1\nACGTACGT\n>d1\nACGTACGT\n")
+        Path(str(fa_dup) + ".fai").write_text("d1\t8\t4\t8\t9\n")  # truncated .fai hides 2nd d1!
+        with self.assertRaisesRegex(ValueError, "Duplicate bridge molecule ID: d1"):
+            db._extract_fasta_records(fa_dup, {"d1"}, check_duplicate_ids={"d1"})
+
+    def test_opt3_candidate_first_polish_residual_only_fallback_and_pool_binding(self):
+        """Opt 3: candidate-first polish avoids parent scan; residual fallback never scans raw parent; fast _pool_binding preserves tamper detection."""
+        rng = random.Random(20261232)
+        wL, wR = _dna(rng, 5200), _dna(rng, 5200)
+        insert = _dna(rng, 2200)
+        noisy = list(insert)
+        for pos in (300, 1100, 1800):
+            noisy[pos] = "G" if noisy[pos] != "G" else "C"
+        ont_span = wL + "".join(noisy) + wR
+
+        preproc = self.root / "opt3_preproc"
+        pr_dir = preproc / "processed_reads"
+        sub_hifi_dir = preproc / "read-subtraction" / "hifi"
+        sub_ont_dir = preproc / "read-subtraction" / "ont"
+        for d in (pr_dir, sub_hifi_dir, sub_ont_dir):
+            d.mkdir(parents=True)
+
+        # Parent pools (distinct files simulating unsubtracted 227 GB raw parent_fasta)
+        parent_hifi = pr_dir / "hifi_reads.fa"
+        parent_ont = pr_dir / "ont_reads.fa"
+        # Filtered residual pools with read-subtraction.json receipts
+        filtered_hifi = sub_hifi_dir / "filtered_hifi.fa"
+        filtered_ont = sub_ont_dir / "filtered_ont.fa"
+        (sub_hifi_dir / "read-subtraction.json").write_text('{"schema":"read-subtraction-v1"}')
+        (sub_ont_dir / "read-subtraction.json").write_text('{"schema":"read-subtraction-v1"}')
+
+        # 4 HiFi polishing reads overlapping wings by 900 bp (captured in Pass-1 polish hints!)
+        hf_pols = "".join(f">hf_p{i}\n{wL[-900:] + insert + wR[:900]}\n" for i in range(4))
+        filtered_hifi.write_text(hf_pols)
+        filtered_ont.write_text(f">ont_span\n{ont_span}\n")
+        parent_hifi.write_text(f">unrelated_interior\n{_dna(rng, 4000)}\n" + hf_pols)
+        parent_ont.write_text(f">unrelated_ont\n{_dna(rng, 4000)}\n>ont_span\n{ont_span}\n")
+
+        work = self.root / "opt3_work"
+        jobs = [self._write_job(work, "g1", wL, wR)]
+        (Path(jobs[0]["job_dir"]) / "processed_reads").symlink_to(pr_dir.resolve())
+
+        # Case 3a: Candidate-first satisfies MIN_POLISH_RECRUIT_READS=3 -> ZERO Stage-2 full-pool polish scan!
+        polish_queries_a = []
+        real_job = db._run_minimap2_job
+
+        def spy_job_a(job, desired_cpu, broker, **kwargs):
+            if "polish" in job[0]:
+                polish_queries_a.append((job[0], Path(job[2]).resolve()))
+            return real_job(job, desired_cpu, broker, **kwargs)
+
+        with patch.object(db, "MIN_POLISH_RECRUIT_READS", 3), patch.object(
+            db, "_run_minimap2_job", side_effect=spy_job_a
+        ), patch.object(db, "located_fasta", side_effect=AssertionError("must not call slow located_fasta")):
+            db.batch_read_plan(
+                jobs,
+                preproc,
+                500,
+                200000,
+                2,
+                work,
+                pools=[("hifi", filtered_hifi), ("ont", filtered_ont)],
+                polishing_pools=[("hifi", parent_hifi), ("ont", parent_ont)],
+            )
+
+        self.assertTrue(any("polish_cand" in name for name, _ in polish_queries_a), polish_queries_a)
+        self.assertFalse(
+            any(q in {parent_hifi.resolve(), parent_ont.resolve(), filtered_hifi.resolve(), filtered_ont.resolve()} for _, q in polish_queries_a),
+            f"Candidate-first must avoid full-pool polish minimap2: {polish_queries_a}",
+        )
+        plan_a = json.loads((Path(jobs[0]["job_dir"]) / "read-bridge-plan.json").read_text())
+        self.assertEqual(len(plan_a["polishing_reads"]), 4)
+        self.assertTrue(all(p.get("pool") == "working" for p in plan_a["polishing_reads"]))
+
+        # Verify read_bridge() seeks 'pool: working' polishing reads cleanly from filtered_hifi!
+        base_cfg = SimpleNamespace(
+            out=jobs[0]["job_dir"],
+            seqleft=str(Path(jobs[0]["job_dir"]) / "seqleft.fasta"),
+            seqright=str(Path(jobs[0]["job_dir"]) / "seqright.fasta"),
+            edge=500,
+            thread=1,
+            data_type="ont",
+            read_bridge_plan=str(Path(jobs[0]["job_dir"]) / "read-bridge-plan.json"),
+            reads_info={"working_hifi": str(filtered_hifi.resolve()), "working_ont": str(filtered_ont.resolve())},
+        )
+        search = SimpleNamespace(winner=None, status="terminal", families={}, max_length=200000)
+        res_bridge = db.read_bridge(search, base_cfg, (wL, wR))
+        self.assertIsNotNone(res_bridge)
+
+        # Case 3b: Under-recruited gap (interior-only polishing reads don't hit wings) falls back to
+        # verified read-subtracted residual pool ONLY, NEVER scanning raw parent_fasta!
+        wide_ins = _dna(rng, 8000)
+        filtered_ont.write_text(f">ont_wide\n{wL + wide_ins + wR}\n")
+        filtered_hifi.write_text(f">hf_int1\n{wide_ins[1000:7000]}\n>hf_int2\n{wide_ins[1200:7200]}\n")
+        parent_hifi.write_text(f">parent_only\n{wide_ins[500:6500]}\n")
+        parent_ont.write_text(f">ont_wide\n{wL + wide_ins + wR}\n")
+
+        polish_queries_b = []
+
+        def spy_job_b(job, desired_cpu, broker, **kwargs):
+            if "polish" in job[0]:
+                polish_queries_b.append((job[0], Path(job[2]).resolve()))
+            return real_job(job, desired_cpu, broker, **kwargs)
+
+        with patch.object(db, "_run_minimap2_job", side_effect=spy_job_b):
+            db.batch_read_plan(
+                jobs,
+                preproc,
+                500,
+                200000,
+                2,
+                work,
+                pools=[("hifi", filtered_hifi), ("ont", filtered_ont)],
+                polishing_pools=[("hifi", parent_hifi), ("ont", parent_ont)],
+            )
+        self.assertFalse(
+            any(q in {parent_hifi.resolve(), parent_ont.resolve()} for _, q in polish_queries_b),
+            f"Verified read-subtracted fallback must NEVER scan raw parent_fasta: {polish_queries_b}",
+        )
+        plan_b = json.loads((Path(jobs[0]["job_dir"]) / "read-bridge-plan.json").read_text())
+        self.assertEqual({p["id"] for p in plan_b["polishing_reads"]}, {"hf_int1", "hf_int2"})
+        self.assertTrue(all(p.get("pool") == "working" for p in plan_b["polishing_reads"]))
+
+        # Case 3c: _pool_binding / _verify_pool small-file mid-file tamper detection + large-file sampled-v1
+        small_fa = self.root / "small_bind.fa"
+        small_fa.write_bytes(b">s\n" + b"A" * 4000 + b"\n")
+        small_meta = db._pool_binding(small_fa)
+        self.assertNotIn("binding_mode", small_meta)
+        # Single-byte mid-file edit with restored mtime MUST fail verification!
+        st = small_fa.stat()
+        raw_small = bytearray(small_fa.read_bytes())
+        raw_small[2000] = ord("C")
+        small_fa.write_bytes(bytes(raw_small))
+        os.utime(small_fa, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaises(ValueError):
+            db._verify_pool(small_fa, small_meta)
+
+        # Large-file (> _POOL_FULL_SHA_MAX_BYTES) sampled-v1 mode avoids full content_hash
+        big_fa = self.root / "big_bind.fa"
+        big_fa.write_bytes(b">b\n" + b"ACGT" * 1024 + b"\n")
+        with patch.object(db, "_POOL_FULL_SHA_MAX_BYTES", 1024), patch.object(
+            db, "_POOL_SAMPLE_CHUNK_BYTES", 64
+        ):
+            with patch("FamilyTools.content_hash", side_effect=AssertionError("must not full-hash large pool")):
+                big_meta = db._pool_binding(big_fa)
+                self.assertEqual(big_meta["binding_mode"], "sampled-v1")
+                db._verify_pool(big_fa, big_meta)
+                # Mutating middle chunk even with restored mtime MUST raise ValueError!
+                st_b = big_fa.stat()
+                raw_b = bytearray(big_fa.read_bytes())
+                raw_b[len(raw_b) // 2] = ord("N")
+                big_fa.write_bytes(bytes(raw_b))
+                os.utime(big_fa, ns=(st_b.st_atime_ns, st_b.st_mtime_ns))
+                with self.assertRaises(ValueError):
+                    db._verify_pool(big_fa, big_meta)
+
+    def test_opt4_thread_utilization_wave_and_weighted_library_shares(self):
+        """Opt 4: single Pass-1 job uses full budget; chunked wave avoids -t 2 starvation; size-weighted library shares sum strictly to budget."""
+        # 1) Chunked wave with 16 threads across 8 jobs must give 4 workers x -t 4 (not 8 x -t 2)
+        t_fa = self.root / "t4.fa"
+        q_fa = self.root / "q4.fa"
+        t_fa.write_text(">t\n" + "ACGT" * 100 + "\n")
+        q_fa.write_text(">q\n" + "ACGT" * 100 + "\n")
+        jobs = [(f"j{i}", t_fa, q_fa, self.root / f"o{i}.paf", "map-ont", ("--secondary=no",)) for i in range(8)]
+        seen_cpus = []
+
+        def fake_job(job, desired_cpu, broker, **kwargs):
+            seen_cpus.append(desired_cpu)
+
+        with patch.object(db, "_run_minimap2_job", side_effect=fake_job):
+            db._run_minimap2_wave(jobs, 16, parallel=True, is_chunked=True)
+        self.assertEqual(seen_cpus, [4] * 8, f"Expected -t 4 per chunked worker at budget=16, got {seen_cpus}")
+
+        # 2) Size-weighted library thread split gives ONT proportionally more threads than HiFi
+        hf = self.root / "w_hifi.fa"
+        ont = self.root / "w_ont.fa"
+        hf.write_bytes(b"A" * 6800)
+        ont.write_bytes(b"A" * 12600)
+        shares = db._weighted_library_threads([("hifi", hf), ("ont", ont)], 20)
+        self.assertEqual(sum(shares), 20)
+        self.assertEqual(shares, [7, 13])
 
 
 if __name__ == "__main__":
