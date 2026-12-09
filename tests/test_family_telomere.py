@@ -343,6 +343,50 @@ class TelomereAlignmentTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             checker.run_mummer_alignment(Path("/nonexistent/tel-ref"), Path("/missing/tel-qry"), Path("unused"))
 
+    def test_family_telomere_records_active_aligner_in_context(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = root / "seed.fa"
+            seed.write_text(">seed\nAAAA\n")
+            telo = root / "telo.reads.fa"
+            telo.write_text(">telo\nCCCC\n")
+
+            def make_item(subdir):
+                item = TelomereExtender.__new__(TelomereExtender)
+                item.chr_end = "chr.R"
+                item.end_type = "R"
+                item.work_path = root
+                item.extension_dir = root / subdir
+                item.seed_file = seed
+                item.telo_reads_file = telo
+                item.base = SimpleNamespace(out=str(item.extension_dir), terminalSeq=str(seed), data_type="hifi")
+                item.max_rounds, item.max_extension_length = 0, 20
+                item.edge, item.kmer_num, item.kmer_size = 500, 10, 41
+                item._check_connection = lambda work, sequence: None
+                return item
+
+            captured = []
+            def capture_context(base, extra):
+                captured.append(extra)
+                return {"fixture": len(captured)}
+
+            with patch("FamilyTelomere.prepare_context", side_effect=capture_context):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("DEGAP_TEL_ALIGNER", None)
+                    run_telomere(make_item("ext_mm2"))
+                with patch.dict(os.environ, {"DEGAP_TEL_ALIGNER": "nucmer"}):
+                    run_telomere(make_item("ext_nuc"))
+
+            self.assertEqual(captured[0]["tel_aligner"], "minimap2")
+            self.assertEqual(captured[0]["tel_preset"], "map-hifi")
+            self.assertIn("minimap2", captured[0]["tools"])
+            self.assertNotIn("nucmer", captured[0]["tools"])
+            self.assertEqual(captured[1]["tel_aligner"], "nucmer")
+            self.assertIsNone(captured[1]["tel_preset"])
+            self.assertIn("nucmer", captured[1]["tools"])
+            self.assertNotIn("minimap2", captured[1]["tools"])
+
 
 if __name__ == "__main__":
     unittest.main()
