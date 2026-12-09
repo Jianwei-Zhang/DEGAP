@@ -2510,6 +2510,263 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
         self.assertEqual(sum(shares), 20)
         self.assertEqual(shares, [7, 13])
 
+    def test_carbon_p0_1_short_interior_contigs_and_hor_one_side_strong_recovery(self):
+        """P0-1: combined wings_LR.fa Pass-1 must recover 3-gap, 2-gap (multi-gap & 11 kb), and short-contig+HOR bridges."""
+        rng = random.Random(20261240)
+
+        # 1) 3-gap layout: gap_0 -- contig_D (15 kb) -- gap_1 -- contig_C (15 kb) -- gap_2
+        #    Both w1L (== w0R) and w1R (== w2L) get MAPQ=0 in combined wings_LR.fa!
+        flank_0L = _dna(rng, 15000)
+        contig_D = _dna(rng, 15000)
+        contig_C = _dna(rng, 15000)
+        flank_2R = _dna(rng, 15000)
+        ins_g1 = _dna(rng, 1200)
+        read_g1 = contig_D[-8000:] + ins_g1 + contig_C[:8000]
+        wings_3gap = {
+            "gap_0": (flank_0L, contig_D),
+            "gap_1": (contig_D, contig_C),
+            "gap_2": (contig_C, flank_2R),
+        }
+        pool_3gap = self.root / "p0_3gap.fa"
+        pool_3gap.write_text(f">read_g1\n{read_g1}\n")
+
+        for plat in ("hifi", "ont", "external"):
+            with self.subTest(case="3-gap", platform=plat):
+                pafs = {}
+                found = db.scan(pool_3gap, wings_3gap, plat, 500, 200000, 2, self.root, parallel=True, paf_out=pafs)
+                p1_mqs = [
+                    int(l.split("\t")[11])
+                    for l in pafs["screen_LR.paf"].decode().splitlines()
+                    if l.startswith("read_g1\t")
+                ]
+                self.assertTrue(p1_mqs and all(m == 0 for m in p1_mqs), (plat, p1_mqs))
+                self.assertEqual([r["id"] for r in found["gap_1"]], ["read_g1"])
+                self.assertEqual(found["gap_1"][0]["seq"], ins_g1)
+
+        # 2) 2-gap layout: contig_A -- gap_1 -- contig_C (15 kb) -- gap_2 -- contig_B
+        #    Recover BOTH a multi-gap spanning contig (gap_1 + gap_2) AND an 11 kb read (4 kb A + 1 kb ins + 6 kb C).
+        contig_A = _dna(rng, 15000)
+        contig_B = _dna(rng, 15000)
+        ins_1 = _dna(rng, 1000)
+        ins_2 = _dna(rng, 1100)
+        ctg_span_both = contig_A[-6000:] + ins_1 + contig_C + ins_2 + contig_B[:6000]
+        hifi_11k = contig_A[-4000:] + ins_1 + contig_C[:6000]
+        wings_2gap = {
+            "gap_1": (contig_A, contig_C),
+            "gap_2": (contig_C, contig_B),
+        }
+        pool_2gap = self.root / "p0_2gap.fa"
+        pool_2gap.write_text(f">ctg_span_both\n{ctg_span_both}\n>hifi_11k\n{hifi_11k}\n")
+
+        for plat in ("external", "hifi", "ont"):
+            with self.subTest(case="2-gap", platform=plat):
+                found = db.scan(pool_2gap, wings_2gap, plat, 500, 200000, 2, self.root, parallel=True)
+                self.assertEqual({r["id"] for r in found["gap_1"]}, {"ctg_span_both", "hifi_11k"})
+                self.assertEqual([r["id"] for r in found["gap_2"]], ["ctg_span_both"])
+                self.assertEqual(found["gap_2"][0]["seq"], ins_2)
+
+        # 3) Short <=50.5 kb contig on L (MAPQ=0 via w0R==w1L) + repeated HOR-like flank on R (MAPQ=0 on 50 kb wing,
+        #    unique on 10 kb terminal window): must enter one_side_strong and recover bridge via Pass-2B 10 kb HOR rescue!
+        hor_block = _dna(rng, 10000)
+        hor_wing_R = (hor_block + _dna(rng, 12000) + hor_block + _dna(rng, 12000) + hor_block)[:50500]
+        ins_hor = _dna(rng, 1200)
+        read_hor = contig_D[-8000:] + ins_hor + hor_block[:6000]
+        # Decoy hitting ONLY the internally repeated HOR wing (must NOT enter one_side_strong)
+        decoy_hor_only = _dna(rng, 6000) + hor_block[:6000] + _dna(rng, 6000)
+        wings_hor = {
+            "gap_0": (flank_0L, contig_D),
+            "gap_1": (contig_D, hor_wing_R),
+        }
+        pool_hor = self.root / "p0_short_hor.fa"
+        pool_hor.write_text(f">read_hor\n{read_hor}\n>decoy_hor_only\n{decoy_hor_only}\n")
+
+        for plat in ("hifi", "ont"):
+            with self.subTest(case="short-contig-plus-hor", platform=plat):
+                captured_dual = []
+                real_job = db._run_minimap2_job
+
+                def capture_dual(job, desired_cpu, broker, **kwargs):
+                    if ".pass2." in job[0] and not captured_dual:
+                        captured_dual.extend(k for k, _ in db.fasta(job[2]))
+                    return real_job(job, desired_cpu, broker, **kwargs)
+
+                pafs = {}
+                with patch.object(db, "_run_minimap2_job", side_effect=capture_dual):
+                    found = db.scan(pool_hor, wings_hor, plat, 500, 200000, 2, self.root, parallel=True, paf_out=pafs)
+                self.assertIn("read_hor", captured_dual, "Short-contig + HOR read must enter one_side_strong")
+                self.assertNotIn("decoy_hor_only", captured_dual, "Internally repeated HOR-only decoy must not enter one_side_strong")
+                self.assertEqual([r["id"] for r in found["gap_1"]], ["read_hor"])
+                self.assertEqual(found["gap_1"][0]["seq"], ins_hor)
+
+    def test_carbon_p1_1_polish_hint_ranking_and_stage1_interior_coverage_gate(self):
+        """P1-1: polish_hints_by_wing filters near_gap & overhang>=500 (balanced Top-60/side); Stage-1 coverage gate triggers Stage-2 for 35 kb draft."""
+        rng = random.Random(20261241)
+        wL, wR = _dna(rng, 30000), _dna(rng, 30000)
+        wings = {"g1": (wL, wR)}
+
+        # 1) Verify 0-overhang wing-interior reads (long span=12 kb) NEVER evict gap-entering reads (span=900, overhang=4000)
+        #    and L/R buckets are balanced (Top-2 per side when MAX_POLISH_CANDIDATES_PER_GAP=4).
+        recs = []
+        for i in range(6):
+            # Wing-interior reads deep inside wL (10 kb away from gap edge, overhang = 0!)
+            recs.append((f"wing_int_{i}", wL[2000 + i * 500 : 14000 + i * 500]))
+        # Gap-entering L reads (span=900, overhang varies)
+        recs.append(("L_short_ov", wL[-900:] + _dna(rng, 1000)))
+        recs.append(("L_mid_ov", wL[-900:] + _dna(rng, 3000)))
+        recs.append(("L_long_ov", wL[-900:] + _dna(rng, 5000)))
+        # Gap-entering R reads (span=900, overhang varies)
+        recs.append(("R_short_ov", _dna(rng, 1200) + wR[:900]))
+        recs.append(("R_mid_ov", _dna(rng, 3200) + wR[:900]))
+        recs.append(("R_long_ov", _dna(rng, 5200) + wR[:900]))
+        hint_pool = self.root / "p1_hints.fa"
+        hint_pool.write_text("".join(f">{k}\n{v}\n" for k, v in recs))
+
+        pol_cands = {}
+        with patch.object(db, "MAX_POLISH_CANDIDATES_PER_GAP", 4):
+            db.scan(hint_pool, wings, "hifi", 500, 200000, 1, self.root, parallel=False, _polish_candidates=pol_cands)
+        self.assertEqual(
+            set(pol_cands.keys()),
+            {"L_long_ov", "L_mid_ov", "R_long_ov", "R_mid_ov"},
+            f"Expected balanced Top-2 gap-entering reads per side with zero wing-interior reads: {sorted(pol_cands)}",
+        )
+
+        # 2) Stage-1 interior coverage gate: 35 kb draft with 35 junction-edge HiFi reads (18 L-edge covering [0, 12.5 kb],
+        #    17 R-edge covering [22.5 kb, 35 kb] -> 0x coverage in middle 10 kb [12.5 kb, 22.5 kb]) MUST trigger Stage-2
+        #    working_pools fallback and recruit interior reads covering the middle 10 kb!
+        draft_35k = _dna(rng, 35000)
+        drafts = {"g1": draft_35k}
+        preproc = self.root / "p1_cov_preproc"
+        sub_hifi_dir = preproc / "read-subtraction" / "hifi"
+        raw_dir = preproc / "processed_reads"
+        sub_hifi_dir.mkdir(parents=True)
+        raw_dir.mkdir(parents=True)
+        (sub_hifi_dir / "read-subtraction.json").write_text('{"schema":"read-subtraction-v1"}')
+
+        edge_records = {}
+        working_lines = []
+        # 18 L-edge reads covering [0, 12500] and 17 R-edge reads covering [22500, 35000]
+        for i in range(18):
+            rid = f"hf_edge_L_{i:02d}"
+            seq = wL[-2000:] + draft_35k[:12500]
+            edge_records[rid] = (seq, 0)
+            working_lines.append(f">{rid}\n{seq}\n")
+        for i in range(17):
+            rid = f"hf_edge_R_{i:02d}"
+            seq = draft_35k[22500:] + wR[:2000]
+            edge_records[rid] = (seq, 0)
+            working_lines.append(f">{rid}\n{seq}\n")
+        # 8 interior reads in working_pools covering the 0x middle [11000, 24000]
+        interior_ids = set()
+        for i in range(8):
+            rid = f"hf_interior_{i:02d}"
+            interior_ids.add(rid)
+            seq = draft_35k[11000:24000]
+            working_lines.append(f">{rid}\n{seq}\n")
+
+        working_hifi = sub_hifi_dir / "filtered_hifi.fa"
+        working_hifi.write_text("".join(working_lines))
+        parent_hifi = raw_dir / "hifi_reads.fa"
+        parent_hifi.write_text(f">parent_only\n{draft_35k[10000:25000]}\n")
+
+        polish_calls = []
+        real_job = db._run_minimap2_job
+
+        def spy_polish(job, desired_cpu, broker, **kwargs):
+            polish_calls.append((job[0], Path(job[2]).resolve()))
+            return real_job(job, desired_cpu, broker, **kwargs)
+
+        with patch.object(db, "_run_minimap2_job", side_effect=spy_polish):
+            ptrs = db._recruit_polishing_pointers(
+                [("hifi", parent_hifi)],
+                drafts,
+                {"g1": set()},
+                2,
+                self.root,
+                parallel=True,
+                candidate_pools={"hifi": edge_records},
+                working_pools=[("hifi", working_hifi)],
+            )
+
+        self.assertTrue(any("polish_cand" in name for name, _ in polish_calls), polish_calls)
+        self.assertTrue(
+            any("polish_recruit" in name and q == working_hifi.resolve() for name, q in polish_calls),
+            f"Incomplete interior coverage on 35 kb draft with 35 edge reads MUST trigger Stage-2 working_pools fallback: {polish_calls}",
+        )
+        self.assertFalse(
+            any(q == parent_hifi.resolve() for _, q in polish_calls),
+            f"Verified read-subtracted fallback must never scan raw parent_hifi: {polish_calls}",
+        )
+        recruited = {p["id"] for p in ptrs["g1"]}
+        self.assertEqual(len(recruited), 43)  # 35 edge + 8 interior
+        self.assertTrue(interior_ids.issubset(recruited), f"Missing interior reads: {interior_ids - recruited}")
+
+        # 3) Stage-1 saturation (60 edge reads = 30 L + 30 R, 0x in middle 10 kb): Stage-2 MUST still
+        #    evict excess trailing edge reads cleanly (balanced L & R) and recruit all 8 interior reads!
+        sat_edge_records = {}
+        sat_lines = []
+        for i in range(30):
+            rid_l = f"sat_L_{i:02d}"
+            seq_l = wL[-2000:] + draft_35k[:12500]
+            sat_edge_records[rid_l] = (seq_l, 0)
+            sat_lines.append(f">{rid_l}\n{seq_l}\n")
+            rid_r = f"sat_R_{i:02d}"
+            seq_r = draft_35k[22500:] + wR[:2000]
+            sat_edge_records[rid_r] = (seq_r, 0)
+            sat_lines.append(f">{rid_r}\n{seq_r}\n")
+        for i in range(8):
+            rid = f"hf_interior_{i:02d}"
+            sat_lines.append(f">{rid}\n{draft_35k[11000:24000]}\n")
+        sat_working = sub_hifi_dir / "filtered_hifi_sat.fa"
+        sat_working.write_text("".join(sat_lines))
+        ptrs_sat = db._recruit_polishing_pointers(
+            [("hifi", parent_hifi)],
+            drafts,
+            {"g1": set()},
+            2,
+            self.root,
+            parallel=True,
+            candidate_pools={"hifi": sat_edge_records},
+            working_pools=[("hifi", sat_working)],
+        )
+        sat_ids = {p["id"] for p in ptrs_sat["g1"]}
+        self.assertEqual(len(sat_ids), 60)
+        self.assertTrue(interior_ids.issubset(sat_ids), f"Saturated Stage-1 blocked interior reads: {interior_ids - sat_ids}")
+        n_l = sum(1 for r in sat_ids if r.startswith("sat_L_"))
+        n_r = sum(1 for r in sat_ids if r.startswith("sat_R_"))
+        self.assertGreaterEqual(n_l, 20)
+        self.assertGreaterEqual(n_r, 20)
+
+    def test_carbon_p2_1_unsorted_fai_past_eof_and_p2_2_scan_libraries_more_pools_than_threads(self):
+        """P2-1: unsorted .fai with earlier row past EOF falls back safely; P2-2: scan_libraries with len(pools) > threads > 1 avoids IndexError."""
+        rng = random.Random(20261242)
+
+        # P2-1: Unsorted .fai where row 1 points past EOF while last row matches file_size
+        fa = self.root / "p2_unsorted.fa"
+        fa.write_bytes(b">r0\nACGTACGT\n>r1\nTTGGCCAA\n")
+        raw = fa.read_bytes()
+        r0_off = raw.index(b"ACGTACGT")
+        r1_off = raw.index(b"TTGGCCAA")
+        Path(str(fa) + ".fai").write_text(
+            f"bad_row\t8\t{len(raw) + 500}\t8\t9\n"
+            f"r0\t8\t{r0_off}\t8\t9\n"
+            f"r1\t8\t{r1_off}\t8\t9\n"
+        )
+        self.assertIsNone(db._extract_fasta_records_via_fai(fa, {"r0"}, frozenset()))
+        got = db._extract_fasta_records(fa, {"r0", "r1"}, check_duplicate_ids={"r0"})
+        self.assertEqual(got["r0"][0], "ACGTACGT")
+        self.assertEqual(got["r1"][0], "TTGGCCAA")
+
+        # P2-2: scan_libraries with 3 pools and threads=2 (len(pools) > total_threads > 1) must not raise IndexError
+        wL, wR = _dna(rng, 4200), _dna(rng, 4200)
+        ins = _dna(rng, 700)
+        pools = []
+        for idx, plat in enumerate(("hifi", "ont", "external")):
+            p = self.root / f"p2_lib_{idx}_{plat}.fa"
+            p.write_text(f">m_{idx}\n{wL + ins + wR}\n")
+            pools.append((plat, p))
+        res = db.scan_libraries(pools, {"g1": (wL, wR)}, 500, 200000, 2, self.root, parallel=True)
+        self.assertEqual({r["id"] for r in res["g1"]}, {"m_0", "m_1", "m_2"})
+
 
 if __name__ == "__main__":
     unittest.main()

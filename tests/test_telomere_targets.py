@@ -879,3 +879,11 @@ class Minimap2TelomereTests(unittest.TestCase):
         aln_ont = checker_ont.check_connection(ref_fa, qry_ont, self.root / 'cc-ont-out', 'R')
         self.assertIsNotNone(aln_ont)
         self.assertEqual(aln_ont['qry_id'], 'ont_r')
+
+    @unittest.skipUnless(TOOLS, 'minimap2 required')
+    def test_minimap2_telomere_aligner_defaults_preset_from_read_type(self):
+        # P2-3: direct callers passing read_type='hifi' without preset=None must resolve map-hifi.
+        hifi_aligner = T.Minimap2TelomereAligner(self.root / 'p2_3_hifi', 500, read_type='hifi')
+        self.assertEqual(hifi_aligner.preset, 'map-hifi')
+        default_aligner = T.Minimap2TelomereAligner(self.root / 'p2_3_default', 500)
+        self.assertEqual(default_aligner.preset, 'map-ont')
