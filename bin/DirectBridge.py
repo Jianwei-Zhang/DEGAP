@@ -4328,13 +4328,14 @@ def _certify_locus(base, wings, group, local, cache):
         raise ValueError("Invalid gap locus")
     if not Path(path).is_file() or Path(path).stat().st_size == 0:
         raise ValueError("Missing or empty baseline genome for locus proof")
-    digest = fast_file_fingerprint(path)
+    stat_digest = fast_file_fingerprint(path)
+    proof_digest = content_hash(path)
     expected_base = getattr(base, 'locus_baseline_sha256', None)
-    if expected_base is not None and expected_base != digest and expected_base != content_hash(path):
+    if expected_base is not None and expected_base != stat_digest and expected_base != proof_digest:
         raise ValueError("Baseline changed since search preparation")
     nominations = [m for row in group if (m := _nominate_molecule(row, local[row['platform'], row['id']], wings, span))]
     words = _probe_words(nominations)
-    if cache is not None and cache['baseline_sha256'] != digest:
+    if cache is not None and cache['baseline_sha256'] not in (stat_digest, proof_digest):
         raise ValueError('Changed read bridge locus census')
     cached = cache['locations'] if cache is not None else {}
     locations = {w: cached[w] for w in words & cached.keys()}
@@ -4351,7 +4352,7 @@ def _certify_locus(base, wings, group, local, cache):
                 break
         else:
             certified.append(m)
-    return dict(policy='outer-probes-v1', baseline_sha256=digest, chromosome=chrom,
+    return dict(policy='outer-probes-v1', baseline_sha256=proof_digest, chromosome=chrom,
                 gap_span0=list(span), molecules=certified)
 
 

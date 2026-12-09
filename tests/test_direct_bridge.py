@@ -693,6 +693,12 @@ class LocusProofTests(unittest.TestCase):
         a = evidence['assessment']; proof = a['locus_proof']
         self.assertEqual((a['decision'],a['best_paired_mapq'],a['severe_dispersion']), ('pass',53,True))
         self.assertEqual(proof['baseline_sha256'], content_hash(self.baseline))
+        # Even when fast_file_fingerprint uses stat-v1 (>=1 MiB baselines), locus_proof must emit true byte SHA-256!
+        import FamilyTools
+        with patch.object(FamilyTools, '_STAT_FINGERPRINT_MIN_BYTES', 1):
+            self.assertNotEqual(FamilyTools.fast_file_fingerprint(self.baseline), content_hash(self.baseline))
+            ev_big = self.standalone()
+            self.assertEqual(ev_big['assessment']['locus_proof']['baseline_sha256'], content_hash(self.baseline))
         self.assertEqual((proof['policy'],proof['chromosome'],proof['gap_span0']), ('outer-probes-v1','chr',self.span))
         self.assertEqual([m['molecule_id'] for m in proof['molecules']], ['m0','m1'])
         for m in proof['molecules']:
