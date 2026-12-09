@@ -442,9 +442,6 @@ class JunctionToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"receipt changed"):joined_sequence(hit,a,b)
 
 
-if __name__=="__main__":unittest.main()
-
-
 class TandemSeamTests(unittest.TestCase):
     def test_distinct_nonassembler_molecules_and_not_read_through_deletion(self):
         from JunctionRepair import exact_seam_witnesses
@@ -568,3 +565,203 @@ class TandemSeamTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "Completed junction alignment changed"),
             ):
                 verifier._align_window(win_dir, "support-hifi", ref_path, reads, "map-hifi", window)
+
+
+class SeamOverlapOptimizationTests(unittest.TestCase):
+    def _make_overlap_fixture(self, root):
+        rng = random.Random(20261210)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        u_left = dna(3000)
+        shared = dna(3000)
+        u_right = dna(3000)
+        left_seq = u_left + shared
+        right_seq = shared + u_right
+        lp = root / "L.fa"
+        rp = root / "R.fa"
+        lp.write_text(">L\n" + left_seq + "\n")
+        rp.write_text(">R\n" + right_seq + "\n")
+        hifi = root / "hifi.fa"
+        ont = root / "ont.fa"
+        hifi.write_text(">h1\n" + left_seq[:2000] + "\n")
+        ont.write_text(">o1\n" + right_seq[:2000] + "\n")
+        lv = Version.capture("L", 0, lp)
+        rv = Version.capture("R", 0, rp)
+        cand = Connection(
+            "L", 0, "R", 0, 100.0, 3000, 0, 3000, 6000, 0, 3000,
+            {"requires_seam_read_support": True},
+        )
+        base = SimpleNamespace(
+            thread=1,
+            reads_info={"working_hifi": str(hifi), "working_ont": str(ont)},
+        )
+        verifier = BoundaryVerifier(
+            base,
+            [("L", "rightward", str(lp)), ("R", "leftward", str(rp))],
+            root / "junctions",
+        )
+        verifier.tool = "/fake/minimap2"
+        verifier.tool_hash = "fake-tool-hash"
+        return verifier, cand, lv, rv, hifi, ont
+
+    @staticmethod
+    def _paf_row(name, qlen, qs, qe, tlen, ts, te, matches, block, mapq=60, tp="P", cs=None):
+        cols = [
+            name, str(qlen), str(qs), str(qe), "+", "seam",
+            str(tlen), str(ts), str(te), str(matches), str(block), str(mapq),
+        ]
+        if tp is not None:
+            cols.append(f"tp:A:{tp}")
+        if cs is not None:
+            cols.append(f"cs:Z:{cs}")
+        return "\t".join(cols) + "\n"
+
+    def _boundaries_paf(self):
+        return (
+            "L\t6000\t0\t6000\t+\tdraft\t9000\t0\t6000\t6000\t6000\t60\ttp:A:P\tcs:Z::6000\n"
+            "R\t6000\t0\t6000\t+\tdraft\t9000\t3000\t9000\t6000\t6000\t60\ttp:A:P\tcs:Z::6000\n"
+        )
+
+    def _fake_minimap2(self, hifi_path, ont_path, hifi_paf, ont_paf):
+        import subprocess
+
+        calls = []
+
+        def fake_run(cmd, stdout=None, stderr=None, check=False):
+            calls.append(list(cmd))
+            query = Path(cmd[-1]).resolve()
+            if query.name == "originals.fa":
+                payload = self._boundaries_paf()
+            elif query == hifi_path.resolve():
+                payload = hifi_paf
+            elif query == ont_path.resolve():
+                payload = ont_paf
+            else:
+                raise AssertionError(f"Unexpected query file: {query}")
+            stdout.write(payload.encode())
+            return subprocess.CompletedProcess(cmd, 0)
+
+        return calls, fake_run
+
+    def test_hifi_sufficient_short_circuits_and_skips_ont_and_cs_long(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verifier, cand, lv, rv, hifi, ont = self._make_overlap_fixture(root)
+            hifi_paf = (
+                self._paf_row("r1", 2000, 0, 2000, 9000, 5000, 7000, 1960, 2000, mapq=60, tp="P")
+                + self._paf_row("r2", 2000, 0, 2000, 9000, 5100, 7100, 1900, 2000, mapq=40, tp="P")
+                + self._paf_row("r3", 2000, 0, 2000, 9000, 5200, 7200, 2000, 2000, mapq=60, tp="P")
+            )
+            calls, fake_run = self._fake_minimap2(hifi, ont, hifi_paf, "")
+            with patch("JunctionRepair.subprocess.run", side_effect=fake_run):
+                hit, reason = verifier(cand, lv, rv, root)
+            self.assertIsNotNone(hit, reason)
+            self.assertEqual(reason, "eligible_connection")
+            self.assertEqual(len(calls), 2)
+            # Boundaries alignment still runs with -c --cs=long
+            self.assertIn("-c", calls[0])
+            self.assertIn("--cs=long", calls[0])
+            self.assertEqual(Path(calls[0][-1]).name, "originals.fa")
+            # seam-hifi runs with -c and WITHOUT --cs=long
+            self.assertIn("-c", calls[1])
+            self.assertNotIn("--cs=long", calls[1])
+            self.assertEqual(Path(calls[1][-1]).resolve(), hifi.resolve())
+            # seam-ont was NEVER invoked or created
+            self.assertEqual(list(verifier.directory.glob("*/seam-ont.paf")), [])
+            self.assertEqual(len(list(verifier.directory.glob("*/seam-hifi.paf"))), 1)
+
+    def test_one_hifi_plus_one_ont_passes_and_duplicate_hifi_name_does_not_short_circuit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verifier, cand, lv, rv, hifi, ont = self._make_overlap_fixture(root)
+            # Duplicate alignments of the same HiFi molecule count as 1, not 2.
+            hifi_paf = (
+                self._paf_row("h_dup", 2000, 0, 2000, 9000, 5000, 7000, 1960, 2000, mapq=60, tp="P")
+                + self._paf_row("h_dup", 2000, 0, 2000, 9000, 5100, 7100, 1960, 2000, mapq=60, tp="P")
+            )
+            ont_paf = self._paf_row("o1", 2000, 0, 2000, 9000, 5000, 7000, 1840, 2000, mapq=20, tp="P")
+            calls, fake_run = self._fake_minimap2(hifi, ont, hifi_paf, ont_paf)
+            with patch("JunctionRepair.subprocess.run", side_effect=fake_run):
+                hit, reason = verifier(cand, lv, rv, root)
+            self.assertIsNotNone(hit, reason)
+            self.assertEqual(reason, "eligible_connection")
+            self.assertEqual(len(calls), 3)
+            for seam_cmd in calls[1:]:
+                self.assertIn("-c", seam_cmd)
+                self.assertNotIn("--cs=long", seam_cmd)
+            self.assertEqual(len(list(verifier.directory.glob("*/seam-ont.paf"))), 1)
+
+    def test_insufficient_combined_hifi_and_ont_hits_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verifier, cand, lv, rv, hifi, ont = self._make_overlap_fixture(root)
+            # 1 valid hifi hit + non-qualifying hits (secondary, low identity, low mapq, insufficient span)
+            hifi_paf = (
+                self._paf_row("h1", 2000, 0, 2000, 9000, 5000, 7000, 1900, 2000, mapq=60, tp="P")
+                + self._paf_row("h_sec", 2000, 0, 2000, 9000, 5000, 7000, 2000, 2000, mapq=60, tp="S")
+                + self._paf_row("h_lowid", 2000, 0, 2000, 9000, 5000, 7000, 1839, 2000, mapq=60, tp="P")
+            )
+            ont_paf = (
+                self._paf_row("o_lowmq", 2000, 0, 2000, 9000, 5000, 7000, 2000, 2000, mapq=19, tp="P")
+                + self._paf_row("o_short", 2000, 0, 2000, 9000, 5501, 7000, 2000, 2000, mapq=60, tp="P")
+            )
+            calls, fake_run = self._fake_minimap2(hifi, ont, hifi_paf, ont_paf)
+            with patch("JunctionRepair.subprocess.run", side_effect=fake_run):
+                hit, reason = verifier(cand, lv, rv, root)
+            self.assertIsNone(hit)
+            self.assertEqual(reason, "insufficient_spanning_reads_for_medium_overlap")
+            self.assertEqual(len(calls), 3)
+
+    def test_paf_records_and_align_cs_flags_validation_and_receipt_isolation(self):
+        import subprocess
+        from JunctionRepair import paf_records
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) require_cs=True (default) rejects missing and malformed cs tags
+            no_cs = root / "no_cs.paf"
+            no_cs.write_text(self._paf_row("r1", 2000, 0, 2000, 9000, 5000, 7000, 1840, 2000, mapq=60, tp="P"))
+            with self.assertRaisesRegex(ValueError, "lacks its required cs"):
+                list(paf_records(no_cs))
+            bad_cs = root / "bad_cs.paf"
+            bad_cs.write_text(self._paf_row("r1", 2000, 0, 2000, 9000, 5000, 7000, 1840, 2000, mapq=60, tp="P", cs="=AC~gt20ag"))
+            with self.assertRaisesRegex(ValueError, "Unsupported or malformed cs"):
+                list(paf_records(bad_cs))
+            # 2) require_cs=False parses exact matches/block and tp without cs
+            recs = list(paf_records(no_cs, require_cs=False))
+            self.assertEqual(len(recs), 1)
+            self.assertAlmostEqual(recs[0]["identity"], 1840 / 2000)
+            self.assertTrue(recs[0]["primary"])
+            self.assertIsNone(recs[0]["ops"])
+            # 3) _align(include_cs=False) still rejects malformed rows (<12 cols or bad coords) without publishing receipt
+            verifier, _, _, _, hifi, _ = self._make_overlap_fixture(root)
+            ref = root / "ref.fa"
+            ref.write_text(">seam\n" + "ACGT" * 500 + "\n")
+            for label, bad_payload, err_re in (
+                ("short_row", "r1\t2000\t0\t2000\t+\tseam\t2000\t0\t2000\n", "Malformed junction PAF"),
+                ("bad_coords", self._paf_row("r1", 2000, 1500, 1000, 2000, 0, 1000, 900, 1000), "Inconsistent junction PAF"),
+            ):
+                out_dir = root / f"bad_{label}"
+                out_dir.mkdir()
+                def bad_run(cmd, stdout=None, stderr=None, check=False, payload=bad_payload):
+                    stdout.write(payload.encode())
+                    return subprocess.CompletedProcess(cmd, 0)
+                with patch("JunctionRepair.subprocess.run", side_effect=bad_run), \
+                     self.assertRaisesRegex(ValueError, err_re):
+                    verifier._align(out_dir, "seam-hifi", ref, hifi, "map-hifi", include_cs=False)
+                self.assertFalse((out_dir / "seam-hifi.paf").exists())
+                self.assertFalse((out_dir / "seam-hifi.json").exists())
+            # 4) Receipt identity for include_cs=True vs include_cs=False never collides
+            iso_dir = root / "receipt_iso"
+            iso_dir.mkdir()
+            valid_cs = self._paf_row("r1", 1000, 0, 1000, 2000, 0, 1000, 1000, 1000, mapq=60, tp="P", cs=":1000")
+            def ok_run(cmd, stdout=None, stderr=None, check=False):
+                stdout.write(valid_cs.encode())
+                return subprocess.CompletedProcess(cmd, 0)
+            with patch("JunctionRepair.subprocess.run", side_effect=ok_run):
+                verifier._align(iso_dir, "same-name", ref, hifi, "map-hifi", include_cs=True)
+                with self.assertRaisesRegex(ValueError, "Completed junction alignment changed"):
+                    verifier._align(iso_dir, "same-name", ref, hifi, "map-hifi", include_cs=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
