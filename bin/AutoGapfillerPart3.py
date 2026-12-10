@@ -63,7 +63,6 @@ class JobManager:
         self.gap_database_dir = Path(
             self.gap_config.get('gap_database_dir') or (self.gap_detection_dir / 'gapDataBase')
         )
-        self._genome_cache = {}
 
         # DEGAP.py 参数
         self.degap_params = dict(degap_params or {})
@@ -151,49 +150,65 @@ class JobManager:
             )
         return external_closed
 
-    def _extract_constituent_flanks(self, chrom, cg):
-        """Obtain exact unmerged left/right flanking sequences for a constituent gap."""
+    def _load_constituent_flanks_from_db(self, chrom, cg):
+        """Return (left_seq, right_seq) from gapDataBase if present and length-consistent, else None."""
         left_len = int(cg['left_len'])
         right_len = int(cg['right_len'])
         raw_id = cg.get('raw_id')
-        if raw_id is not None:
-            left_src = self.gap_database_dir / f"{chrom}.{raw_id}.left.fasta"
-            right_src = self.gap_database_dir / f"{chrom}.{raw_id}.right.fasta"
-            if left_src.is_file() and right_src.is_file():
-                from DirectBridge import fasta
-                l_recs = list(fasta(left_src))
-                r_recs = list(fasta(right_src))
-                if (len(l_recs) == 1 and len(r_recs) == 1
-                        and len(l_recs[0][1]) == left_len and len(r_recs[0][1]) == right_len):
-                    return l_recs[0][1], r_recs[0][1]
-        genome_file = self.gap_config.get('genome_file')
-        if not genome_file or not Path(genome_file).is_file():
-            raise FileNotFoundError(f"Cannot extract constituent flanks for {chrom}:{cg}: missing genome_file")
-        if chrom not in self._genome_cache:
+        if raw_id is None:
+            return None
+        left_src = self.gap_database_dir / f"{chrom}.{raw_id}.left.fasta"
+        right_src = self.gap_database_dir / f"{chrom}.{raw_id}.right.fasta"
+        if left_src.is_file() and right_src.is_file():
             from DirectBridge import fasta
-            for name, seq in fasta(genome_file):
-                if name == chrom:
-                    self._genome_cache[chrom] = seq
-                    break
-        chrom_seq = self._genome_cache.get(chrom)
-        if not chrom_seq:
-            raise ValueError(f"Chromosome {chrom} not found in {genome_file}")
-        start0 = int(cg['start']) - 1
-        end0 = int(cg['end'])
-        if start0 < left_len or end0 + right_len > len(chrom_seq):
-            raise ValueError(f"Constituent flank coordinates out of bounds for {chrom}:{cg}")
-        left_seq = chrom_seq[start0 - left_len : start0].upper()
-        right_seq = chrom_seq[end0 : end0 + right_len].upper()
+            l_recs = list(fasta(left_src))
+            r_recs = list(fasta(right_src))
+            if (len(l_recs) == 1 and len(r_recs) == 1
+                    and len(l_recs[0][1]) == left_len and len(r_recs[0][1]) == right_len):
+                return l_recs[0][1], r_recs[0][1]
+        return None
+
+    @staticmethod
+    def _validate_constituent_flanks(chrom, cg, left_seq, right_seq):
+        left_len = int(cg['left_len'])
+        right_len = int(cg['right_len'])
+        if left_seq is None or right_seq is None:
+            raise ValueError(f"Constituent flank coordinates out of bounds or chromosome missing for {chrom}:{cg}")
+        left_seq = left_seq.upper()
+        right_seq = right_seq.upper()
         if len(left_seq) != left_len or len(right_seq) != right_len or 'N' in left_seq or 'N' in right_seq:
             raise ValueError(f"Invalid constituent flank sequence for {chrom}:{cg}")
         return left_seq, right_seq
 
+    def _extract_constituent_flanks(self, chrom, cg):
+        """Obtain exact unmerged left/right flanking sequences for a constituent gap in bounded RAM."""
+        from_db = self._load_constituent_flanks_from_db(chrom, cg)
+        if from_db is not None:
+            return from_db
+        genome_file = self.gap_config.get('genome_file')
+        if not genome_file or not Path(genome_file).is_file():
+            raise FileNotFoundError(f"Cannot extract constituent flanks for {chrom}:{cg}: missing genome_file")
+        left_len = int(cg['left_len'])
+        right_len = int(cg['right_len'])
+        start0 = int(cg['start']) - 1
+        end0 = int(cg['end'])
+        if start0 < left_len:
+            raise ValueError(f"Constituent flank coordinates out of bounds for {chrom}:{cg}")
+        from DirectBridge import fetch_fasta_intervals
+        l_key = (chrom, start0 - left_len, start0)
+        r_key = (chrom, end0, end0 + right_len)
+        fetched = fetch_fasta_intervals(genome_file, (l_key, r_key))
+        return self._validate_constituent_flanks(chrom, cg, fetched.get(l_key), fetched.get(r_key))
+
     def setup_constituent_fallback_jobs(self, parent_jobs, *, setup_threads=None):
-        """Materialize individual unmerged constituent gap jobs for failed/invalid merged gaps."""
+        """Materialize individual unmerged constituent gap jobs for failed merged gaps."""
         from ExtensionFamilies import atomic_json
         from FamilyTools import content_hash
         self._has_prepared_reads = self._detect_prepared_reads()
-        sub_jobs = []
+        planned = []
+        flanks_by_job = {}
+        pending_genome = []
+        needed_intervals = []
         for parent_job in parent_jobs:
             chrom = parent_job['chromosome']
             parent_gap_id = parent_job['gap_id']
@@ -203,52 +218,82 @@ class JobManager:
             for sub_idx, cg in enumerate(constituents, 1):
                 sub_gap_id = f"{parent_gap_id}_sub{sub_idx}"
                 sub_job_name = f"{chrom}.{sub_gap_id}.bidirectional"
-                sub_dir = self.output_dir / sub_job_name
-                sub_dir.mkdir(parents=True, exist_ok=True)
-                self._create_symlinks(sub_dir)
-                left_seq, right_seq = self._extract_constituent_flanks(chrom, cg)
-                for fname, header, body in (
-                    ('seqleft.fasta', f"{chrom}.{sub_gap_id}.left", left_seq),
-                    ('seqright.fasta', f"{chrom}.{sub_gap_id}.right", right_seq),
-                ):
-                    target = sub_dir / fname
-                    payload = f">{header}\n{body}\n"
-                    if target.exists():
-                        tmp_check = sub_dir / f".{fname}.check"
-                        tmp_check.write_text(payload)
-                        try:
-                            if content_hash(tmp_check) != content_hash(target):
-                                raise ValueError(f"Gap flank changed; use a new job directory: {target}")
-                        finally:
-                            tmp_check.unlink(missing_ok=True)
-                    else:
-                        target.write_text(payload)
-                if getattr(self, 'gap_config', {}).get('genome_file'):
-                    atomic_json(sub_dir / 'bridge-locus.json', dict(
-                        chromosome=chrom,
-                        gap_span0=[cg['start'] - 1, cg['end']],
-                        internal_islands=False,
-                        certify_locus=bool(parent_job.get('certify_locus')),
-                    ))
-                self._generate_run_script(sub_dir, 'bidirectional')
-                sub_jobs.append({
-                    'job_name': sub_job_name,
-                    'job_dir': str(sub_dir.resolve()),
-                    'chromosome': chrom,
-                    'gap_id': sub_gap_id,
-                    'direction': 'bidirectional',
-                    'gap_info': {
-                        'id': sub_gap_id,
-                        **({'raw_id': cg['raw_id']} if 'raw_id' in cg else {}),
-                        'start': cg['start'],
-                        'end': cg['end'],
-                        'gap_len': cg['gap_len'],
-                        'left_len': cg['left_len'],
-                        'right_len': cg['right_len'],
-                    },
-                    'certify_locus': bool(parent_job.get('certify_locus')),
-                    'fallback_from': parent_job['job_name'],
-                })
+                planned.append((parent_job, chrom, sub_gap_id, sub_job_name, cg))
+                from_db = self._load_constituent_flanks_from_db(chrom, cg)
+                if from_db is not None:
+                    flanks_by_job[sub_job_name] = from_db
+                else:
+                    left_len = int(cg['left_len'])
+                    right_len = int(cg['right_len'])
+                    start0 = int(cg['start']) - 1
+                    end0 = int(cg['end'])
+                    if start0 < left_len:
+                        raise ValueError(f"Constituent flank coordinates out of bounds for {chrom}:{cg}")
+                    l_key = (chrom, start0 - left_len, start0)
+                    r_key = (chrom, end0, end0 + right_len)
+                    needed_intervals.append(l_key)
+                    needed_intervals.append(r_key)
+                    pending_genome.append((sub_job_name, chrom, cg, l_key, r_key))
+        if pending_genome:
+            genome_file = self.gap_config.get('genome_file')
+            if not genome_file or not Path(genome_file).is_file():
+                _, chrom0, cg0, _, _ = pending_genome[0]
+                raise FileNotFoundError(f"Cannot extract constituent flanks for {chrom0}:{cg0}: missing genome_file")
+            from DirectBridge import fetch_fasta_intervals
+            fetched = fetch_fasta_intervals(genome_file, needed_intervals)
+            for sub_job_name, chrom, cg, l_key, r_key in pending_genome:
+                flanks_by_job[sub_job_name] = self._validate_constituent_flanks(
+                    chrom, cg, fetched.get(l_key), fetched.get(r_key)
+                )
+
+        sub_jobs = []
+        for parent_job, chrom, sub_gap_id, sub_job_name, cg in planned:
+            sub_dir = self.output_dir / sub_job_name
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            self._create_symlinks(sub_dir)
+            left_seq, right_seq = flanks_by_job[sub_job_name]
+            for fname, header, body in (
+                ('seqleft.fasta', f"{chrom}.{sub_gap_id}.left", left_seq),
+                ('seqright.fasta', f"{chrom}.{sub_gap_id}.right", right_seq),
+            ):
+                target = sub_dir / fname
+                payload = f">{header}\n{body}\n"
+                if target.exists():
+                    tmp_check = sub_dir / f".{fname}.check"
+                    tmp_check.write_text(payload)
+                    try:
+                        if content_hash(tmp_check) != content_hash(target):
+                            raise ValueError(f"Gap flank changed; use a new job directory: {target}")
+                    finally:
+                        tmp_check.unlink(missing_ok=True)
+                else:
+                    target.write_text(payload)
+            if getattr(self, 'gap_config', {}).get('genome_file'):
+                atomic_json(sub_dir / 'bridge-locus.json', dict(
+                    chromosome=chrom,
+                    gap_span0=[cg['start'] - 1, cg['end']],
+                    internal_islands=False,
+                    certify_locus=bool(parent_job.get('certify_locus')),
+                ))
+            self._generate_run_script(sub_dir, 'bidirectional')
+            sub_jobs.append({
+                'job_name': sub_job_name,
+                'job_dir': str(sub_dir.resolve()),
+                'chromosome': chrom,
+                'gap_id': sub_gap_id,
+                'direction': 'bidirectional',
+                'gap_info': {
+                    'id': sub_gap_id,
+                    **({'raw_id': cg['raw_id']} if 'raw_id' in cg else {}),
+                    'start': cg['start'],
+                    'end': cg['end'],
+                    'gap_len': cg['gap_len'],
+                    'left_len': cg['left_len'],
+                    'right_len': cg['right_len'],
+                },
+                'certify_locus': bool(parent_job.get('certify_locus')),
+                'fallback_from': parent_job['job_name'],
+            })
         if sub_jobs:
             self._prepare_job_plans(sub_jobs, setup_threads=setup_threads)
         return sub_jobs
@@ -849,7 +894,7 @@ class GapFillingAnalyzer:
 
 
 def _merged_job_needs_fallback(job_entry):
-    """Return (needs_fallback, replace_invalid_closed) for a merged short-island gap job."""
+    """Return (needs_fallback, invalid_closed) for a merged short-island gap job."""
     if job_entry.get('direction') != 'bidirectional':
         return False, False
     gap_info = job_entry.get('gap_info') or {}
@@ -1493,19 +1538,23 @@ class JobExecutor:
             raise RuntimeError(f"AutoGapfiller could not verify or finish family jobs: {detail}")
 
         # Short-island merged-gap safe fallback: for merged gaps with internal_islands
-        # and constituent_gaps that failed to close or closed without preserving/proving
-        # the internal island(s), run individual unmerged constituent gap sub-jobs.
+        # and constituent_gaps that failed to close, run individual unmerged constituent
+        # gap sub-jobs. Never omit a job_manager_config.json job from gap_filling_results.json;
+        # fail closed explicitly if a stale/pre-patch merged directory sealed an invalid closure.
         existing_fallback_parents = {
             j.get('fallback_from')
             for j in self.job_config.get('jobs', [])
             if j.get('fallback_from')
         }
         fallback_parents = []
-        invalid_closed_parents = set()
         for job_entry in list(self.job_config.get('jobs', [])):
-            needs_fb, replace_invalid = _merged_job_needs_fallback(job_entry)
-            if replace_invalid:
-                invalid_closed_parents.add(job_entry['job_name'])
+            needs_fb, invalid_closed = _merged_job_needs_fallback(job_entry)
+            if invalid_closed:
+                raise RuntimeError(
+                    f"Merged short-island gap job {job_entry['job_name']} sealed an invalid "
+                    f"closed family-result.json without preserving or certifying its internal "
+                    f"island(s); reset or remove {job_entry['job_dir']} and re-run."
+                )
             if needs_fb and job_entry['job_name'] not in existing_fallback_parents:
                 fallback_parents.append(job_entry)
         if fallback_parents:
@@ -1524,11 +1573,7 @@ class JobExecutor:
         for job in self.skipped_jobs:
             execution_results[job['job_name']] = 'skipped'
 
-        jobs_to_analyze = [
-            j for j in self.job_config.get('jobs', [])
-            if j['job_name'] not in invalid_closed_parents
-        ]
-        analyzer.analyze_all_gaps(jobs_to_analyze, execution_results)
+        analyzer.analyze_all_gaps(self.job_config.get('jobs', []), execution_results)
 
         # 保存统计结果到 JSON 文件
         results_file = self.gap_filling_dir / 'gap_filling_results.json'

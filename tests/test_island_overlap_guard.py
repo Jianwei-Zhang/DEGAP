@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -755,13 +756,39 @@ class Pillar2ShortIslandFallbackAndCGATAdmissionTests(unittest.TestCase):
             )
             self.assertTrue(db.bridge_preserves_or_proves_islands(ext_bridge_ok, [fx["island"]]))
 
-            # Now test Part 3 safety-net fallback when merged job closed without preserving island
+            # Case 1a: Stale/pre-patch merged directory with invalid closed family-result.json MUST fail closed!
+            manager = part3.JobManager(str(root), {"thread": "1"})
+            manager.setup_jobs()
+            executor = part3.JobExecutor(str(root), workers=1, total_cpu=1)
+
+            def fake_run_stale_invalid_closed(job_info):
+                job = job_info["job"]
+                jdir = Path(job["job_dir"])
+                jname = job["job_name"]
+                lseq = next(db.fasta(jdir / "seqleft.fasta"))[1]
+                rseq = next(db.fasta(jdir / "seqright.fasta"))[1]
+                _write_family_publication(
+                    jdir, closed=True, left_seq=lseq, right_seq=rseq, insert_seq=swallowed_fill,
+                    bridge={"bridge_method": "external_contig_bridge", "confidence_tier": "assembly_dual_anchor"},
+                    total_rounds=0,
+                )
+                return {"job_name": jname, "status": "success", "elapsed_time": 0.1, "job_dir": str(jdir)}
+
+            with patch.object(executor, "_run_single_job", side_effect=fake_run_stale_invalid_closed):
+                with self.assertRaisesRegex(RuntimeError, "invalid closed family-result.json"):
+                    executor.execute_jobs()
+
+        # Case 1b: Island-swallowing external bridge is rejected inside FamilyGap -> parent ends non-closed,
+        # triggers constituent fallback, preserves strict 1-to-1 job/report parity, and passes Part4 + CGAT!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = self._setup_pipeline_fixture(root, island_len=2330, include_normal_gap=False)
             manager = part3.JobManager(str(root), {"thread": "1"})
             manager.setup_jobs()
             executor = part3.JobExecutor(str(root), workers=1, total_cpu=1)
             executed = []
 
-            def fake_run_swallow(job_info):
+            def fake_run_swallow_rejected(job_info):
                 job = job_info["job"]
                 jdir = Path(job["job_dir"])
                 jname = job["job_name"]
@@ -769,12 +796,9 @@ class Pillar2ShortIslandFallbackAndCGATAdmissionTests(unittest.TestCase):
                 lseq = next(db.fasta(jdir / "seqleft.fasta"))[1]
                 rseq = next(db.fasta(jdir / "seqright.fasta"))[1]
                 if jname == "chr1.1.bidirectional":
-                    _write_family_publication(
-                        jdir, closed=True, left_seq=lseq, right_seq=rseq, insert_seq=swallowed_fill,
-                        bridge={"bridge_method": "external_contig_bridge", "confidence_tier": "assembly_dual_anchor"},
-                        total_rounds=0,
-                    )
-                    return {"job_name": jname, "status": "success", "elapsed_time": 0.1, "job_dir": str(jdir)}
+                    _write_family_publication(jdir, closed=False, left_seq=lseq, right_seq=rseq, status="exhausted")
+                    return {"job_name": jname, "status": "failed", "elapsed_time": 0.1,
+                            "job_dir": str(jdir), "error": "Family search ended: exhausted"}
                 if jname == "chr1.1_sub1.bidirectional":
                     _write_family_publication(jdir, closed=False, left_seq=lseq, right_seq=rseq, status="exhausted")
                     return {"job_name": jname, "status": "failed", "elapsed_time": 0.1,
@@ -784,7 +808,7 @@ class Pillar2ShortIslandFallbackAndCGATAdmissionTests(unittest.TestCase):
                     return {"job_name": jname, "status": "success", "elapsed_time": 0.1, "job_dir": str(jdir)}
                 raise AssertionError(f"Unexpected job: {jname}")
 
-            with patch.object(executor, "_run_single_job", side_effect=fake_run_swallow):
+            with patch.object(executor, "_run_single_job", side_effect=fake_run_swallow_rejected):
                 exec_swallow = executor.execute_jobs()
 
             ran_swallow = [r["job_name"] for r in exec_swallow["completed_jobs"] + exec_swallow["failed_jobs"]]
@@ -792,9 +816,15 @@ class Pillar2ShortIslandFallbackAndCGATAdmissionTests(unittest.TestCase):
                 sorted(ran_swallow),
                 sorted(["chr1.1.bidirectional", "chr1.1_sub1.bidirectional", "chr1.1_sub2.bidirectional"]),
             )
+            jm_cfg = json.loads((root / "03.gap_filling" / "job_manager_config.json").read_text())
             results_json = json.loads((root / "03.gap_filling" / "gap_filling_results.json").read_text())
-            # Invalid merged fill was replaced in gap_filling_results.json by the two constituent gap rows!
-            self.assertEqual([g["gap_id"] for g in results_json["gaps"]], ["1_sub1", "1_sub2"])
+            # Strict 1-to-1 parity: parent (unfilled) + both constituent sub-jobs present!
+            self.assertEqual([g["gap_id"] for g in results_json["gaps"]], [1, "1_sub1", "1_sub2"])
+            self.assertEqual(len(jm_cfg["jobs"]), len(results_json["gaps"]))
+            self.assertEqual(results_json["summary"]["total_gaps"], len(jm_cfg["jobs"]))
+            self.assertFalse(results_json["gaps"][0]["filled"])
+            self.assertFalse(results_json["gaps"][1]["filled"])
+            self.assertTrue(results_json["gaps"][2]["filled"])
 
             integrator = part4.GenomeIntegrator(str(root))
             integrator.integrate()
@@ -1026,6 +1056,511 @@ class Pillar2ShortIslandFallbackAndCGATAdmissionTests(unittest.TestCase):
                 insert_seq=cert_fill, bridge=cert_bridge, total_rounds=0,
             )
             self.assertEqual(part3._merged_job_needs_fallback(parent), (True, True))
+
+
+class CarbonReviewRound2RegressionTests(unittest.TestCase):
+    """Regressions closing Carbon High review findings P1-1, P1-2, P1-3, and P2-1."""
+
+    @staticmethod
+    def _write_wrapped_fasta_with_optional_fai(path, records, *, wrap=80, write_fai=False):
+        """Write multi-chromosome FASTA and optionally a standard .fai index."""
+        fai_rows = []
+        with open(path, "wb") as fh:
+            for name, seq in records:
+                fh.write(f">{name}\n".encode("utf-8"))
+                seq_off = fh.tell()
+                seq_bytes = seq.encode("utf-8")
+                if wrap:
+                    for i in range(0, len(seq_bytes), wrap):
+                        fh.write(seq_bytes[i : i + wrap] + b"\n")
+                    line_bases = wrap
+                    line_bytes = wrap + 1
+                else:
+                    fh.write(seq_bytes + b"\n")
+                    line_bases = len(seq_bytes)
+                    line_bytes = len(seq_bytes) + 1
+                fai_rows.append(f"{name}\t{len(seq_bytes)}\t{seq_off}\t{line_bases}\t{line_bytes}\n")
+        if write_fai:
+            Path(str(path) + ".fai").write_text("".join(fai_rows))
+
+    def test_p1_1_bounded_memory_island_and_constituent_flank_extraction(self):
+        """P1-1: <1 MB bounded RAM for extract_baseline_internal_islands (with/without .fai, wrapped/unwrapped)
+        and JobManager constituent flank extraction across multi-chromosomes without _genome_cache."""
+        import AutoGapfillerPart2 as part2
+        import AutoGapfillerPart3 as part3
+        import DirectBridge as db
+
+        rng = random.Random(202612201)
+        chrom_pad_len = 1_500_000  # 1.5 MB per chromosome (4 chroms = 6 MB total)
+        pad_block = _dna(rng, 10_000)
+        pad = pad_block * (chrom_pad_len // len(pad_block))
+
+        flank_l2 = _dna(rng, 6000)
+        island2 = _dna(rng, 2100)
+        flank_r2 = _dna(rng, 6000)
+        chr2_seq = pad + flank_l2 + ("N" * 100) + island2 + ("N" * 100) + flank_r2
+
+        flank_l4 = _dna(rng, 6000)
+        island4 = _dna(rng, 2200)
+        flank_r4 = _dna(rng, 6000)
+        chr4_seq = pad + flank_l4 + ("N" * 100) + island4 + ("N" * 100) + flank_r4
+
+        records = [("chr1", pad), ("chr2", chr2_seq), ("chr3", pad), ("chr4", chr4_seq)]
+        gap2_span0 = [len(pad) + 6000, len(pad) + 6000 + 100 + len(island2) + 100]
+        gap4_span0 = [len(pad) + 6000, len(pad) + 6000 + 100 + len(island4) + 100]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            genome_path = root / "genome.fa"
+            self._write_wrapped_fasta_with_optional_fai(genome_path, records, wrap=80, write_fai=False)
+
+            # 1) extract_baseline_internal_islands WITHOUT .fai: peak RAM << 1 chromosome (1.5 MB)
+            tracemalloc.start()
+            try:
+                islands_no_fai = db.extract_baseline_internal_islands(genome_path, "chr4", gap4_span0)
+                _, peak_no_fai = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(islands_no_fai, [island4])
+            self.assertLess(peak_no_fai, 512 * 1024, f"Expected <512 KiB peak without .fai, got {peak_no_fai}")
+
+            # 2) JobManager setup_constituent_fallback_jobs WITHOUT gapDataBase and WITHOUT .fai
+            preproc = root / "01.reads_preprocessor"
+            (preproc / "processed_reads").mkdir(parents=True)
+            (preproc / "preprocessing_config.json").write_text(json.dumps({
+                "hifi_stats": {"SeedLength": 6000},
+                "ont_stats": {"SeedLength": 6000},
+            }))
+            part2.GapDetector(str(genome_path), str(root)).detect()
+            shutil.rmtree(root / "02.gap_detection" / "gapDataBase")
+
+            manager = part3.JobManager(str(root), {"thread": "1"})
+            self.assertFalse(hasattr(manager, "_genome_cache"))
+            manager.setup_jobs()
+            parents = [j for j in manager.job_dirs if j["chromosome"] in ("chr2", "chr4")]
+            self.assertEqual(len(parents), 2)
+
+            tracemalloc.start()
+            try:
+                sub_jobs = manager.setup_constituent_fallback_jobs(parents, setup_threads=1)
+                curr_fb, peak_fb = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(len(sub_jobs), 4)
+            self.assertLess(peak_fb, 1024 * 1024, f"Expected <1 MiB peak for fallback setup, got {peak_fb}")
+            self.assertLess(curr_fb, 512 * 1024, f"Expected no retained genome cache, got {curr_fb}")
+            by_name = {j["job_name"]: Path(j["job_dir"]) for j in sub_jobs}
+            self.assertEqual(next(db.fasta(by_name["chr2.1_sub1.bidirectional"] / "seqleft.fasta"))[1], flank_l2)
+            self.assertEqual(next(db.fasta(by_name["chr2.1_sub1.bidirectional"] / "seqright.fasta"))[1], island2)
+            self.assertEqual(next(db.fasta(by_name["chr2.1_sub2.bidirectional"] / "seqleft.fasta"))[1], island2)
+            self.assertEqual(next(db.fasta(by_name["chr2.1_sub2.bidirectional"] / "seqright.fasta"))[1], flank_r2)
+            self.assertEqual(next(db.fasta(by_name["chr4.1_sub1.bidirectional"] / "seqleft.fasta"))[1], flank_l4)
+            self.assertEqual(next(db.fasta(by_name["chr4.1_sub1.bidirectional"] / "seqright.fasta"))[1], island4)
+            self.assertEqual(next(db.fasta(by_name["chr4.1_sub2.bidirectional"] / "seqleft.fasta"))[1], island4)
+            self.assertEqual(next(db.fasta(by_name["chr4.1_sub2.bidirectional"] / "seqright.fasta"))[1], flank_r4)
+
+            # 3) WITH .fai: verify .fai fast-path is taken and peak RAM stays tiny (<256 KiB)
+            self._write_wrapped_fasta_with_optional_fai(genome_path, records, wrap=80, write_fai=True)
+            fai_hits = []
+            orig_fai_fn = db._fetch_fasta_intervals_via_fai
+
+            def spy_fai(path, by_chrom):
+                res = orig_fai_fn(path, by_chrom)
+                fai_hits.append(res is not None)
+                return res
+
+            with patch.object(db, "_fetch_fasta_intervals_via_fai", side_effect=spy_fai):
+                tracemalloc.start()
+                try:
+                    islands_fai = db.extract_baseline_internal_islands(genome_path, "chr4", gap4_span0)
+                    flanks_fai = manager._extract_constituent_flanks(
+                        "chr2", parents[0]["gap_info"]["constituent_gaps"][0]
+                    )
+                    _, peak_fai = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+            self.assertEqual(fai_hits, [True, True])
+            self.assertEqual(islands_fai, [island4])
+            self.assertEqual(flanks_fai, (flank_l2, island2))
+            self.assertLess(peak_fai, 256 * 1024, f"Expected <256 KiB peak with .fai, got {peak_fai}")
+
+            # 4) Unwrapped single-line FASTA WITHOUT .fai: still strictly <512 KiB peak!
+            unwrapped = root / "unwrapped.fa"
+            self._write_wrapped_fasta_with_optional_fai(unwrapped, records, wrap=None, write_fai=False)
+            tracemalloc.start()
+            try:
+                islands_unwrapped = db.extract_baseline_internal_islands(unwrapped, "chr2", gap2_span0)
+                _, peak_unwrapped = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(islands_unwrapped, [island2])
+            self.assertLess(peak_unwrapped, 512 * 1024, f"Expected <512 KiB peak on unwrapped FASTA, got {peak_unwrapped}")
+
+    def test_p1_2_iupac_island_parity_and_strict_1to1_output_retention_and_cgat_capture(self):
+        """P1-2: IUPAC 'R' inside a 2,000 bp island stays 1 island across Part2/DirectBridge/BoundaryVerifier/FamilyGap,
+        refuses invalid closure, and preserves strict 1-to-1 job_manager_config <-> gap_filling_results parity for
+        OutputRetention.clean_auto(level=2) AND CGAT refinement_native_checkpoint.capture()."""
+        import AutoGapfillerPart2 as part2
+        import AutoGapfillerPart3 as part3
+        import AutoGapfillerPart4 as part4
+        import DirectBridge as db
+        import OutputRetention
+        from ExtensionFamilies import Connection, Version
+        from JunctionRepair import BoundaryVerifier
+
+        rng = random.Random(202612202)
+        flank_l = _dna(rng, 6000)
+        island_r = _dna(rng, 1000) + "R" + _dna(rng, 999)
+        flank_r = _dna(rng, 6000)
+        island_resolved_a = island_r.replace("R", "A")
+        chr1_seq = flank_l + ("N" * 100) + island_r + ("N" * 100) + flank_r
+        gap_span0 = [6000, 6000 + 100 + len(island_r) + 100]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_root = Path(tmp)
+            if (CGAT_TOOLS / "workspace_layout.py").is_file() and str(CGAT_TOOLS) not in sys.path:
+                sys.path.insert(0, str(CGAT_TOOLS))
+            run_id = "run_p1_2"
+            if (CGAT_TOOLS / "workspace_layout.py").is_file():
+                from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
+                rel_tool = WorkspaceLayout.detect(ws_root).relative("04_refinement/" + TOOL_DIRECTORIES["degap"])
+                root = ws_root / rel_tool / "03_native" / run_id
+                job_log = ws_root / rel_tool / "02_jobs" / run_id / "native.log"
+            else:
+                root = ws_root / "native"
+                job_log = ws_root / "native.log"
+            root.mkdir(parents=True, exist_ok=True)
+            job_log.parent.mkdir(parents=True, exist_ok=True)
+            job_log.write_text("native degap log\n")
+
+            genome_path = root / "genome.fa"
+            genome_path.write_text(f">chr1\n{chr1_seq}\n")
+            preproc = root / "01.reads_preprocessor"
+            (preproc / "processed_reads").mkdir(parents=True)
+            (preproc / "preprocessing_config.json").write_text(json.dumps({
+                "hifi_stats": {"SeedLength": 6000},
+                "ont_stats": {"SeedLength": 6000},
+            }))
+
+            # 1) Part2 and DirectBridge MUST agree: 1 island of length 2,000 containing 'R'
+            part2.GapDetector(str(genome_path), str(root)).detect()
+            gap_cfg = json.loads((root / "02.gap_detection" / "gap_detection_config.json").read_text())
+            merged = gap_cfg["gaps_by_chromosome"]["chr1"]["gaps"][0]
+            self.assertEqual([i["length"] for i in merged["internal_islands"]], [2000])
+            self.assertEqual(merged["internal_islands"][0]["seq"], island_r)
+
+            extracted = db.extract_baseline_internal_islands(genome_path, "chr1", gap_span0)
+            self.assertEqual(extracted, [island_r])
+
+            # 2) Resolving 'R' -> 'A' MUST be rejected by BOTH DirectBridge and BoundaryVerifier!
+            resolved_insert = _dna(rng, 120) + island_resolved_a + _dna(rng, 120)
+            fake_consensus_bridge = (
+                {"seq": resolved_insert, "length": len(resolved_insert)},
+                {
+                    "bridge_method": "spanning_read_consensus",
+                    "confidence_tier": "multi_molecule",
+                    "polish_method": "anchored_poa",
+                    "alternative_clusters": [],
+                    "assessment": {
+                        "policy": "read-slippage-v1",
+                        "decision": "pass",
+                        "severe_dispersion": False,
+                        "winner_votes": 5,
+                        "locus_proof": {"molecules": [{"id": "m1"}, {"id": "m2"}, {"id": "m3"}]},
+                    },
+                },
+            )
+            self.assertFalse(db.bridge_preserves_or_proves_islands(fake_consensus_bridge, extracted))
+
+            bv_dir = ws_root / "bv_check"
+            bv_dir.mkdir()
+            lp0 = bv_dir / "L0.fa"
+            rp0 = bv_dir / "R0.fa"
+            lp0.write_text(f">L0\n{flank_l}\n")
+            rp0.write_text(f">R0\n{flank_r}\n")
+            draft = flank_l + resolved_insert + flank_r
+            lp1 = bv_dir / "L1.fa"
+            lp1.write_text(f">L1\n{flank_l + resolved_insert + flank_r[:1000]}\n")
+            lv = Version.capture("L", 1, lp1)
+            rv = Version.capture("R", 0, rp0)
+            cand = Connection(
+                "L", 1, "R", 0, 100.0, 1000, 0,
+                len(flank_l) + len(resolved_insert), len(flank_l) + len(resolved_insert) + 1000,
+                0, 1000, {},
+            )
+            base = SimpleNamespace(
+                thread=1,
+                reads_info={},
+                tandem_baseline=str(genome_path),
+                chromosome="chr1",
+                gap_span0=gap_span0,
+                internal_islands=True,
+            )
+            verifier = BoundaryVerifier(
+                base, [("L", "rightward", str(lp0)), ("R", "leftward", str(rp0))], bv_dir / "junctions"
+            )
+            verifier.tool = "/fake/minimap2"
+            verifier.tool_hash = "fake-tool-hash"
+            paf = (
+                Pillar1JunctionOverlapGuardTests._paf_row(
+                    "L", len(flank_l), 0, len(flank_l), "draft", len(draft),
+                    0, len(flank_l), len(flank_l), len(flank_l), cs=f":{len(flank_l)}",
+                )
+                + Pillar1JunctionOverlapGuardTests._paf_row(
+                    "R", len(flank_r), 0, len(flank_r), "draft", len(draft),
+                    len(flank_l) + len(resolved_insert), len(draft),
+                    len(flank_r), len(flank_r), cs=f":{len(flank_r)}",
+                )
+            )
+            with patch(
+                "JunctionRepair.subprocess.run",
+                side_effect=lambda cmd, stdout=None, stderr=None, check=False: (
+                    stdout.write(paf.encode()),
+                    subprocess.CompletedProcess(cmd, 0),
+                )[1],
+            ):
+                hit, reason = verifier(cand, lv, rv, bv_dir)
+            self.assertIsNone(hit)
+            self.assertEqual(reason, "merged_gap_does_not_preserve_internal_islands")
+
+            # 3) End-to-end Part3 fallback + Part4 + OutputRetention.clean_auto(level=2) + CGAT capture()
+            fill_sub1 = _dna(rng, 250)
+            manager = part3.JobManager(str(root), {"thread": "1"})
+            manager.setup_jobs()
+            executor = part3.JobExecutor(str(root), workers=1, total_cpu=1)
+
+            def fake_run(job_info):
+                job = job_info["job"]
+                jdir = Path(job["job_dir"])
+                jname = job["job_name"]
+                lseq = next(db.fasta(jdir / "seqleft.fasta"))[1]
+                rseq = next(db.fasta(jdir / "seqright.fasta"))[1]
+                if jname == "chr1.1.bidirectional":
+                    _write_family_publication(jdir, closed=False, left_seq=lseq, right_seq=rseq, status="exhausted")
+                    return {"job_name": jname, "status": "failed", "elapsed_time": 0.1,
+                            "job_dir": str(jdir), "error": "Family search ended: exhausted"}
+                if jname == "chr1.1_sub1.bidirectional":
+                    self.assertEqual(rseq, island_r)
+                    _write_family_publication(jdir, closed=True, left_seq=lseq, right_seq=rseq, insert_seq=fill_sub1)
+                    return {"job_name": jname, "status": "success", "elapsed_time": 0.1, "job_dir": str(jdir)}
+                if jname == "chr1.1_sub2.bidirectional":
+                    self.assertEqual(lseq, island_r)
+                    _write_family_publication(jdir, closed=False, left_seq=lseq, right_seq=rseq, status="exhausted")
+                    return {"job_name": jname, "status": "failed", "elapsed_time": 0.1,
+                            "job_dir": str(jdir), "error": "Family search ended: exhausted"}
+                raise AssertionError(f"Unexpected job: {jname}")
+
+            with patch.object(executor, "_run_single_job", side_effect=fake_run):
+                exec_res = executor.execute_jobs()
+
+            part4.GenomeIntegrator(str(root)).integrate()
+            summary_payload = {
+                "steps": {
+                    "step3": {"status": "completed", "result": exec_res},
+                    "step5": {"status": "skipped"},
+                }
+            }
+            (root / "autogapfiller_summary.json").write_text(json.dumps(summary_payload, indent=2))
+
+            jm_cfg = json.loads((root / "03.gap_filling" / "job_manager_config.json").read_text())
+            results_json = json.loads((root / "03.gap_filling" / "gap_filling_results.json").read_text())
+            self.assertEqual(len(jm_cfg["jobs"]), 3)
+            self.assertEqual(len(results_json["gaps"]), 3)
+            self.assertEqual(results_json["summary"]["total_gaps"], 3)
+            self.assertEqual(
+                {j["job_name"] for j in jm_cfg["jobs"]},
+                {f"{g['chromosome']}.{g['gap_id']}.bidirectional" for g in results_json["gaps"]},
+            )
+
+            # OutputRetention.clean_auto(level=2) MUST succeed cleanly!
+            OutputRetention.clean_auto(str(root), level=2)
+
+            # CGAT validate_native_job_summary + capture() MUST both pass cleanly!
+            if (CGAT_TOOLS / "refinement_native_checkpoint.py").is_file():
+                from refinement_native_checkpoint import capture, validate_native_job_summary
+                validated = validate_native_job_summary(summary_payload, jm_cfg)
+                self.assertEqual(validated["hard_failures"], [])
+                self.assertEqual(validated["total_jobs"], 3)
+                invocation = SimpleNamespace(
+                    required_outputs=[
+                        "03.gap_filling/gap_filling_results.json",
+                        "04.genome_integration/genome.filled.fasta",
+                    ],
+                    command=["degap"],
+                )
+                captured, _identities = capture(
+                    ws_root, "degap", run_id, root, invocation, 0, job_log, ["chr1"], {}, [], None, require_units=False
+                )
+                self.assertEqual(captured["native_jobs"]["total_jobs"], 3)
+                self.assertEqual(captured["native_jobs"]["hard_failures"], [])
+
+    def test_p1_3_part2_extracts_internal_islands_across_micro_n_and_short_seed_length(self):
+        """P1-3: Part2 preserves all non-N internal_islands when a <20 bp micro-N-run sits inside a <2,500 bp
+        merged span AND when SeedLength < distance < 2,500."""
+        import AutoGapfillerPart2 as part2
+        import AutoGapfillerPart3 as part3
+        import DirectBridge as db
+
+        rng = random.Random(202612203)
+
+        # Case A: 10 bp (<20 bp) micro-N-run between two 1,000 bp islands (distance = 2,010 < 2,500)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flank_l = _dna(rng, 4000)
+            isl1 = _dna(rng, 1000)
+            isl2 = _dna(rng, 1000)
+            flank_r = _dna(rng, 4000)
+            seq = flank_l + ("N" * 100) + isl1 + ("N" * 10) + isl2 + ("N" * 100) + flank_r
+            genome = root / "genome.fa"
+            genome.write_text(f">chr1\n{seq}\n")
+            preproc = root / "01.reads_preprocessor"
+            (preproc / "processed_reads").mkdir(parents=True)
+            (preproc / "preprocessing_config.json").write_text(json.dumps({
+                "hifi_stats": {"SeedLength": 4000},
+                "ont_stats": {"SeedLength": 4000},
+            }))
+
+            part2.GapDetector(str(genome), str(root)).detect()
+            cfg = json.loads((root / "02.gap_detection" / "gap_detection_config.json").read_text())
+            gaps = cfg["gaps_by_chromosome"]["chr1"]["gaps"]
+            self.assertEqual(len(gaps), 1)
+            merged = gaps[0]
+            self.assertEqual(len(merged["constituent_gaps"]), 2)
+            self.assertEqual(len(merged["internal_islands"]), 2)
+            self.assertEqual(merged["internal_islands"][0], {
+                "start": 4101, "end": 5100, "length": 1000, "seq": isl1,
+            })
+            self.assertEqual(merged["internal_islands"][1], {
+                "start": 5111, "end": 6110, "length": 1000, "seq": isl2,
+            })
+            self.assertEqual(
+                [i["seq"] for i in merged["internal_islands"]],
+                db.extract_baseline_internal_islands(genome, "chr1", [merged["start"] - 1, merged["end"]]),
+            )
+            # Verify Part3 bridge-locus.json marks internal_islands=True and fallback sub-jobs get exact flanks
+            manager = part3.JobManager(str(root), {"thread": "1"})
+            manager.setup_jobs()
+            locus = json.loads((root / "03.gap_filling" / "chr1.1.bidirectional" / "bridge-locus.json").read_text())
+            self.assertTrue(locus["internal_islands"])
+            sub_jobs = manager.setup_constituent_fallback_jobs(manager.job_dirs, setup_threads=1)
+            self.assertEqual(len(sub_jobs), 2)
+            self.assertEqual(next(db.fasta(Path(sub_jobs[0]["job_dir"]) / "seqright.fasta"))[1], isl1)
+            self.assertEqual(next(db.fasta(Path(sub_jobs[1]["job_dir"]) / "seqleft.fasta"))[1], isl2)
+
+        # Case B: SeedLength (1,800) < distance (2,200) < 2,500
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flank_l = _dna(rng, 4000)
+            island = _dna(rng, 2200)
+            flank_r = _dna(rng, 4000)
+            seq = flank_l + ("N" * 100) + island + ("N" * 100) + flank_r
+            genome = root / "genome.fa"
+            genome.write_text(f">chr1\n{seq}\n")
+            preproc = root / "01.reads_preprocessor"
+            (preproc / "processed_reads").mkdir(parents=True)
+            (preproc / "preprocessing_config.json").write_text(json.dumps({
+                "hifi_stats": {"SeedLength": 1800},
+                "ont_stats": {"SeedLength": 1800},
+            }))
+
+            part2.GapDetector(str(genome), str(root)).detect()
+            cfg = json.loads((root / "02.gap_detection" / "gap_detection_config.json").read_text())
+            gaps = cfg["gaps_by_chromosome"]["chr1"]["gaps"]
+            self.assertEqual(len(gaps), 1)
+            merged = gaps[0]
+            self.assertEqual(len(merged["internal_islands"]), 1)
+            self.assertEqual(merged["internal_islands"][0], {
+                "start": 4101, "end": 6300, "length": 2200, "seq": island,
+            })
+            self.assertEqual(
+                [i["seq"] for i in merged["internal_islands"]],
+                db.extract_baseline_internal_islands(genome, "chr1", [merged["start"] - 1, merged["end"]]),
+            )
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_p2_1_batch_plan_excludes_island_swallowing_external_contig_and_keeps_read_scan(self):
+        """P2-1: batch_plan() excludes external contigs that swallow a merged gap's internal island before
+        external_winners(), keeps that gap out of external_closed, and allows batch_read_plan() to scan reads."""
+        import DirectBridge as db
+
+        rng = random.Random(202612204)
+        flank_l = _dna(rng, 5000)
+        island = _dna(rng, 2330)
+        flank_r = _dna(rng, 5000)
+        swallowed_fill = _dna(rng, 2500)
+        preserving_fill = _dna(rng, 200) + island + _dna(rng, 200)
+
+        norm_l = _dna(rng, 5000)
+        norm_fill = _dna(rng, 600)
+        norm_r = _dna(rng, 5000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            merged_dir = root / "chr1.1.bidirectional"
+            norm_dir = root / "chr1.2.bidirectional"
+            merged_dir.mkdir()
+            norm_dir.mkdir()
+            (merged_dir / "seqleft.fasta").write_text(f">L1\n{flank_l}\n")
+            (merged_dir / "seqright.fasta").write_text(f">R1\n{flank_r}\n")
+            (norm_dir / "seqleft.fasta").write_text(f">L2\n{norm_l}\n")
+            (norm_dir / "seqright.fasta").write_text(f">R2\n{norm_r}\n")
+
+            jobs = [
+                {
+                    "job_name": "chr1.1.bidirectional",
+                    "job_dir": str(merged_dir),
+                    "gap_info": {
+                        "internal_islands": [{"start": 5101, "end": 7430, "length": len(island), "seq": island}]
+                    },
+                },
+                {
+                    "job_name": "chr1.2.bidirectional",
+                    "job_dir": str(norm_dir),
+                    "gap_info": {},
+                },
+            ]
+
+            # External pool: ctg_swallow spans chr1.1 (dropping island); ctg_norm spans chr1.2 (normal gap)
+            ext_pool = root / "external.fa"
+            ext_pool.write_text(
+                f">ctg_swallow\n{flank_l + swallowed_fill + flank_r}\n"
+                f">ctg_norm\n{norm_l + norm_fill + norm_r}\n"
+            )
+
+            external_closed = db.batch_plan(jobs, ext_pool, 500, 500000, 1, root, parallel=False)
+            self.assertNotIn("chr1.1.bidirectional", external_closed)
+            self.assertIn("chr1.2.bidirectional", external_closed)
+
+            plan1 = json.loads((merged_dir / "bridge-input.json").read_text())
+            plan2 = json.loads((norm_dir / "bridge-input.json").read_text())
+            self.assertIsNone(plan1["winner"])
+            self.assertIsNotNone(plan2["winner"])
+
+            # Verify batch_read_plan(..., skip_gaps=external_closed) DOES scan HiFi reads for chr1.1!
+            preproc = root / "01.reads_preprocessor"
+            (preproc / "processed_reads").mkdir(parents=True)
+            hifi_pool = preproc / "processed_reads" / "hifi_reads.fa"
+            hifi_pool.write_text(
+                f">hifi_preserve_1\n{flank_l + preserving_fill + flank_r}\n"
+                f">hifi_preserve_2\n{flank_l + preserving_fill + flank_r}\n"
+            )
+            db.batch_read_plan(jobs, preproc, 500, 500000, 1, root, skip_gaps=external_closed, parallel=False)
+            rplan1 = json.loads((merged_dir / "read-bridge-plan.json").read_text())
+            rplan2 = json.loads((norm_dir / "read-bridge-plan.json").read_text())
+            self.assertEqual(len(rplan1["candidates"]), 2)
+            self.assertEqual(rplan2["candidates"], [])
+
+            # Also verify an external contig that DOES uniquely preserve the island IS accepted by batch_plan!
+            ext_pool_ok = root / "external_ok.fa"
+            ext_pool_ok.write_text(
+                f">ctg_swallow\n{flank_l + swallowed_fill + flank_r}\n"
+                f">ctg_preserve\n{flank_l + preserving_fill + flank_r}\n"
+            )
+            closed_ok = db.batch_plan([jobs[0]], ext_pool_ok, 500, 500000, 1, root, parallel=False)
+            self.assertIn("chr1.1.bidirectional", closed_ok)
+            plan1_ok = json.loads((merged_dir / "bridge-input.json").read_text())
+            self.assertIsNotNone(plan1_ok["winner"])
+            self.assertEqual(plan1_ok["winner"][0]["id"], "ctg_preserve")
 
 
 if __name__ == "__main__":

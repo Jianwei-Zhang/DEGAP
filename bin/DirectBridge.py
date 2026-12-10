@@ -2154,6 +2154,248 @@ def verified_original_overlap(left_seq, right_seq, trim, left_overlap=None):
     )
 
 
+def _fetch_fasta_intervals_via_fai(path, by_chrom):
+    """O(1)-seek interval extraction via a fresh validated .fai index.
+
+    Returns dict[(chrom, start0, end0) -> seq_upper] or None to fall back to streaming.
+    """
+    src = Path(path)
+    fai = Path(str(src) + ".fai")
+    try:
+        if not fai.is_file():
+            return None
+        src_st = src.stat()
+        fai_st = fai.stat()
+        if fai_st.st_size == 0 or fai_st.st_mtime_ns < src_st.st_mtime_ns:
+            return None
+        wanted_bytes = {c.encode("utf-8") for c in by_chrom}
+        rows = {}
+        row_count = 0
+        max_expected_end = 0
+        max_nl_pad = 0
+        with fai.open("rb") as f_fai:
+            for raw_line in f_fai:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(b"\t")
+                if len(parts) < 5 or not parts[0]:
+                    return None
+                seq_len = int(parts[1])
+                seq_off = int(parts[2])
+                line_bases = int(parts[3])
+                line_bytes = int(parts[4])
+                if (
+                    seq_len < 0
+                    or seq_off <= 0
+                    or line_bases <= 0
+                    or line_bytes < line_bases
+                    or seq_off > src_st.st_size
+                ):
+                    return None
+                full_lines, rem = divmod(seq_len, line_bases)
+                nl_pad = line_bytes - line_bases
+                row_end = seq_off + full_lines * line_bytes + (rem + nl_pad if rem else 0)
+                if row_end > src_st.st_size + nl_pad + 4:
+                    return None
+                if row_end >= max_expected_end:
+                    max_expected_end = row_end
+                    max_nl_pad = nl_pad
+                row_count += 1
+                raw_name = parts[0]
+                if raw_name in wanted_bytes:
+                    name_str = raw_name.decode("utf-8")
+                    if name_str not in rows:
+                        rows[name_str] = (seq_len, seq_off, line_bases, line_bytes)
+        if row_count == 0 or abs(src_st.st_size - max_expected_end) > max_nl_pad + 4:
+            return None
+
+        results = {}
+        with src.open("rb") as f_src:
+            for chrom, spans in by_chrom.items():
+                meta = rows.get(chrom)
+                if meta is None:
+                    continue
+                seq_len, seq_off, line_bases, line_bytes = meta
+                hdr_off = _find_header_offset_before(f_src, seq_off)
+                if hdr_off is None:
+                    return None
+                f_src.seek(hdr_off)
+                header = f_src.readline()
+                if not header.startswith(b">"):
+                    return None
+                hdr_parts = header[1:].split()
+                if not hdr_parts or hdr_parts[0].decode("utf-8") != chrom or f_src.tell() != seq_off:
+                    return None
+                for start0, end0 in spans:
+                    if end0 > seq_len:
+                        continue
+                    if start0 == end0:
+                        results[(chrom, start0, end0)] = ""
+                        continue
+                    b_start = seq_off + (start0 // line_bases) * line_bytes + (start0 % line_bases)
+                    last = end0 - 1
+                    b_last = seq_off + (last // line_bases) * line_bytes + (last % line_bases)
+                    n_bytes = b_last - b_start + 1
+                    if b_start < seq_off or b_last >= src_st.st_size or n_bytes < (end0 - start0):
+                        return None
+                    f_src.seek(b_start)
+                    raw = f_src.read(n_bytes)
+                    if len(raw) != n_bytes or b">" in raw:
+                        return None
+                    cleaned = raw.translate(None, _FASTA_WS_TABLE)
+                    if len(cleaned) != end0 - start0:
+                        return None
+                    results[(chrom, start0, end0)] = cleaned.decode("utf-8").upper()
+        return results
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def fetch_fasta_intervals(fasta_path, intervals, *, chunk_size=65536):
+    """Fetch exact uppercase [start0, end0) slices from a FASTA in <1 MB RAM.
+
+    Uses O(1) byte-offset seeking when a fresh validated `<fasta>.fai` exists;
+    otherwise performs a single bounded streaming pass that skips non-target
+    chromosomes without buffering, accumulates only bytes overlapping requested
+    intervals, and exits immediately once all requested intervals are satisfied.
+    """
+    by_chrom = {}
+    for chrom, start0, end0 in intervals:
+        s0, e0 = int(start0), int(end0)
+        if not chrom or s0 < 0 or e0 < s0:
+            continue
+        by_chrom.setdefault(chrom, set()).add((s0, e0))
+    if not by_chrom:
+        return {}
+    by_chrom_sorted = {c: sorted(spans) for c, spans in by_chrom.items()}
+
+    via_fai = _fetch_fasta_intervals_via_fai(fasta_path, by_chrom_sorted)
+    if via_fai is not None:
+        return via_fai
+
+    results = {}
+    remaining = set(by_chrom_sorted)
+    current_chrom = None
+    active = False
+    chrom_offset = 0
+    chrom_intervals = ()
+    max_end = 0
+    next_idx = 0
+    open_intervals = []
+    buffers = {}
+
+    def _finalize_current():
+        nonlocal active, open_intervals, buffers
+        if not active or current_chrom is None:
+            return
+        for s0, e0 in chrom_intervals:
+            if e0 <= chrom_offset:
+                chunks = buffers.get((s0, e0))
+                if chunks is not None:
+                    seq = b"".join(chunks).decode("utf-8").upper()
+                    if len(seq) == e0 - s0:
+                        results[(current_chrom, s0, e0)] = seq
+        remaining.discard(current_chrom)
+        active = False
+        open_intervals = []
+        buffers = {}
+
+    def _start_chrom(name):
+        nonlocal current_chrom, active, chrom_offset, chrom_intervals, max_end, next_idx, open_intervals, buffers
+        current_chrom = name
+        chrom_offset = 0
+        if name in remaining:
+            active = True
+            chrom_intervals = by_chrom_sorted[name]
+            max_end = max(e0 for _, e0 in chrom_intervals)
+            next_idx = 0
+            open_intervals = []
+            buffers = {(s0, e0): [] for s0, e0 in chrom_intervals}
+            if max_end == 0:
+                _finalize_current()
+        else:
+            active = False
+            chrom_intervals = ()
+            max_end = 0
+            next_idx = 0
+            open_intervals = []
+            buffers = {}
+
+    with open(fasta_path, "rb") as stream:
+        at_line_start = True
+        in_header = False
+        header_buf = bytearray()
+        while True:
+            chunk = stream.readline(chunk_size)
+            if not chunk:
+                if in_header:
+                    hdr_parts = bytes(header_buf[1:]).split()
+                    if hdr_parts:
+                        _start_chrom(hdr_parts[0].decode("utf-8"))
+                _finalize_current()
+                break
+            ends_nl = chunk.endswith(b"\n")
+            if in_header:
+                if len(header_buf) < 4096:
+                    header_buf.extend(chunk[: 4096 - len(header_buf)])
+                if ends_nl:
+                    in_header = False
+                    hdr_parts = bytes(header_buf[1:]).split()
+                    header_buf.clear()
+                    if hdr_parts:
+                        _start_chrom(hdr_parts[0].decode("utf-8"))
+                        if not remaining:
+                            break
+                at_line_start = ends_nl
+                continue
+            if at_line_start and chunk.startswith(b">"):
+                _finalize_current()
+                if not remaining:
+                    break
+                if ends_nl:
+                    hdr_parts = chunk[1:].split()
+                    if hdr_parts:
+                        _start_chrom(hdr_parts[0].decode("utf-8"))
+                        if not remaining:
+                            break
+                else:
+                    in_header = True
+                    header_buf.clear()
+                    header_buf.extend(chunk[:4096])
+                at_line_start = ends_nl
+                continue
+            at_line_start = ends_nl
+            if not active:
+                continue
+            seq_chunk = chunk.translate(None, _FASTA_WS_TABLE)
+            clen = len(seq_chunk)
+            if not clen:
+                continue
+            c_start = chrom_offset
+            c_end = chrom_offset + clen
+            while next_idx < len(chrom_intervals) and chrom_intervals[next_idx][0] < c_end:
+                open_intervals.append(chrom_intervals[next_idx])
+                next_idx += 1
+            if open_intervals:
+                still_open = []
+                for s0, e0 in open_intervals:
+                    ov_s = s0 if s0 > c_start else c_start
+                    ov_e = e0 if e0 < c_end else c_end
+                    if ov_s < ov_e:
+                        buffers[(s0, e0)].append(seq_chunk[ov_s - c_start : ov_e - c_start])
+                    if e0 > c_end:
+                        still_open.append((s0, e0))
+                open_intervals = still_open
+            chrom_offset = c_end
+            if chrom_offset >= max_end:
+                _finalize_current()
+                if not remaining:
+                    break
+
+    return results
+
+
 def extract_baseline_internal_islands(baseline_path, chromosome, gap_span0):
     """Extract ordered non-N internal island sequences inside a merged gap span."""
     if not baseline_path or not chromosome or not gap_span0 or len(gap_span0) != 2:
@@ -2161,15 +2403,11 @@ def extract_baseline_internal_islands(baseline_path, chromosome, gap_span0):
     start0, end0 = int(gap_span0[0]), int(gap_span0[1])
     if not (0 <= start0 < end0):
         return []
-    seq = None
-    for name, body in fasta(baseline_path):
-        if name == chromosome:
-            seq = body
-            break
-    if not seq or end0 > len(seq):
+    fetched = fetch_fasta_intervals(baseline_path, [(chromosome, start0, end0)])
+    region = fetched.get((chromosome, start0, end0))
+    if not region:
         return []
-    region = seq[start0:end0].upper()
-    return [m.group(0) for m in re.finditer(r"[ACGT]+", region)]
+    return [m.group(0) for m in re.finditer(r"[^N]+", region)]
 
 
 def islands_uniquely_retained_in_order(seq, islands):
@@ -4191,15 +4429,42 @@ def scan_libraries(
 
 
 def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, parallel=True):
-    from ExtensionFamilies import atomic_json
+    from ExtensionFamilies import atomic_json, read_json
 
     wings = {}
+    job_islands = {}
+    locus_lookups = []
     for j in jobs:
         left_p = Path(j["job_dir"]) / "seqleft.fasta"
         right_p = Path(j["job_dir"]) / "seqright.fasta"
         if not (left_p.is_file() and right_p.is_file()):
             continue
-        wings[j["job_name"]] = windows(left_p, right_p, edge)
+        g = j["job_name"]
+        wings[g] = windows(left_p, right_p, edge)
+        raw_islands = (j.get("gap_info") or {}).get("internal_islands") or []
+        island_seqs = [
+            isl["seq"] for isl in raw_islands
+            if isinstance(isl, dict) and isinstance(isl.get("seq"), str) and isl["seq"]
+        ]
+        if island_seqs:
+            job_islands[g] = island_seqs
+        elif baseline:
+            locus_p = Path(j["job_dir"]) / "bridge-locus.json"
+            if locus_p.is_file():
+                locus = read_json(locus_p)
+                span0 = locus.get("gap_span0")
+                if locus.get("internal_islands") and locus.get("chromosome") and span0 and len(span0) == 2:
+                    s0, e0 = int(span0[0]), int(span0[1])
+                    if 0 <= s0 < e0:
+                        locus_lookups.append((g, locus["chromosome"], s0, e0))
+    if locus_lookups:
+        fetched = fetch_fasta_intervals(baseline, [(c, s0, e0) for _, c, s0, e0 in locus_lookups])
+        for g, chrom, s0, e0 in locus_lookups:
+            region = fetched.get((chrom, s0, e0))
+            if region:
+                seqs = [m.group(0) for m in re.finditer(r"[^N]+", region)]
+                if seqs:
+                    job_islands[g] = seqs
     alternatives={}
     scan_kwargs = {"baseline": baseline, "alternatives": alternatives}
     if not parallel:
@@ -4207,6 +4472,18 @@ def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, p
     found = (
         scan(pool, wings, "external", edge, budget, threads, directory, **scan_kwargs) if wings else {}
     )
+    if found and job_islands:
+        for g, island_seqs in job_islands.items():
+            if g not in found:
+                continue
+            kept = [
+                c for c in found[g]
+                if c.get("length", 0) > 0 and islands_uniquely_retained_in_order(c.get("seq", ""), island_seqs)
+            ]
+            if kept:
+                found[g] = kept
+            else:
+                del found[g]
     winners = external_winners(found)
     for j in jobs:
         g = j["job_name"]

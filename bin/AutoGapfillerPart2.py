@@ -7,6 +7,7 @@ Author: DEGAPv2 Team
 """
 
 import os
+import re
 import sys
 import json
 from pathlib import Path
@@ -351,15 +352,9 @@ class GapDetector:
                         last_id = last.get('id', 'merged')
                         gap_id = gap.get('id', 'unknown')
                         print(f"      Merging gaps {last_id} and {gap_id} (distance={distance} bp)")
-                        island_seq = gap['left_seq'][-distance:] if distance > 0 and len(gap['left_seq']) >= distance else ""
-                        islands = list(last.get('internal_islands') or [])
-                        if distance > 0 and island_seq:
-                            islands.append({
-                                'start': last['end'] + 1,
-                                'end': gap['start'] - 1,
-                                'length': distance,
-                                'seq': island_seq,
-                            })
+                        merge_spans = list(last.get('_merge_spans') or [])
+                        if distance > 0:
+                            merge_spans.append((chrom, last['end'], gap['start'] - 1))
                         constituents = list(last.get('constituent_gaps') or [{
                             'raw_id': last['id'],
                             'start': last['start'],
@@ -385,8 +380,9 @@ class GapDetector:
                             'right_len': gap['right_len'],
                             'left_seq': last['left_seq'],
                             'right_seq': gap['right_seq'],
-                            'internal_islands': islands,
+                            'internal_islands': [],
                             'constituent_gaps': constituents,
+                            '_merge_spans': merge_spans,
                         }
                         merged[-1] = merged_gap
                         total_merged += 1
@@ -401,6 +397,40 @@ class GapDetector:
                 self.filtered_gaps.append(gap)
             
             total_final += len(merged)
+
+        # Extract all maximal non-N internal islands directly from genome_file across
+        # every merged [last['end'], gap['start'] - 1) span using bounded streaming / .fai.
+        all_merge_spans = [
+            span
+            for gap in self.filtered_gaps
+            for span in (gap.get('_merge_spans') or ())
+        ]
+        if all_merge_spans:
+            from DirectBridge import fetch_fasta_intervals
+            fetched_spans = fetch_fasta_intervals(self.genome_file, all_merge_spans)
+            for gap in self.filtered_gaps:
+                merge_spans = gap.pop('_merge_spans', None)
+                if not merge_spans:
+                    continue
+                islands = []
+                for span_chrom, span_start0, span_end0 in merge_spans:
+                    span_seq = fetched_spans.get((span_chrom, span_start0, span_end0))
+                    if span_seq is None:
+                        raise ValueError(
+                            f"Failed to extract internal island span {span_chrom}:{span_start0}-{span_end0} "
+                            f"from {self.genome_file}"
+                        )
+                    for m in re.finditer(r"[^N]+", span_seq.upper()):
+                        islands.append({
+                            'start': span_start0 + m.start() + 1,
+                            'end': span_start0 + m.end(),
+                            'length': m.end() - m.start(),
+                            'seq': m.group(0),
+                        })
+                gap['internal_islands'] = islands
+        else:
+            for gap in self.filtered_gaps:
+                gap.pop('_merge_spans', None)
         
         print(f"\n  Summary:")
         print(f"    Total gaps detected: {self.stats['total_gaps_detected']}")

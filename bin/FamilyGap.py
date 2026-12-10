@@ -173,8 +173,12 @@ def run_gap(base):
                 local.out, baseline=baseline, alternatives=alternatives,
             )
         ).get("gap")
-    if bridge and internal_island_seqs and bridge_preserves_or_proves_islands is not None and not bridge_preserves_or_proves_islands(bridge, internal_island_seqs):
-        bridge = None
+    if bridge and getattr(local, "internal_islands", False):
+        if internal_island_seqs:
+            if bridge_preserves_or_proves_islands is not None and not bridge_preserves_or_proves_islands(bridge, internal_island_seqs):
+                bridge = None
+        elif bridge[0].get("length", 0) <= 0:
+            bridge = None
     seeds = [("L", "rightward", local.seqleft), ("R", "leftward", local.seqright)]
     overlap.configure_boundaries(local, seeds)
     prep_elapsed = round(max(0.0, time.monotonic() - t_job0), 3)
@@ -212,8 +216,12 @@ def run_gap(base):
         bridge = None
     elif not bridge and not (Path(local.out) / "family-result.json").is_file():
         bridge = read_bridge(search, local, wing_pair)
-        if bridge and internal_island_seqs and not bridge_preserves_or_proves_islands(bridge, internal_island_seqs):
-            bridge = None
+        if bridge and getattr(local, "internal_islands", False):
+            if internal_island_seqs:
+                if bridge_preserves_or_proves_islands is not None and not bridge_preserves_or_proves_islands(bridge, internal_island_seqs):
+                    bridge = None
+            elif bridge[0].get("length", 0) <= 0:
+                bridge = None
     for attr in ("bridge_plan", "read_bridge_plan"):
         path = getattr(local, attr, None)
         if path:
