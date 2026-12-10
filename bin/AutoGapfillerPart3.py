@@ -60,6 +60,10 @@ class JobManager:
 
         # gapData 目录（最终 gaps 的 flanking sequences）
         self.gap_data_dir = Path(self.gap_config['gap_data_dir'])
+        self.gap_database_dir = Path(
+            self.gap_config.get('gap_database_dir') or (self.gap_detection_dir / 'gapDataBase')
+        )
+        self._genome_cache = {}
 
         # DEGAP.py 参数
         self.degap_params = dict(degap_params or {})
@@ -87,6 +91,168 @@ class JobManager:
         # 存储创建的工作目录
         self.job_dirs = []
     
+    def _detect_prepared_reads(self):
+        return any(
+            (self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa').is_file()
+            and (self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa').stat().st_size > 0
+            for p in ('hifi', 'ont')
+        )
+
+    def _prepare_job_plans(self, jobs, *, setup_threads=None):
+        """Run batched external contig and read bridge planning for the given job subset."""
+        if not jobs:
+            return set()
+        if setup_threads is None:
+            setup_threads = cli_threads(self.degap_params.get('setup_threads', self.degap_params.get('thread', 1)))
+        external_closed = set()
+        if self.degap_params.get('bridge_contigs'):
+            from DirectBridge import batch_plan
+            external_closed = batch_plan(
+                jobs, self.degap_params['bridge_contigs'], self.degap_params.get('edge', 500),
+                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
+                baseline=self.gap_config.get("genome_file"),
+            ) or set()
+        if self._detect_prepared_reads():
+            from DirectBridge import batch_read_plan
+            pool_options = {}
+            preproc_cfg = {}
+            preproc_cfg_path = self.preprocessing_dir / 'preprocessing_config.json'
+            if preproc_cfg_path.is_file():
+                try:
+                    preproc_cfg = json.loads(preproc_cfg_path.read_text())
+                except (OSError, ValueError):
+                    preproc_cfg = {}
+            ext_contract = (preproc_cfg.get('input_contract') or {}).get('external') or {}
+            if self.degap_params.get('read_subtraction') == 'auto':
+                from ReadStore import working_fasta
+                parents = [(p, self.preprocessing_dir / 'processed_reads' / (p + '_reads.fa')) for p in ('hifi', 'ont')]
+                parents = [(p, path) for p, path in parents if path.is_file()]
+                pool_options = dict(
+                    pools=[(p, working_fasta(self.preprocessing_dir, p)) for p, _ in parents],
+                    polishing_pools=parents,
+                )
+            elif any(isinstance(ext_contract.get(p), dict) and ext_contract[p].get('parent_fasta') for p in ('hifi', 'ont')):
+                # CGAT pre-subtracted external manifest: discovery runs on the linked residual
+                # pool while polishing retains the verified full parent FASTA.
+                active_pools, polish_pools = [], []
+                for p in ('hifi', 'ont'):
+                    linked = self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa'
+                    if not (linked.is_file() and linked.stat().st_size > 0):
+                        continue
+                    active_pools.append((p, linked.resolve()))
+                    parent_raw = (ext_contract.get(p) or {}).get('parent_fasta')
+                    polish_pools.append((p, Path(parent_raw).resolve() if parent_raw else linked.resolve()))
+                if active_pools:
+                    pool_options = dict(pools=active_pools, polishing_pools=polish_pools)
+            batch_read_plan(
+                jobs, self.preprocessing_dir, self.degap_params.get('edge', 500),
+                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
+                skip_gaps=external_closed, baseline=self.gap_config.get("genome_file"), **pool_options,
+            )
+        return external_closed
+
+    def _extract_constituent_flanks(self, chrom, cg):
+        """Obtain exact unmerged left/right flanking sequences for a constituent gap."""
+        left_len = int(cg['left_len'])
+        right_len = int(cg['right_len'])
+        raw_id = cg.get('raw_id')
+        if raw_id is not None:
+            left_src = self.gap_database_dir / f"{chrom}.{raw_id}.left.fasta"
+            right_src = self.gap_database_dir / f"{chrom}.{raw_id}.right.fasta"
+            if left_src.is_file() and right_src.is_file():
+                from DirectBridge import fasta
+                l_recs = list(fasta(left_src))
+                r_recs = list(fasta(right_src))
+                if (len(l_recs) == 1 and len(r_recs) == 1
+                        and len(l_recs[0][1]) == left_len and len(r_recs[0][1]) == right_len):
+                    return l_recs[0][1], r_recs[0][1]
+        genome_file = self.gap_config.get('genome_file')
+        if not genome_file or not Path(genome_file).is_file():
+            raise FileNotFoundError(f"Cannot extract constituent flanks for {chrom}:{cg}: missing genome_file")
+        if chrom not in self._genome_cache:
+            from DirectBridge import fasta
+            for name, seq in fasta(genome_file):
+                if name == chrom:
+                    self._genome_cache[chrom] = seq
+                    break
+        chrom_seq = self._genome_cache.get(chrom)
+        if not chrom_seq:
+            raise ValueError(f"Chromosome {chrom} not found in {genome_file}")
+        start0 = int(cg['start']) - 1
+        end0 = int(cg['end'])
+        if start0 < left_len or end0 + right_len > len(chrom_seq):
+            raise ValueError(f"Constituent flank coordinates out of bounds for {chrom}:{cg}")
+        left_seq = chrom_seq[start0 - left_len : start0].upper()
+        right_seq = chrom_seq[end0 : end0 + right_len].upper()
+        if len(left_seq) != left_len or len(right_seq) != right_len or 'N' in left_seq or 'N' in right_seq:
+            raise ValueError(f"Invalid constituent flank sequence for {chrom}:{cg}")
+        return left_seq, right_seq
+
+    def setup_constituent_fallback_jobs(self, parent_jobs, *, setup_threads=None):
+        """Materialize individual unmerged constituent gap jobs for failed/invalid merged gaps."""
+        from ExtensionFamilies import atomic_json
+        from FamilyTools import content_hash
+        self._has_prepared_reads = self._detect_prepared_reads()
+        sub_jobs = []
+        for parent_job in parent_jobs:
+            chrom = parent_job['chromosome']
+            parent_gap_id = parent_job['gap_id']
+            constituents = (parent_job.get('gap_info') or {}).get('constituent_gaps') or []
+            if len(constituents) < 2:
+                continue
+            for sub_idx, cg in enumerate(constituents, 1):
+                sub_gap_id = f"{parent_gap_id}_sub{sub_idx}"
+                sub_job_name = f"{chrom}.{sub_gap_id}.bidirectional"
+                sub_dir = self.output_dir / sub_job_name
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                self._create_symlinks(sub_dir)
+                left_seq, right_seq = self._extract_constituent_flanks(chrom, cg)
+                for fname, header, body in (
+                    ('seqleft.fasta', f"{chrom}.{sub_gap_id}.left", left_seq),
+                    ('seqright.fasta', f"{chrom}.{sub_gap_id}.right", right_seq),
+                ):
+                    target = sub_dir / fname
+                    payload = f">{header}\n{body}\n"
+                    if target.exists():
+                        tmp_check = sub_dir / f".{fname}.check"
+                        tmp_check.write_text(payload)
+                        try:
+                            if content_hash(tmp_check) != content_hash(target):
+                                raise ValueError(f"Gap flank changed; use a new job directory: {target}")
+                        finally:
+                            tmp_check.unlink(missing_ok=True)
+                    else:
+                        target.write_text(payload)
+                if getattr(self, 'gap_config', {}).get('genome_file'):
+                    atomic_json(sub_dir / 'bridge-locus.json', dict(
+                        chromosome=chrom,
+                        gap_span0=[cg['start'] - 1, cg['end']],
+                        internal_islands=False,
+                        certify_locus=bool(parent_job.get('certify_locus')),
+                    ))
+                self._generate_run_script(sub_dir, 'bidirectional')
+                sub_jobs.append({
+                    'job_name': sub_job_name,
+                    'job_dir': str(sub_dir.resolve()),
+                    'chromosome': chrom,
+                    'gap_id': sub_gap_id,
+                    'direction': 'bidirectional',
+                    'gap_info': {
+                        'id': sub_gap_id,
+                        **({'raw_id': cg['raw_id']} if 'raw_id' in cg else {}),
+                        'start': cg['start'],
+                        'end': cg['end'],
+                        'gap_len': cg['gap_len'],
+                        'left_len': cg['left_len'],
+                        'right_len': cg['right_len'],
+                    },
+                    'certify_locus': bool(parent_job.get('certify_locus')),
+                    'fallback_from': parent_job['job_name'],
+                })
+        if sub_jobs:
+            self._prepare_job_plans(sub_jobs, setup_threads=setup_threads)
+        return sub_jobs
+
     def setup_jobs(self):
         """
         为所有 gaps 创建工作目录
@@ -105,55 +271,10 @@ class JobManager:
         print(f"  Chromosomes: {len(gaps_by_chromosome)}")
         
         print(f"\n[2/3] Creating working directories...")
-        self._has_prepared_reads = any(
-            (self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa').is_file()
-            and (self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa').stat().st_size > 0
-            for p in ('hifi', 'ont')
-        )
+        self._has_prepared_reads = self._detect_prepared_reads()
         self._create_working_directories(gaps_by_chromosome)
         setup_threads = cli_threads(self.degap_params.get('setup_threads', self.degap_params.get('thread', 1)))
-        external_closed = set()
-        if self.degap_params.get('bridge_contigs'):
-            from DirectBridge import batch_plan
-            external_closed = batch_plan(
-                self.job_dirs, self.degap_params['bridge_contigs'], self.degap_params.get('edge', 500),
-                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir, baseline=self.gap_config.get("genome_file")
-            ) or set()
-        if self.job_dirs and self._has_prepared_reads:
-            from DirectBridge import batch_read_plan
-            pool_options = {}
-            preproc_cfg = {}
-            preproc_cfg_path = self.preprocessing_dir / 'preprocessing_config.json'
-            if preproc_cfg_path.is_file():
-                try:
-                    preproc_cfg = json.loads(preproc_cfg_path.read_text())
-                except (OSError, ValueError):
-                    preproc_cfg = {}
-            ext_contract = (preproc_cfg.get('input_contract') or {}).get('external') or {}
-            if self.degap_params.get('read_subtraction') == 'auto':
-                from ReadStore import working_fasta
-                parents = [(p,self.preprocessing_dir/'processed_reads'/(p+'_reads.fa')) for p in ('hifi','ont')]
-                parents = [(p,path) for p,path in parents if path.is_file()]
-                pool_options = dict(pools=[(p, working_fasta(self.preprocessing_dir,p)) for p,_ in parents],
-                                    polishing_pools=parents)
-            elif any(isinstance(ext_contract.get(p), dict) and ext_contract[p].get('parent_fasta') for p in ('hifi', 'ont')):
-                # CGAT pre-subtracted external manifest: discovery runs on the linked residual
-                # pool while polishing retains the verified full parent FASTA.
-                active_pools, polish_pools = [], []
-                for p in ('hifi', 'ont'):
-                    linked = self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa'
-                    if not (linked.is_file() and linked.stat().st_size > 0):
-                        continue
-                    active_pools.append((p, linked.resolve()))
-                    parent_raw = (ext_contract.get(p) or {}).get('parent_fasta')
-                    polish_pools.append((p, Path(parent_raw).resolve() if parent_raw else linked.resolve()))
-                if active_pools:
-                    pool_options = dict(pools=active_pools, polishing_pools=polish_pools)
-            batch_read_plan(
-                self.job_dirs, self.preprocessing_dir, self.degap_params.get('edge', 500),
-                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
-                skip_gaps=external_closed, baseline=self.gap_config.get("genome_file"), **pool_options,
-            )
+        self._prepare_job_plans(self.job_dirs, setup_threads=setup_threads)
         
         print(f"\n[3/3] Saving job configuration...")
         self._save_config()
@@ -360,6 +481,18 @@ class JobManager:
         # 添加执行权限
         run_script.chmod(0o755)
     
+    @staticmethod
+    def _json_safe_params(params):
+        out = {}
+        for k, v in (params or {}).items():
+            if isinstance(v, Path):
+                out[k] = str(v)
+            elif isinstance(v, (list, tuple)):
+                out[k] = [str(item) if isinstance(item, Path) else item for item in v]
+            else:
+                out[k] = v
+        return out
+
     def _save_config(self):
         """保存 job 配置到 JSON 文件（使用绝对路径）"""
         config = {
@@ -367,6 +500,8 @@ class JobManager:
             'preprocessing_dir': str(self.preprocessing_dir.resolve()),
             'gap_detection_dir': str(self.gap_detection_dir.resolve()),
             'gap_data_dir': str(self.gap_data_dir.resolve()),
+            'gap_database_dir': str(self.gap_database_dir.resolve()),
+            'degap_params': self._json_safe_params(self.degap_params),
             'total_jobs': len(self.job_dirs),
             'jobs': self.job_dirs
         }
@@ -711,6 +846,45 @@ class GapFillingAnalyzer:
         print(f"{'='*60}\n")
 
         return output_data
+
+
+def _merged_job_needs_fallback(job_entry):
+    """Return (needs_fallback, replace_invalid_closed) for a merged short-island gap job."""
+    if job_entry.get('direction') != 'bidirectional':
+        return False, False
+    gap_info = job_entry.get('gap_info') or {}
+    islands = gap_info.get('internal_islands') or []
+    constituents = gap_info.get('constituent_gaps') or []
+    if not islands or len(constituents) < 2:
+        return False, False
+    job_dir = Path(job_entry['job_dir'])
+    if not (job_dir / 'family-result.json').is_file():
+        return True, False
+    from FamilyResult import load_result
+    result = load_result(job_dir)
+    if result.get('status') != 'closed':
+        return True, False
+    junction = result.get('junction') or {}
+    if junction.get('mode') == 'overlap':
+        return True, True
+    island_seqs = [
+        isl['seq'] for isl in islands
+        if isinstance(isl, dict) and isinstance(isl.get('seq'), str) and isl['seq']
+    ]
+    if not island_seqs:
+        return False, False
+    from DirectBridge import fasta, islands_uniquely_retained_in_order, bridge_certifies_short_island
+    seq_rel = result.get('integration_sequence') or result.get('final_sequence')
+    seq_path = (job_dir / seq_rel) if seq_rel else None
+    if not seq_path or not seq_path.is_file():
+        return True, True
+    recs = list(fasta(seq_path))
+    fill_seq = recs[0][1] if recs else ''
+    if islands_uniquely_retained_in_order(fill_seq, island_seqs):
+        return False, False
+    if result.get('bridge') and bridge_certifies_short_island(fill_seq, result['bridge'], island_seqs):
+        return False, False
+    return True, True
 
 
 class JobExecutor:
@@ -1060,6 +1234,76 @@ class JobExecutor:
             # 这里只是返回 False，表示检查失败
             return False
 
+    def _run_constituent_fallbacks(self, fallback_parents):
+        """Setup and execute individual unmerged constituent gap jobs for failed/invalid merged gaps."""
+        if not fallback_parents:
+            return []
+        degap_params = dict(self.job_config.get('degap_params') or {})
+        setup_threads = cli_threads(
+            degap_params.get('setup_threads', self.total_cpu or degap_params.get('thread', 1))
+        )
+        manager = JobManager(self.main_output_dir, degap_params)
+        sub_jobs = manager.setup_constituent_fallback_jobs(fallback_parents, setup_threads=setup_threads)
+        if not sub_jobs:
+            return []
+        print(f"\n{'='*60}")
+        print(f"Short-island merged-gap fallback: executing {len(sub_jobs)} constituent gap job(s)")
+        print(f"{'='*60}\n")
+        sub_entries = [
+            {
+                'job': sub_job,
+                'gap_key': f"{sub_job['chromosome']}.{sub_job['gap_id']}",
+                'has_right': False,
+                'right_job': None,
+            }
+            for sub_job in sub_jobs
+        ]
+        sub_results = []
+        with job_runtime('degap-fallback-') as self.runtime_dir, OwnedJobs(self.workers, self.runtime_dir) as executor:
+            self._publish_remaining(len(sub_entries))
+            active_futures = {}
+            for job_info in sub_entries:
+                print(f"  → Submitting fallback: {job_info['job']['job_name']}")
+                future = executor.submit(self._run_single_job, job_info)
+                active_futures[future] = job_info
+            while active_futures:
+                future = executor.next_done()
+                job_info = active_futures.pop(future)
+                try:
+                    result = future.result()
+                    sub_results.append(result)
+                    if result['status'] == 'success':
+                        print(f"  ✓ [Fallback Success] {result['job_name']} (elapsed: {result['elapsed_time']:.1f}s)")
+                        self.completed_jobs.append(result)
+                    elif result['status'] == 'failed':
+                        error_first_line = result.get('error', 'Unknown error').split('\n')[0]
+                        print(f"  ✗ [Fallback Failed] {result['job_name']} (elapsed: {result['elapsed_time']:.1f}s) - {error_first_line}")
+                        self.failed_jobs.append(result)
+                    else:
+                        print(f"  ✗ [Fallback {result['status'].upper()}] {result['job_name']} - {result.get('error', 'Unknown error')}")
+                        self.failed_jobs.append(result)
+                except Exception as e:
+                    print(f"  ✗ [Fallback Exception] {job_info['job']['job_name']}: {e}")
+                    err_row = {
+                        'job_name': job_info['job']['job_name'],
+                        'status': 'exception',
+                        'error': str(e),
+                    }
+                    sub_results.append(err_row)
+                    self.failed_jobs.append(err_row)
+                self._publish_remaining(len(active_futures))
+        sub_errors = [
+            r for r in sub_results if r['status'] not in ('success', 'failed')
+        ]
+        if sub_errors:
+            detail = "; ".join(f"{r['job_name']}: {r.get('error', r['status'])}" for r in sub_errors)
+            raise RuntimeError(f"AutoGapfiller could not verify or finish fallback family jobs: {detail}")
+        self.job_config['jobs'].extend(sub_jobs)
+        self.job_config['total_jobs'] = len(self.job_config['jobs'])
+        from ExtensionFamilies import atomic_json
+        atomic_json(self.gap_filling_dir / 'job_manager_config.json', self.job_config)
+        return sub_jobs
+
     def execute_jobs(self):
         """
         执行所有 gap filling 任务（使用并行处理）
@@ -1248,6 +1492,26 @@ class JobExecutor:
             detail = "; ".join(f"{r['job_name']}: {r.get('error', r['status'])}" for r in errors)
             raise RuntimeError(f"AutoGapfiller could not verify or finish family jobs: {detail}")
 
+        # Short-island merged-gap safe fallback: for merged gaps with internal_islands
+        # and constituent_gaps that failed to close or closed without preserving/proving
+        # the internal island(s), run individual unmerged constituent gap sub-jobs.
+        existing_fallback_parents = {
+            j.get('fallback_from')
+            for j in self.job_config.get('jobs', [])
+            if j.get('fallback_from')
+        }
+        fallback_parents = []
+        invalid_closed_parents = set()
+        for job_entry in list(self.job_config.get('jobs', [])):
+            needs_fb, replace_invalid = _merged_job_needs_fallback(job_entry)
+            if replace_invalid:
+                invalid_closed_parents.add(job_entry['job_name'])
+            if needs_fb and job_entry['job_name'] not in existing_fallback_parents:
+                fallback_parents.append(job_entry)
+        if fallback_parents:
+            sub_jobs = self._run_constituent_fallbacks(fallback_parents)
+            total_jobs += len(sub_jobs)
+
         # 生成 gap filling 统计信息
         analyzer = GapFillingAnalyzer(self.main_output_dir)
 
@@ -1260,7 +1524,11 @@ class JobExecutor:
         for job in self.skipped_jobs:
             execution_results[job['job_name']] = 'skipped'
 
-        analyzer.analyze_all_gaps(self.job_config.get('jobs', []), execution_results)
+        jobs_to_analyze = [
+            j for j in self.job_config.get('jobs', [])
+            if j['job_name'] not in invalid_closed_parents
+        ]
+        analyzer.analyze_all_gaps(jobs_to_analyze, execution_results)
 
         # 保存统计结果到 JSON 文件
         results_file = self.gap_filling_dir / 'gap_filling_results.json'

@@ -2046,67 +2046,192 @@ def _merge_chunk_pafs(chunk_pafs, out_paf, name_to_ordinal):
             fh.close()
 
 
-def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.80):
-    """Fast O(N) collinear unique-kmer chain homology check for biological negative-gap overlaps."""
-    a, b = left_seq.upper(), right_seq.upper()
-    if not a or not b:
+def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.90):
+    """Verify biological negative-gap overlap (>=500 bp, >=94% collinear unique-21-mer chain).
+
+    Matches CGAT's refinement_admission.homologous_overlap contract so any accepted
+    negative overlap is guaranteed to pass admission.
+    """
+    from bisect import bisect_left
+
+    s1, s2 = left_seq.upper(), right_seq.upper()
+    la, lb = len(s1), len(s2)
+    min_len = min(la, lb)
+    if min_len < 500 or abs(la - lb) > max(200, int(max(la, lb) * 0.12)):
         return False
-    if a == b:
-        return True
-    la, lb = len(a), len(b)
-    if min(la, lb) < k * 2:
-        return _short_clip_similarity(a, b) >= min_identity
-    if abs(la - lb) > max(120, int(0.12 * max(la, lb))):
+    if "N" in s1 or "N" in s2:
         return False
-    ca = Counter(a[i : i + k] for i in range(la - k + 1))
-    cb = Counter(b[i : i + k] for i in range(lb - k + 1))
-    pos_b = {mer: i for i in range(lb - k + 1) if cb[(mer := b[i : i + k])] == 1 and ca.get(mer) == 1}
-    anchors = [(i, pos_b[mer]) for i in range(la - k + 1) if (mer := a[i : i + k]) in pos_b]
-    if not anchors:
-        return _short_clip_similarity(a, b) >= min_identity if max(la, lb) <= 2500 else False
-    # Collinear banded chaining on unique k-mers.
-    dp = []
-    parent = []
-    for idx, (ia, ib) in enumerate(anchors):
-        best_score, best_prev = k, -1
-        # Check recent predecessors (unique anchors are sparse and monotone).
-        for j in range(idx - 1, max(-1, idx - 64), -1):
-            ja, jb = anchors[j]
-            da, db = ia - ja, ib - jb
-            if da <= 0 or db <= 0:
-                continue
-            if abs(da - db) <= max(80, int(0.08 * max(da, db))):
-                cand = dp[j] + min(k, da, db)
-                if cand > best_score:
-                    best_score, best_prev = cand, j
-        dp.append(best_score)
-        parent.append(best_prev)
-    end_idx = max(range(len(dp)), key=dp.__getitem__)
+    pos1 = {}
+    for i in range(la - k + 1):
+        km = s1[i : i + k]
+        pos1[km] = -1 if km in pos1 else i
+    pos2 = {}
+    for j in range(lb - k + 1):
+        km = s2[j : j + k]
+        pos2[km] = -1 if km in pos2 else j
+    anchors = sorted(
+        (i, pos2[km])
+        for km, i in pos1.items()
+        if i >= 0 and pos2.get(km, -1) >= 0
+    )
+    if len(anchors) < 8:
+        return False
+    tails = []
+    tail_idx = []
+    prev = [-1] * len(anchors)
+    for idx, (_, j) in enumerate(anchors):
+        p = bisect_left(tails, j)
+        if p == len(tails):
+            tails.append(j)
+            tail_idx.append(idx)
+        else:
+            tails[p] = j
+            tail_idx[p] = idx
+        if p > 0:
+            prev[idx] = tail_idx[p - 1]
     chain = []
-    cur = end_idx
+    cur = tail_idx[-1]
     while cur >= 0:
         chain.append(anchors[cur])
-        cur = parent[cur]
+        cur = prev[cur]
     chain.reverse()
-    span_a = (chain[-1][0] + k) - chain[0][0]
-    span_b = (chain[-1][1] + k) - chain[0][1]
-    if span_a < la * min_span_frac or span_b < lb * min_span_frac:
+    max_end_clip = min(80, max(25, min_len // 10))
+    if chain[0][0] > max_end_clip and chain[0][1] > max_end_clip:
         return False
-    # Measure base identity across chained intervals.
-    matched = total = 0
-    for (a0, b0), (a1, b1) in zip(chain, chain[1:]):
-        sa, sb = a[a0:a1], b[b0:b1]
-        seg = max(len(sa), len(sb))
-        if seg == 0:
-            continue
-        total += seg
-        if len(sa) == len(sb):
-            matched += sum(x == y for x, y in zip(sa, sb))
-        else:
-            matched += int(round(_short_clip_similarity(sa, sb) * seg))
-    matched += k
-    total += k
-    return (matched / total if total else 0.0) >= min_identity
+    if (la - (chain[-1][0] + k)) > max_end_clip and (lb - (chain[-1][1] + k)) > max_end_clip:
+        return False
+    matches = 0
+    total = 0
+    lead = min(chain[0][0], chain[0][1])
+    if lead > 0:
+        a_seg = s1[chain[0][0] - lead : chain[0][0]]
+        b_seg = s2[chain[0][1] - lead : chain[0][1]]
+        matches += sum(x == y for x, y in zip(a_seg, b_seg))
+        total += lead
+    for idx, (i, j) in enumerate(chain):
+        matches += k
+        total += k
+        if idx + 1 < len(chain):
+            ni, nj = chain[idx + 1]
+            di, dj = ni - (i + k), nj - (j + k)
+            if di < 0 or dj < 0:
+                ov = max(-di, -dj)
+                matches -= min(k, ov)
+                total -= min(k, ov)
+            elif di > 0 or dj > 0:
+                span = max(di, dj)
+                common = min(di, dj)
+                if common > 0:
+                    matches += sum(
+                        x == y
+                        for x, y in zip(s1[i + k : i + k + common], s2[j + k : j + k + common])
+                    )
+                total += span
+    tail = min(la - (chain[-1][0] + k), lb - (chain[-1][1] + k))
+    if tail > 0:
+        a_seg = s1[chain[-1][0] + k : chain[-1][0] + k + tail]
+        b_seg = s2[chain[-1][1] + k : chain[-1][1] + k + tail]
+        matches += sum(x == y for x, y in zip(a_seg, b_seg))
+        total += tail
+    return total >= int(min_len * min_span_frac) and (matches / max(1, total)) >= min_identity
+
+
+def verified_original_overlap(left_seq, right_seq, trim, left_overlap=None):
+    """Mirror CGAT's exact_anchor OR homologous_overlap proof for mode='overlap'."""
+    if type(trim) is not int or trim <= 0 or trim > len(right_seq):
+        return False
+    if trim <= len(left_seq):
+        a = left_seq[-trim:].upper()
+        b = right_seq[:trim].upper()
+        if a == b and "N" not in a:
+            return True
+    l_ov = trim if left_overlap is None else left_overlap
+    return (
+        type(l_ov) is int
+        and 500 <= min(l_ov, trim)
+        and l_ov <= len(left_seq)
+        and homologous_overlap(left_seq[-l_ov:], right_seq[:trim])
+    )
+
+
+def extract_baseline_internal_islands(baseline_path, chromosome, gap_span0):
+    """Extract ordered non-N internal island sequences inside a merged gap span."""
+    if not baseline_path or not chromosome or not gap_span0 or len(gap_span0) != 2:
+        return []
+    start0, end0 = int(gap_span0[0]), int(gap_span0[1])
+    if not (0 <= start0 < end0):
+        return []
+    seq = None
+    for name, body in fasta(baseline_path):
+        if name == chromosome:
+            seq = body
+            break
+    if not seq or end0 > len(seq):
+        return []
+    region = seq[start0:end0].upper()
+    return [m.group(0) for m in re.finditer(r"[ACGT]+", region)]
+
+
+def islands_uniquely_retained_in_order(seq, islands):
+    """Return True iff every internal island appears once and in order inside seq."""
+    if not islands:
+        return True
+    haystack = (seq or "").upper()
+    prev_end = 0
+    for island in islands:
+        pat = (island or "").upper()
+        if not pat:
+            return False
+        first = haystack.find(pat)
+        if first < 0 or haystack.find(pat, first + 1) >= 0 or first < prev_end:
+            return False
+        prev_end = first + len(pat)
+    return True
+
+
+def bridge_certifies_short_island(candidate_seq, evidence, islands):
+    """Check CGAT short_island() prerequisites for replacing a single <2500 bp island."""
+    if len(islands) != 1:
+        return False
+    island = (islands[0] or "").upper()
+    if not (1 <= len(island) < 2500) or not re.fullmatch(r"[ACGT]+", island):
+        return False
+    seq = (candidate_seq or "").upper()
+    if not seq or not re.fullmatch(r"[ACGT]+", seq):
+        return False
+    if island in seq or rc(island) in seq:
+        return False
+    if not isinstance(evidence, dict):
+        return False
+    a = evidence.get("assessment") or {}
+    if (
+        a.get("policy") != "read-slippage-v1"
+        or a.get("decision") != "pass"
+        or a.get("severe_dispersion") is not False
+        or evidence.get("confidence_tier") != "multi_molecule"
+        or evidence.get("bridge_method") != "spanning_read_consensus"
+        or evidence.get("polish_method") not in CONSENSUS_METHODS
+        or a.get("winner_votes", 0) < 3
+        or a["winner_votes"]
+        <= max((len(alt.get("lengths") or ()) for alt in (evidence.get("alternative_clusters") or ())), default=0)
+    ):
+        return False
+    proof = a.get("locus_proof") or {}
+    molecules = proof.get("molecules") if isinstance(proof, dict) else None
+    return isinstance(molecules, list) and len(molecules) >= 3
+
+
+def bridge_preserves_or_proves_islands(bridge, islands):
+    """Return True iff a merged-gap bridge retains all islands or meets short_island certification."""
+    if not islands:
+        return True
+    candidate, evidence = bridge
+    if candidate.get("length", 0) <= 0:
+        return False
+    seq = candidate.get("seq", "")
+    if islands_uniquely_retained_in_order(seq, islands):
+        return True
+    return bridge_certifies_short_island(seq, evidence, islands)
 
 
 def _project_donor_to_right_wing(donor_pos, r_anchor, qlen):
@@ -2618,16 +2743,26 @@ def sha(seq):
     return hashlib.sha256(seq.encode()).hexdigest()
 
 
+def _min_wing_anchor_bp(wing_len):
+    """Minimum aligned anchor bp: 2000 bp on normal flanks; >=50% (>=500 bp) on 1-3.5 kb short islands."""
+    if wing_len >= 3500:
+        return 2000
+    if wing_len >= 1000:
+        return max(500, int(0.50 * wing_len))
+    return 2000
+
+
 def project(fields, query, wing, side, edge, platform):
     qlen, qs, qe = map(int, fields[1:4])
     strand = fields[4]
     tlen, ts, te, _, _, mq = map(int, fields[6:12])
+    min_anchor_bp = _min_wing_anchor_bp(tlen)
     if (
         qlen != len(query)
         or tlen != len(wing)
         or strand not in ("+", "-")
         or not 20 <= mq < 255
-        or min(qe - qs, te - ts) < 2000
+        or min(qe - qs, te - ts) < min_anchor_bp
     ):
         return
     a, b = (qs, qe) if strand == "+" else (qlen - qe, qlen - qs)
@@ -2654,7 +2789,7 @@ def project(fields, query, wing, side, edge, platform):
         raise ValueError("Bridge CIGAR disagrees with PAF")
     aligned = sum(n for n, o in ops if o in "=X")
     bases = sum(n for n, o in ops)
-    if aligned < 2000:
+    if aligned < min_anchor_bp:
         return
     floor = 0.90 if platform == "ont" else 0.95
     ident = sum(n for n, o in ops if o == "=") / bases
@@ -3145,7 +3280,12 @@ def scan(
                             if side == "L"
                             else (qs if strand == "+" else qlen - qe)
                         )
-                        if span >= 1800:
+                        p1_min_span = (
+                            1800
+                            if tlen >= 3500
+                            else (max(500, int(0.45 * tlen)) if tlen >= 1000 else 1800)
+                        )
+                        if span >= p1_min_span:
                             p1_hits_by_read[qname].append(
                                 (qs, qe, nmatch, mq, gap, side, strand, near_gap, overhang, span, qlen, ts, te)
                             )
@@ -3591,8 +3731,8 @@ def scan(
                                     or l_ov is None
                                     or not (500 <= r_trim <= len(wings[gap][1]))
                                     or not (500 <= l_ov <= len(wings[gap][0]))
-                                    or not homologous_overlap(
-                                        wings[gap][0][-l_ov:], wings[gap][1][:r_trim]
+                                    or not verified_original_overlap(
+                                        wings[gap][0], wings[gap][1], r_trim, l_ov
                                     )
                                 ):
                                     continue
@@ -3861,7 +4001,7 @@ def plan_winner(plan, wings, edge, budget):
             or l_ov is None
             or not (500 <= checked_trim <= len(wings[1]))
             or not (500 <= l_ov <= len(wings[0]))
-            or not homologous_overlap(wings[0][-l_ov:], wings[1][:checked_trim])
+            or not verified_original_overlap(wings[0], wings[1], checked_trim, l_ov)
         ):
             raise ValueError("Unverified negative-gap bridge overlap")
     if (
@@ -4117,8 +4257,8 @@ def choose_reads(rows):
         wlen = a.get("wing_len")
         return bool(
             wlen
-            and 2200 <= wlen <= 3500
-            and a["bp"] >= max(2200, int(0.85 * wlen))
+            and 1000 <= wlen <= 3500
+            and a["bp"] >= min(2200, max(500, int(0.75 * wlen)))
             and a.get("identity", 0) >= 0.95
             and a.get("clip", 999) <= 100
         )
@@ -4974,6 +5114,46 @@ def _read_decision(metrics, method):
     return dict(decision="diagnostic_only" if withheld else "pass", reason=SLIPPAGE_REASON if withheld else None)
 
 
+def assess_negative_overlap_conflict(seed, group, alternatives):
+    """Detect conflicting positive spanning clusters contradicting a negative-overlap bridge."""
+    pos_clusters = [
+        a["lengths"]
+        for a in (alternatives or ())
+        if a.get("lengths") and a["lengths"][0] > 0
+    ]
+    winner_votes = len(group)
+    if not pos_clusters:
+        return dict(
+            decision="pass",
+            reason=None,
+            positive_voters=0,
+            positive_clusters=0,
+            winner_votes=winner_votes,
+            severe_dispersion=False,
+        )
+    pos_voters = sum(len(c) for c in pos_clusters)
+    n_pos_clusters = len(pos_clusters)
+    pos_lengths = [n for c in pos_clusters for n in c]
+    lo, hi = min(pos_lengths), max(pos_lengths)
+    singletons = sum(len(c) == 1 for c in pos_clusters)
+    severe = _severely_dispersed(
+        pos_voters, max(len(c) for c in pos_clusters), n_pos_clusters, singletons, lo, hi
+    )
+    conflicting = (
+        pos_voters > winner_votes
+        or (n_pos_clusters >= 2 and pos_voters >= winner_votes)
+        or severe
+    )
+    return dict(
+        decision="diagnostic_only" if conflicting else "pass",
+        reason="conflicting_positive_spanning_clusters" if conflicting else None,
+        positive_voters=pos_voters,
+        positive_clusters=n_pos_clusters,
+        winner_votes=winner_votes,
+        severe_dispersion=severe,
+    )
+
+
 def assess_read_bridge(seed, group, alternatives, wings, proposal, method, locus_proof=None):
     """Pure delivery policy over the final original-ID-deduplicated selection."""
     clusters = [[m["length"] for m in group]] + [a["lengths"] for a in alternatives if a["lengths"][0] > 0]
@@ -5411,9 +5591,9 @@ def read_bridge(search, base, wings):
             delivered_insert_sha256=sha(text if seed["length"] > 0 else ""),
             selection_reason="HiFi support, independent molecules, mean identity, anchor bp, MAPQ, stable identifier",
         )
+        originals = tuple(next(fasta(path))[1] for path in (base.seqleft, base.seqright))
         if seed["length"] > 0:
             # Mapping may use cropped gap-facing windows; assess/hash the original inputs.
-            originals = tuple(next(fasta(path))[1] for path in (base.seqleft, base.seqright))
             assessment = assess_read_bridge(seed, group, alt, originals, text, method)
             if (baseline and getattr(base, 'chromosome', None) and getattr(base, 'gap_span0', None)
                     and (assessment['decision'] == 'diagnostic_only' or getattr(base, 'internal_islands', False)
@@ -5424,6 +5604,14 @@ def read_bridge(search, base, wings):
             if assessment['decision'] == 'diagnostic_only':
                 del evidence['delivered_insert_sha256']
                 search.diagnostic_bridge = evidence
+                return None
+        else:
+            trim = seed.get("right_trim") if seed.get("right_trim") is not None else -seed["length"]
+            l_ov = seed.get("left_overlap") if seed.get("left_overlap") is not None else trim
+            if not verified_original_overlap(originals[0], originals[1], trim, l_ov):
+                return None
+            neg_assessment = assess_negative_overlap_conflict(seed, group, alt)
+            if neg_assessment["decision"] == "diagnostic_only":
                 return None
         return candidate, evidence
 

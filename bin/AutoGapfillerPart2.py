@@ -347,7 +347,7 @@ class GapDetector:
                     distance = gap['start'] - last['end'] - 1
 
                     if distance < merge_threshold:
-                        # 合并（保留被跨接短岛精确坐标与原始序列，供后续锚点溯源还原）
+                        # 合并（保留被跨接短岛精确坐标与原始序列，以及各组成原始 gap 元数据供安全回退）
                         last_id = last.get('id', 'merged')
                         gap_id = gap.get('id', 'unknown')
                         print(f"      Merging gaps {last_id} and {gap_id} (distance={distance} bp)")
@@ -360,6 +360,22 @@ class GapDetector:
                                 'length': distance,
                                 'seq': island_seq,
                             })
+                        constituents = list(last.get('constituent_gaps') or [{
+                            'raw_id': last['id'],
+                            'start': last['start'],
+                            'end': last['end'],
+                            'gap_len': last['gap_len'],
+                            'left_len': last['left_len'],
+                            'right_len': last['right_len'],
+                        }])
+                        constituents.append({
+                            'raw_id': gap['id'],
+                            'start': gap['start'],
+                            'end': gap['end'],
+                            'gap_len': gap['gap_len'],
+                            'left_len': gap['left_len'],
+                            'right_len': gap['right_len'],
+                        })
                         merged_gap = {
                             'chrom': chrom,
                             'start': last['start'],
@@ -370,6 +386,7 @@ class GapDetector:
                             'left_seq': last['left_seq'],
                             'right_seq': gap['right_seq'],
                             'internal_islands': islands,
+                            'constituent_gaps': constituents,
                         }
                         merged[-1] = merged_gap
                         total_merged += 1
@@ -465,6 +482,7 @@ class GapDetector:
                 'left_len': gap['left_len'],
                 'right_len': gap['right_len'],
                 **({'internal_islands': gap['internal_islands']} if gap.get('internal_islands') else {}),
+                **({'constituent_gaps': gap['constituent_gaps']} if gap.get('constituent_gaps') else {}),
             })
 
         config = {
