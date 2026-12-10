@@ -1,4 +1,4 @@
-![DEGAP](./DEGAP.png)
+![DEGAP](./DEGAP.svg)
 
 # DEGAP 2.0 — 用户指南
 
