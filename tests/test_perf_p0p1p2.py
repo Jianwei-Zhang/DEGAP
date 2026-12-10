@@ -504,5 +504,481 @@ class P2KmerAutoThresholdAndFallbackTests(unittest.TestCase):
                 self.assertEqual(mapper.call_args.args[0], expected)
 
 
+class Round2ReviewFixTests(unittest.TestCase):
+    """Regression tests closing all DEGAP-side P1/P2 findings from independent review."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_large_fastq_gz(self, path, seq_body, qual_char, n_reads=220):
+        """Write a >= 1 MiB gzipped FASTQ (high-entropy seq/qual variation or incompressible length)."""
+        # Use pseudo-random deterministic DNA so gzip stays > 1 MiB cleanly without huge memory.
+        bases = "ACGT"
+        with gzip.open(path, "wb", compresslevel=1) as fh:
+            for i in range(1, n_reads + 1):
+                # 24,000 bp pseudo-random per read -> ~220 * 24000 / 4 ~ 1.3 MiB gzipped
+                rng_seed = i * 2654435761
+                chunk = bytes(
+                    ord(bases[((rng_seed + j * 1103515245) >> 16) & 3])
+                    for j in range(256)
+                )
+                seq = (seq_body.encode("ascii") + chunk * 96) if i == 1 else (chunk * 96)
+                qual = (qual_char.encode("ascii") * len(seq))
+                fh.write(f"@r{i}\n".encode("ascii") + seq + b"\n+\n" + qual + b"\n")
+        return path
+
+    def test_p1_1_large_parts_truncation_and_manifest_tamper_fail_closed(self):
+        from FamilyTools import full_stat_fingerprint
+
+        conv_dir = self.root / "conv_large"
+        conv_dir.mkdir()
+        raw = self.root / "raw.fa"
+        # Build a >= 1 MiB FASTA pool (1.1 MiB)
+        rec = ">cgat_0123456789abcdef_1_1\n" + ("ACGT" * 280_000) + "\n"
+        raw.write_text(rec)
+        binding = {
+            "recipe": "cgat.reads-to-fasta.v2",
+            "id_recipe": "cgat_<binding16>_<input_index>_<record_index>",
+            "inputs": [{"path": str(raw.resolve()), "sha256": content_hash(raw)}],
+        }
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        fa = conv_dir / f"reads_{key[:16]}.fa"
+        fa.write_text(rec)
+        fai = conv_dir / (fa.name + ".fai")
+        fai.write_text(f"cgat_0123456789abcdef_1_1\t{4 * 280_000}\t27\t{4 * 280_000}\t{4 * 280_000 + 1}\n")
+        ids_gz = conv_dir / "read_ids.tsv.gz"
+        with gzip.open(ids_gz, "wt") as fh:
+            fh.write("converted_id\tinput_index\trecord_index\toriginal_id\n")
+        manifest = conv_dir / "conversion.json"
+        st_raw = raw.stat()
+        st_fa = fa.stat()
+        manifest.write_text(json.dumps({
+            "schema": "cgat.refinement-reads",
+            "schema_version": 1,
+            "binding": binding,
+            "reads": 1,
+            "bases": 4 * 280_000,
+            "input_stats": {str(raw.resolve()): {"size": st_raw.st_size, "mtime_ns": st_raw.st_mtime_ns}},
+            "output_stats": {fa.name: {"size": st_fa.st_size, "mtime_ns": st_fa.st_mtime_ns}},
+            "outputs": {fa.name: content_hash(fa), fai.name: content_hash(fai), "read_ids.tsv.gz": content_hash(ids_gz)},
+        }))
+        parts_dir = conv_dir / "degap-parts-v1"
+        parts_dir.mkdir()
+        chunk = parts_dir / "chunk-00000001.fa"
+        chunk.write_bytes(fa.read_bytes())
+        orig_sha = content_hash(chunk)
+        orig_fast = full_stat_fingerprint(chunk)
+        parts_json = parts_dir / "parts.json"
+        parts_payload = {
+            "schema": "cgat.degap-parts.v1",
+            "size": 100000,
+            "conversion_sha256": content_hash(manifest),
+            "digest_mode": "stat-v2",
+            "total_bytes": fa.stat().st_size,
+            "outputs": {chunk.name: orig_fast},
+            "sha256_outputs": {chunk.name: orig_sha},
+        }
+        parts_json.write_text(json.dumps(parts_payload))
+        out_dir = self.root / "job_out"
+
+        # Valid >= 1 MiB parts pass cleanly.
+        info = validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+        self.assertEqual(info["parts"], str(parts_dir.resolve()))
+
+        # (a) Altering ONLY a digest value in parts.json fails closed under default verification!
+        bad_payload = dict(parts_payload, outputs={chunk.name: "0" * 64})
+        parts_json.write_text(json.dumps(bad_payload))
+        with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+            validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+        parts_json.write_text(json.dumps(parts_payload))
+
+        # (b) Truncating the cached shard to a non-empty FASTA prefix fails closed!
+        chunk.write_bytes(b">cgat_0123456789abcdef_1_1\nACGT\n")
+        with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+            validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+
+    def test_p1_2_shadow_subtraction_validates_parent_conversion_sealed_parts_while_auto_requires_sub_seal(self):
+        conv_dir = self.root / "conv_shadow"
+        conv_dir.mkdir()
+        raw = self.root / "raw_shadow.fa"
+        raw.write_text(">r1\nACGTACGTACGTACGTACGT\n")
+        binding = {
+            "recipe": "cgat.reads-to-fasta.v2",
+            "id_recipe": "cgat_<binding16>_<input_index>_<record_index>",
+            "inputs": [{"path": str(raw.resolve()), "sha256": content_hash(raw)}],
+        }
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        parent_fa = conv_dir / f"reads_{key[:16]}.fa"
+        parent_fa.write_text(f">cgat_{key[:16]}_1_1\nACGTACGTACGTACGTACGT\n")
+        parent_fai = conv_dir / (parent_fa.name + ".fai")
+        parent_fai.write_text(f"cgat_{key[:16]}_1_1\t20\t27\t20\t21\n")
+        ids_gz = conv_dir / "read_ids.tsv.gz"
+        with gzip.open(ids_gz, "wt") as fh:
+            fh.write("converted_id\tinput_index\trecord_index\toriginal_id\n")
+        conv_manifest = conv_dir / "conversion.json"
+        conv_manifest.write_text(json.dumps({
+            "schema": "cgat.refinement-reads",
+            "schema_version": 1,
+            "binding": binding,
+            "reads": 1,
+            "bases": 20,
+            "outputs": {
+                parent_fa.name: content_hash(parent_fa),
+                parent_fai.name: content_hash(parent_fai),
+                "read_ids.tsv.gz": content_hash(ids_gz),
+            },
+        }))
+        parent_parts = conv_dir / "degap-parts-v1"
+        parent_parts.mkdir()
+        p_chunk = parent_parts / "chunk-00000001.fa"
+        p_chunk.write_bytes(parent_fa.read_bytes())
+        (parent_parts / "parts.json").write_text(json.dumps({
+            "schema": "cgat.degap-parts.v1",
+            "size": 100000,
+            "conversion_sha256": content_hash(conv_manifest),
+            "digest_mode": "sha256",
+            "total_bytes": parent_fa.stat().st_size,
+            "outputs": {p_chunk.name: content_hash(p_chunk)},
+        }))
+
+        baseline = self.root / "baseline.fa"
+        baseline.write_text(">chr1\n" + "A" * 100 + "\n")
+        shadow_dir = conv_dir / "subtracted" / "shadow1"
+        shadow_dir.mkdir(parents=True)
+        shadow_receipt = shadow_dir / "read-subtraction.json"
+        shadow_receipt.write_text(json.dumps({
+            "schema": rs_mod.SCHEMA,
+            "mode": "shadow",
+            "platform": "hifi",
+            "parent_fasta": {"path": str(parent_fa.resolve()), "size": parent_fa.stat().st_size, "sha256": content_hash(parent_fa)},
+            "output_fasta": {"path": str(parent_fa.resolve()), "size": parent_fa.stat().st_size, "sha256": content_hash(parent_fa)},
+            "counts": {"total": 1, "retained": 1, "subtracted": 0, "output_reads": 1, "output_bp": 20},
+        }))
+        out_dir = self.root / "out_shadow"
+        with patch.object(rs_mod, "verify", return_value=None):
+            info = validate_external("hifi", [raw], parent_fa, parent_parts, out_dir, shadow_receipt, baseline=baseline)
+        self.assertEqual(info["parts"], str(parent_parts.resolve()))
+
+        # Auto receipt MUST reject parent conversion-sealed parts (requires read-subtraction.json seal).
+        auto_dir = conv_dir / "subtracted" / "auto1"
+        auto_dir.mkdir(parents=True)
+        auto_fa = auto_dir / "filtered_hifi.fa"
+        auto_fa.write_bytes(parent_fa.read_bytes())
+        auto_receipt = auto_dir / "read-subtraction.json"
+        auto_receipt.write_text(json.dumps({
+            "schema": rs_mod.SCHEMA,
+            "mode": "auto",
+            "platform": "hifi",
+            "parent_fasta": {"path": str(parent_fa.resolve()), "size": parent_fa.stat().st_size, "sha256": content_hash(parent_fa)},
+            "output_fasta": {"path": str(auto_fa.resolve()), "size": auto_fa.stat().st_size, "sha256": content_hash(auto_fa)},
+            "counts": {"total": 1, "retained": 1, "subtracted": 0, "output_reads": 1, "output_bp": 20},
+        }))
+        with patch.object(rs_mod, "verify", return_value=None):
+            with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+                validate_external("hifi", [raw], auto_fa, parent_parts, out_dir, auto_receipt, baseline=baseline)
+
+    def test_p1_3_subset_miss_rejects_duplicate_plain_id_and_noncanonical_normalized_id(self):
+        # (a) Duplicate plain ID 'r' with identical bases ACGT and differing qualities IIII vs !!!!
+        dup_gz = self.root / "dup_plain.fq.gz"
+        with gzip.open(dup_gz, "wt") as fh:
+            fh.write("@keep\nTTTT\n+\nHHHH\n@r\nACGT\n+\nIIII\n@r\nACGT\n+\n!!!!\n")
+        wf_plain = self.root / "wf_plain.fa"
+        wf_plain.write_text(">keep\nTTTT\n")
+        sel_dup = self.root / "sel_dup.fa"
+        sel_dup.write_text(">r\nACGT\n")
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "Duplicate ONT read ID"):
+                ont_mod.restore_fastq(
+                    sel_dup, ont_mod.source_contract(dup_gz), self.root / "dup.fq", self.root / "c_dup",
+                    working_fasta=wf_plain,
+                )
+
+        # (a2) Duplicate plain ID across two separate plain files
+        p1 = self.root / "plain1.fq.gz"
+        p2 = self.root / "plain2.fq.gz"
+        with gzip.open(p1, "wt") as fh:
+            fh.write("@keep\nTTTT\n+\nHHHH\n@r\nACGT\n+\nIIII\n")
+        with gzip.open(p2, "wt") as fh:
+            fh.write("@r\nACGT\n+\n!!!!\n")
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "Duplicate ONT read ID"):
+                ont_mod.restore_fastq(
+                    sel_dup, ont_mod.source_contract([p1, p2]), self.root / "dup2.fq", self.root / "c_dup2",
+                    working_fasta=wf_plain,
+                )
+
+        # (b) Non-canonical normalized ID cgat_X_1_01 on subset miss must fail closed!
+        norm_gz = self.root / "norm.fq.gz"
+        with gzip.open(norm_gz, "wt") as fh:
+            fh.write("@orig1\nACGT\n+\nIIII\n@orig2\nGGGG\n+\nHHHH\n")
+        wf_norm = self.root / "wf_norm.fa"
+        wf_norm.write_text(">cgat_X_1_2\nGGGG\n")
+        sel_noncanon = self.root / "sel_noncanon.fa"
+        sel_noncanon.write_text(">cgat_X_1_01\nACGT\n")
+        contract = [dict(ont_mod.source_contract(norm_gz)[0], id_prefix="cgat_X")]
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "missing from original FASTQ"):
+                ont_mod.restore_fastq(
+                    sel_noncanon, contract, self.root / "nc.fq", self.root / "c_nc",
+                    working_fasta=wf_norm,
+                )
+
+    def test_p1_4_same_size_same_mtime_large_fastq_replacement_never_replays_stale_qblocks(self):
+        # Build a >= 1 MiB uncompressed FASTQ AND a >= 1 MiB gzipped FASTQ
+        big_plain = self.root / "big_plain.fq"
+        unique_prefix = "GATTACACGTTAGCA"
+        seq1 = unique_prefix + ("ACGT" * 300_000)  # 1.2 MiB sequence -> ~2.4 MiB FASTQ
+        big_plain.write_text(f"@r1\n{seq1}\n+\n" + ("I" * len(seq1)) + "\n")
+        orig_stat = big_plain.stat()
+        sel = self.root / "sel_big.fa"
+        sel.write_text(f">r1\n{unique_prefix}\n")
+        cache = self.root / "cache_p14"
+        out1 = self.root / "out1.fq"
+        c1 = ont_mod.source_contract(big_plain)
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, c1, out1, cache)
+        self.assertIn("\n+\n" + ("I" * len(unique_prefix)) + "\n", out1.read_text())
+
+        # Replace with same-size file and restore exact mtime via os.utime (new inode + ctime!)
+        repl = self.root / "big_plain_repl.fq"
+        repl.write_text(f"@r1\n{seq1}\n+\n" + ("!" * len(seq1)) + "\n")
+        os.utime(repl, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        os.replace(repl, big_plain)
+        self.assertEqual(big_plain.stat().st_size, orig_stat.st_size)
+        self.assertEqual(big_plain.stat().st_mtime_ns, orig_stat.st_mtime_ns)
+
+        # (1) Reusing old contract MUST reject
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "Original ONT FASTQ changed"):
+                ont_mod.restore_fastq(sel, c1, self.root / "out_oldc.fq", cache)
+
+        # (2) Even a manual contract WITHOUT 'stat' MUST NOT replay stale qualities!
+        manual_contract = [{"path": str(big_plain.resolve()), "sha256": c1[0]["sha256"]}]
+        out2 = self.root / "out2.fq"
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, manual_contract, out2, cache)
+        self.assertIn("\n+\n" + ("!" * len(unique_prefix)) + "\n", out2.read_text())
+
+        # Now repeat same-size, same-mtime replacement on a >= 1 MiB .fastq.gz qblocks sidecar!
+        big_gz = self.root / "big.fq.gz"
+        gz_a = self.root / "a.fq.gz"
+        gz_b = self.root / "b.fq.gz"
+        block_seq = unique_prefix.encode("ascii") + (b"ACGT" * 270_000)  # 1.08 MiB
+        with gzip.GzipFile(gz_a, "wb", compresslevel=0, mtime=0) as fh:
+            fh.write(b"@r1\n" + block_seq + b"\n+\n" + (b"I" * len(block_seq)) + b"\n")
+        with gzip.GzipFile(gz_b, "wb", compresslevel=0, mtime=0) as fh:
+            fh.write(b"@r1\n" + block_seq + b"\n+\n" + (b"!" * len(block_seq)) + b"\n")
+        self.assertGreaterEqual(gz_a.stat().st_size, 1024 * 1024)
+        self.assertEqual(gz_a.stat().st_size, gz_b.stat().st_size)
+        os.replace(gz_a, big_gz)
+        gz_stat = big_gz.stat()
+        c_gz1 = ont_mod.source_contract(big_gz)
+        cache_gz = self.root / "cache_gz_p14"
+        out_gz1 = self.root / "out_gz1.fq"
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, c_gz1, out_gz1, cache_gz)
+        self.assertIn("\n+\n" + ("I" * len(unique_prefix)) + "\n", out_gz1.read_text())
+
+        os.utime(gz_b, ns=(gz_stat.st_atime_ns, gz_stat.st_mtime_ns))
+        os.replace(gz_b, big_gz)
+        self.assertEqual(big_gz.stat().st_size, gz_stat.st_size)
+        self.assertEqual(big_gz.stat().st_mtime_ns, gz_stat.st_mtime_ns)
+
+        # Manual contract without 'stat' must NOT replay old qblocks!
+        manual_gz = [{"path": str(big_gz.resolve()), "sha256": c_gz1[0]["sha256"]}]
+        out_gz2 = self.root / "out_gz2.fq"
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, manual_gz, out_gz2, cache_gz)
+        self.assertIn("\n+\n" + ("!" * len(unique_prefix)) + "\n", out_gz2.read_text())
+
+        # Per-block authentication: mutating a byte inside .qblocks.bin while forging bin_stat still fails closed!
+        bin_files = sorted(cache_gz.glob("*.qblocks.bin"))
+        self.assertEqual(len(bin_files), 2)
+        newest_bin = max(bin_files, key=lambda p: p.stat().st_mtime_ns)
+        newest_json = Path(str(newest_bin).replace(".qblocks.bin", ".qblocks.json"))
+        raw_bin = bytearray(newest_bin.read_bytes())
+        raw_bin[-1] ^= 0xFF
+        newest_bin.write_bytes(bytes(raw_bin))
+        rec_j = json.loads(newest_json.read_text())
+        rec_j["bin_stat"] = ont_mod.file_stat_identity(newest_bin)
+        newest_json.write_text(json.dumps(rec_j))
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "ONT quality cache changed"):
+                ont_mod.restore_fastq(sel, manual_gz, self.root / "out_gz_bad.fq", cache_gz)
+
+    def test_p1_5_working_filter_bitset_plain_spill_and_corrupt_fai_fallback(self):
+        wf = self.root / "wf.fa"
+        wf.write_text(">cgat_abc_1_2\nAAAA\n>cgat_abc_1_05\nCCCC\n>cgat_abc_1_10\nGGGG\n")
+        # Write a corrupt/truncated sibling .fai with newer mtime -> must fall back to scanning wf.fa!
+        fai = Path(str(wf) + ".fai")
+        fai.write_text("cgat_abc_1_2\t4\t14\t4\t5\n")  # missing records 05 and 10 -> EOF mismatch!
+        contract = [{"path": str(self.root / "dummy.fq.gz"), "sha256": "a" * 64, "id_prefix": "cgat_abc"}]
+        staging = self.root / "stage_f"
+        staging.mkdir()
+        flt = ont_mod._WorkingFastaFilter(wf, contract, staging)
+        try:
+            self.assertTrue(flt.has_ordinal(1, 2))
+            self.assertFalse(flt.has_ordinal(1, 5))  # non-canonical 05 rejected!
+            self.assertTrue(flt.has_ordinal(1, 10))  # recovered from wf.fa despite truncated .fai!
+            self.assertEqual(flt.max_ordinal(1), 10)
+            self.assertLessEqual(len(flt.bitsets[1]), 4)
+        finally:
+            flt.close()
+
+        # Plain-ID disk SQLite spill when exceeding _PLAIN_KEEP_MEM_LIMIT
+        wf_plain = self.root / "wf_spill.fa"
+        wf_plain.write_text("".join(f">plain_{i}\nACGT\n" for i in range(10)))
+        plain_contract = [{"path": str(self.root / "dummy2.fq.gz"), "sha256": "b" * 64}]
+        with patch.object(ont_mod, "_PLAIN_KEEP_MEM_LIMIT", 3):
+            flt2 = ont_mod._WorkingFastaFilter(wf_plain, plain_contract, staging)
+            try:
+                self.assertIsNone(flt2._plain_mem)
+                self.assertIsNotNone(flt2._plain_conn)
+                self.assertTrue(flt2.has_plain(b"plain_0"))
+                self.assertTrue(flt2.has_plain(b"plain_9"))
+                self.assertFalse(flt2.has_plain(b"plain_99"))
+            finally:
+                flt2.close()
+
+    def test_p2_1_symlinked_cache_dir_lock_and_receipt_rejected(self):
+        fq = self.root / "s.fq.gz"
+        with gzip.open(fq, "wt") as fh:
+            fh.write("@r1\nACGT\n+\nIIII\n")
+        sel = self.root / "sel.fa"
+        sel.write_text(">r1\nACGT\n")
+        real_dir = self.root / "real_cache"
+        real_dir.mkdir()
+        link_dir = self.root / "link_cache"
+        link_dir.symlink_to(real_dir)
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                ont_mod.restore_fastq(sel, ont_mod.source_contract(fq), self.root / "o.fq", link_dir)
+        with patch.dict(os.environ, {"DEGAP_ONT_QUALITY_CACHE": str(link_dir)}):
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                ont_mod.resolve_quality_cache_dir(NS(out=str(self.root)))
+
+        # Symlinked receipt inside real cache dir must fail closed
+        c_dir = self.root / "real_cache2"
+        c_dir.mkdir()
+        contract = ont_mod.source_contract(fq)
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, contract, self.root / "o1.fq", c_dir)
+        receipt = next(c_dir.glob("*.qblocks.json"))
+        moved = self.root / "moved_receipt.json"
+        receipt.rename(moved)
+        receipt.symlink_to(moved)
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            with self.assertRaisesRegex(ValueError, "ONT quality cache changed"):
+                ont_mod.restore_fastq(sel, contract, self.root / "o2.fq", c_dir)
+
+    def test_p2_2_reclaims_only_same_identity_staging_leftovers(self):
+        fq = self.root / "st.fq.gz"
+        with gzip.open(fq, "wt") as fh:
+            fh.write("@r1\nACGT\n+\nIIII\n")
+        sel = self.root / "sel.fa"
+        sel.write_text(">r1\nACGT\n")
+        cache = self.root / "cache_stage"
+        cache.mkdir()
+        contract = ont_mod.source_contract(fq)
+        source_stats = [ont_mod.file_stat_identity(s["path"]) for s in contract]
+        identity = ont_mod.fingerprint({"schema": 5, "mode": "qblocks", "sources": contract, "source_stats": source_stats})
+        own_stale = cache / f".staging-{identity}"
+        own_stale.mkdir()
+        (own_stale / "half_written.bin").write_bytes(b"corrupt")
+        other_active = cache / ".staging-ffffffffffffffffffffffffffffffff"
+        other_active.mkdir()
+        (other_active / "active.bin").write_bytes(b"keep-me")
+
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, contract, self.root / "out.fq", cache)
+        self.assertFalse(own_stale.exists())
+        self.assertTrue((other_active / "active.bin").is_file())
+
+    def test_p2_3_consistent_empty_member_handling_across_all_backends(self):
+        empty_plain = self.root / "empty.fq"
+        empty_plain.write_text("")
+        nonempty_plain = self.root / "nonempty.fq"
+        nonempty_plain.write_text("@r2\nACGT\n+\nIIII\n")
+        empty_gz = self.root / "empty.fq.gz"
+        with gzip.open(empty_gz, "wt") as fh:
+            fh.write("")
+        nonempty_gz = self.root / "nonempty.fq.gz"
+        with gzip.open(nonempty_gz, "wt") as fh:
+            fh.write("@r2\nACGT\n+\nIIII\n")
+        sel = self.root / "sel_e.fa"
+        sel.write_text(">cgat_e_2_1\nACGT\n")
+
+        # Empty first member MUST NOT renumber second member (input_index stays 2) across small, offset, qblocks, mixed!
+        for label, pair, limit in [
+            ("small_plain", [empty_plain, nonempty_plain], 64 * 1024 * 1024),
+            ("offset_plain", [empty_plain, nonempty_plain], 0),
+            ("qblocks_gz", [empty_gz, nonempty_gz], 0),
+            ("qblocks_mixed", [empty_plain, nonempty_gz], 0),
+        ]:
+            contract = [dict(c, id_prefix="cgat_e") for c in ont_mod.source_contract(pair)]
+            out_fq = self.root / f"out_{label}.fq"
+            with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", limit):
+                ont_mod.restore_fastq(sel, contract, out_fq, self.root / f"c_{label}")
+            self.assertEqual(out_fq.read_text(), "@cgat_e_2_1\nACGT\n+\nIIII\n", label)
+
+        # All-empty sources MUST fail closed across all backends!
+        for label, pair, limit in [
+            ("all_empty_small", [empty_plain, empty_plain], 64 * 1024 * 1024),
+            ("all_empty_offset", [empty_plain], 0),
+            ("all_empty_qblocks", [empty_gz], 0),
+        ]:
+            contract = ont_mod.source_contract(pair)
+            with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", limit):
+                with self.assertRaisesRegex(ValueError, "empty"):
+                    ont_mod.restore_fastq(sel, contract, self.root / f"e_{label}.fq", self.root / f"ce_{label}")
+
+    def test_p2_4_bgz_fastq_supported_in_degap_preprocessing_and_quality_restore(self):
+        bgz = self.root / "reads.fq.bgz"
+        with gzip.open(bgz, "wt") as fh:
+            fh.write("@r1\nACGTACGT\n+\nIIIIIIII\n")
+        fa = self.root / "ext_ont.fa"
+        fa.write_text(">r1\nACGTACGT\n")
+        baseline = self.root / "genome_bgz.fa"
+        baseline.write_text(">chr1\n" + "A" * 100 + "\n")
+        out_dir = self.root / "bgz_out"
+        out_dir.mkdir()
+        from ReadStore import fasta_stats
+        st_info = fasta_stats(fa, directory=out_dir)
+        (out_dir / "ONT.reads.stat").write_text(
+            f"Number\t{st_info['Number']}\nTolalLenth\t{st_info['TolalLenth']}\n"
+            f"MaxLength\t{st_info['MaxLength']}\nMeanLength\t{st_info['MeanLength']}\n"
+            f"SeedLength\t{st_info['SeedLength']}\n"
+        )
+        fake_seqkit = self.root / "fake_seqkit_bgz"
+        fake_seqkit.write_text("#!/bin/sh\nexit 99\n")
+        fake_seqkit.chmod(0o755)
+        real_which = __import__("shutil").which
+        argv = [
+            "DEGAP.py", "--mode", "telseeker", "-o", str(out_dir),
+            "--genome", str(baseline), "--motif", "TTTAGGG", "-e", "chr1.R",
+            "--ont", str(bgz),
+            "--prepared-ont-fasta", str(fa),
+            "--read-subtraction", "off",
+            "--kmer-mode", "off",
+            "--remove", "3",
+        ]
+        with patch.object(sys, "argv", argv), patch(
+            "PreparedReads.shutil.which",
+            side_effect=lambda cmd, *a, **kw: str(fake_seqkit) if cmd == "seqkit" else real_which(cmd, *a, **kw),
+        ), patch("TelSeeker.TelSeeker") as mock_runner:
+            mock_runner.return_value.run.return_value = "skipped"
+            runpy.run_path(str(BIN / "DEGAP.py"))
+        mock_runner.assert_called_once()
+        self.assertTrue((out_dir / "processed_reads" / "ont_reads.fa").exists())
+        out_fq = self.root / "bgz_restored.fq"
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(fa, ont_mod.source_contract(bgz), out_fq, self.root / "c_bgz")
+        self.assertEqual(out_fq.read_text(), "@r1\nACGTACGT\n+\nIIIIIIII\n")
+
+
 if __name__ == "__main__":
     unittest.main()
