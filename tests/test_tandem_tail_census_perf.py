@@ -339,7 +339,7 @@ class TandemTailCensusParityTests(unittest.TestCase):
             self.assertEqual(len(batches_scanned), 1, "Should stop immediately after batch 1 exhausts active words")
 
     def test_fail_closed_when_rg_missing_or_failing(self):
-        """Missing rg binary, non-0/1 exit, launch OSError, or bad output must fail closed (never fallback)."""
+        """Missing rg binary, non-0/1 exit, launch/close OSError, early BrokenPipe, or bad stdout must fail closed."""
         rng = random.Random(707)
         seq = _make_dna(rng, 5000)
         words = {seq[i : i + 31] for i in range(100, 1000, 37)}
@@ -369,14 +369,131 @@ class TandemTailCensusParityTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Failed to launch rg"):
                     genomic_unique(fa, words, locations=True)
 
-            # 4) Malformed rg stdout -> RuntimeError
-            bad_out_rg = Path(d) / "bad_out_rg"
-            bad_out_rg.write_text("#!/bin/sh\necho 'not_valid_format'\nexit 0\n")
-            bad_out_rg.chmod(0o755)
+            # 4) Malformed stdout cases (P2-1): 1-field, 2-field, non-digit coords, wrong payload length
+            malformed_cases = [
+                ("bad_1field", "not_valid_format", "Unexpected rg output"),
+                ("bad_2field", "1:0", "Unexpected rg output"),
+                ("bad_space_coord", " 1:0:" + "A" * 31, "Unexpected rg output"),
+                ("bad_plus_coord", "+1:0:" + "A" * 31, "Unexpected rg output"),
+                ("bad_underscore_coord", "1:1_0:" + "A" * 31, "Unexpected rg output"),
+                ("bad_short_payload", "1:0:ACGT", "Unexpected rg match payload length"),
+                ("bad_long_payload", "1:0:" + "A" * 32, "Unexpected rg match payload length"),
+            ]
+            for name, line, pattern in malformed_cases:
+                with self.subTest(malformed=name):
+                    script = Path(d) / f"{name}_rg"
+                    script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{line}'\nexit 0\n")
+                    script.chmod(0o755)
+                    _census.cache_clear()
+                    with patch.object(TandemTail.shutil, "which", return_value=str(script)):
+                        with self.assertRaisesRegex(RuntimeError, pattern):
+                            genomic_unique(fa, words, locations=True)
+
+            # 5) P1-1: Early stdin close + exit 0 on a 300 KiB batch containing a duplicate 31-mer
+            #    must fail closed rather than falsely certifying uniqueness from a truncated scan.
+            big_seq = list(_make_dna(rng, 300_000))
+            dup_word = _make_dna(rng, 31)
+            big_seq[100:131] = list(dup_word)
+            big_seq[250_000:250_031] = list(dup_word)
+            big_fa = Path(d) / "big_early_close.fa"
+            big_fa.write_text(">chrBig\n" + _wrap_fasta("".join(big_seq)))
+
+            early_ok_rg = Path(d) / "early_ok_rg"
+            early_ok_rg.write_text(
+                f"#!/bin/sh\nexec 0<&-\nprintf '1:100:%s\\n' '{dup_word}'\nexit 0\n"
+            )
+            early_ok_rg.chmod(0o755)
             _census.cache_clear()
-            with patch.object(TandemTail.shutil, "which", return_value=str(bad_out_rg)):
+            with patch.object(TandemTail.shutil, "which", return_value=str(early_ok_rg)):
+                with self.assertRaisesRegex(RuntimeError, "closed stdin early"):
+                    genomic_unique(big_fa, {dup_word}, locations=False)
+
+            # 6) P1-1: Early stdin close + exit 2 on 300 KiB batch must report primary stderr/exit error.
+            early_fail_rg = Path(d) / "early_fail_rg"
+            early_fail_rg.write_text(
+                "#!/bin/sh\nexec 0<&-\necho 'early fatal rg error' >&2\nexit 2\n"
+            )
+            early_fail_rg.chmod(0o755)
+            _census.cache_clear()
+            with patch.object(TandemTail.shutil, "which", return_value=str(early_fail_rg)):
+                with self.assertRaisesRegex(RuntimeError, "exit 2.*early fatal rg error"):
+                    genomic_unique(big_fa, {dup_word}, locations=False)
+
+            # 7) P1-1: Non-pipe OSError during proc.stdin.close() flush must fail closed.
+            orig_popen = TandemTail.subprocess.Popen
+
+            class _CloseFailStdin:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def write(self, data):
+                    return self._inner.write(data)
+
+                def flush(self):
+                    return self._inner.flush()
+
+                def close(self):
+                    self._inner.close()
+                    raise OSError("simulated close flush EIO")
+
+            def _popen_close_fail(*args, **kwargs):
+                proc = orig_popen(*args, **kwargs)
+                proc.stdin = _CloseFailStdin(proc.stdin)
+                return proc
+
+            _census.cache_clear()
+            with patch.object(TandemTail.subprocess, "Popen", side_effect=_popen_close_fail):
+                with self.assertRaisesRegex(RuntimeError, "simulated close flush EIO"):
+                    genomic_unique(fa, words, locations=True)
+
+    def test_no_pipe_deadlock_on_large_stderr_and_wrapper_parse_error(self):
+        """P1-2: >128 KiB stderr output and non-exec wrapper grandchild >128 KiB stdout on parse_error must not deadlock."""
+        rng = random.Random(708)
+        seq = _make_dna(rng, 4000)
+        words = {seq[i : i + 31] for i in range(100, 700, 41)}
+
+        with tempfile.TemporaryDirectory() as d:
+            fa = Path(d) / "deadlock.fa"
+            fa.write_text(">chrD\n" + _wrap_fasta(seq))
+
+            # 1) >128 KiB stderr before closing stdout (exits 2)
+            loud_err_rg = Path(d) / "loud_err_rg"
+            loud_err_rg.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.stderr.write('ERR_START:' + 'E' * 160000 + '\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.exit(2)\n"
+            )
+            loud_err_rg.chmod(0o755)
+            _census.cache_clear()
+            t0 = time.perf_counter()
+            with patch.object(TandemTail.shutil, "which", return_value=str(loud_err_rg)):
+                with self.assertRaisesRegex(RuntimeError, "exit 2.*ERR_START"):
+                    genomic_unique(fa, words, locations=True)
+            self.assertLess(time.perf_counter() - t0, 5.0, "Large stderr should drain concurrently without stalling")
+
+            # 2) Non-exec /bin/sh wrapper spawning grandchild that emits malformed line + >128 KiB stdout
+            grandchild = Path(d) / "grandchild.py"
+            grandchild.write_text(
+                "import sys\n"
+                "try:\n"
+                "    sys.stdout.write('malformed_header\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.stdout.write('X' * 200000 + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "except BrokenPipeError:\n"
+                "    pass\n"
+            )
+            wrapper_rg = Path(d) / "wrapper_rg"
+            wrapper_rg.write_text(f"#!/bin/sh\n'{sys.executable}' '{grandchild}'\n")
+            wrapper_rg.chmod(0o755)
+            _census.cache_clear()
+            t1 = time.perf_counter()
+            with patch.object(TandemTail.shutil, "which", return_value=str(wrapper_rg)):
                 with self.assertRaisesRegex(RuntimeError, "Unexpected rg output"):
                     genomic_unique(fa, words, locations=True)
+            self.assertLess(time.perf_counter() - t1, 5.0, "Wrapper grandchild stdout must not deadlock on parse_error")
 
     def test_fail_closed_when_baseline_modified_mid_census(self):
         """Modifying baseline FASTA during census must raise ValueError."""

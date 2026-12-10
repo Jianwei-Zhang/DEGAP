@@ -382,46 +382,77 @@ def _scan_batch_rg(rg_bin, pat_path, batch, active, lookup, counts, on_target, c
         raise RuntimeError(f"Failed to launch rg for locus census: {exc}") from exc
 
     write_exc = []
+    broken_pipe = False
 
     def _feed():
+        nonlocal broken_pipe
         try:
             assert proc.stdin is not None
             for _, _, s in batch:
                 proc.stdin.write(s.encode("ascii"))
                 proc.stdin.write(b"\n")
+            proc.stdin.flush()
         except BrokenPipeError:
-            pass
+            broken_pipe = True
         except BaseException as exc:
             write_exc.append(exc)
         finally:
             if proc.stdin is not None:
                 try:
                     proc.stdin.close()
+                except BrokenPipeError:
+                    broken_pipe = True
+                except OSError as exc:
+                    if not write_exc:
+                        write_exc.append(exc)
+
+    stderr_chunks = []
+    stderr_len = 0
+
+    def _drain_stderr():
+        nonlocal stderr_len
+        try:
+            assert proc.stderr is not None
+            while True:
+                chunk = proc.stderr.read(8192)
+                if not chunk:
+                    break
+                if stderr_len < 65536:
+                    keep = chunk[: 65536 - stderr_len]
+                    stderr_chunks.append(keep)
+                    stderr_len += len(keep)
+        except OSError:
+            pass
+        finally:
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
                 except OSError:
                     pass
 
     feeder = threading.Thread(target=_feed, daemon=True)
+    err_reader = threading.Thread(target=_drain_stderr, daemon=True)
     feeder.start()
+    err_reader.start()
 
     pad = _KMER_LEN - 1
     intervals_by_line = {}
     unsorted_lines = set()
     parse_error = None
-    stderr_bytes = b""
 
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
             parts = raw.split(b":", 2)
-            if len(parts) < 2:
+            if len(parts) != 3 or not (parts[0].isdigit() and parts[1].isdigit()):
                 parse_error = f"Unexpected rg output line: {raw[:120]!r}"
                 break
-            try:
-                ln = int(parts[0]) - 1
-                boff = int(parts[1])
-            except ValueError:
-                parse_error = f"Non-integer rg coordinates: {raw[:120]!r}"
+            matched = parts[2].rstrip(b"\r\n")
+            if len(matched) != _KMER_LEN:
+                parse_error = f"Unexpected rg match payload length {len(matched)}: {raw[:120]!r}"
                 break
+            ln = int(parts[0]) - 1
+            boff = int(parts[1])
             if not 0 <= ln < len(batch):
                 parse_error = f"rg line index {ln} out of range [0, {len(batch)})"
                 break
@@ -445,11 +476,18 @@ def _scan_batch_rg(rg_bin, pat_path, batch, active, lookup, counts, on_target, c
                 cur.append((lo, hi))
                 unsorted_lines.add(ln)
         if parse_error is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
             proc.kill()
-        if proc.stderr is not None:
-            stderr_bytes = proc.stderr.read()
         ret = proc.wait()
     except BaseException:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         proc.kill()
         proc.wait()
         raise
@@ -459,13 +497,10 @@ def _scan_batch_rg(rg_bin, pat_path, batch, active, lookup, counts, on_target, c
                 proc.stdout.close()
             except OSError:
                 pass
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
         feeder.join()
+        err_reader.join()
 
+    stderr_bytes = b"".join(stderr_chunks)
     if write_exc:
         exc = write_exc[0]
         if isinstance(exc, OSError):
@@ -476,6 +511,8 @@ def _scan_batch_rg(rg_bin, pat_path, batch, active, lookup, counts, on_target, c
     if ret not in (0, 1):
         err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"rg failed during locus census (exit {ret}): {err_msg or 'no stderr'}")
+    if broken_pipe:
+        raise RuntimeError("rg closed stdin early before reading full FASTA batch")
 
     for ln in sorted(intervals_by_line):
         if not active:
