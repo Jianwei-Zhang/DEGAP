@@ -310,7 +310,7 @@ class GrantTests(unittest.TestCase):
 
     def test_hifiasm_debug_snapshot_env_populates_pre_snapshot(self):
         """Smaller defect: DEGAP_DEBUG_SYSTEM_SNAPSHOT=1 must not fail with UnboundLocalError on subprocess."""
-        fa = self.root / 'snap.fa'; fa.write_text('>r\nACGT\n')
+        fa = self.root / 'snap.fa'; fa.write_text('>r1\nACGT\n>r2\nTGCA\n')
         obj = FindExtensionContigs.__new__(FindExtensionContigs)
         obj.data_type, obj.strict_tools = 'hifi', False
         obj.extensionReads = NS(roundInput=NS(elongation=NS(roundDir=str(self.root / 'snap_run'), base=NS(thread=1))))
@@ -476,8 +476,8 @@ if out.parent.parent.name == 'hifi':
     else: sys.exit(2)
 pathlib.Path(str(out)+'.p_ctg.gfa').write_text('S\\tfixture\\tACGT\\n')
 '''); native.chmod(0o755)
-        fa = self.root/'input.fa'; fa.write_text('>r\nATGC\n')
-        ont = self.root/'ont.fa'; ont.write_text('>q\nACGTACGT\n')
+        fa = self.root/'input.fa'; fa.write_text('>r1\nATGC\n>r2\nCGTA\n')
+        ont = self.root/'ont.fa'; ont.write_text('>q1\nACGTACGT\n>q2\nTGCATGCA\n')
         def assemble(mode):
             obj = FindExtensionContigs.__new__(FindExtensionContigs)
             obj.data_type, obj.strict_tools = mode, True

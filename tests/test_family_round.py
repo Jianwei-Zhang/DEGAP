@@ -458,12 +458,14 @@ class SingleRoundTests(unittest.TestCase):
 
     def test_hifiasm_failure_does_not_fall_back_to_apparent_exhaustion(self):
         from FindExtensionContigs import FindExtensionContigs
+        two_reads = self.attempt / "two_reads.fa"
+        two_reads.write_text(">r1\nACGT\n>r2\nTGCA\n")
         obj = FindExtensionContigs.__new__(FindExtensionContigs)
         obj.strict_tools = True
         obj.data_type = "hifi"
         obj.extensionReads = SimpleNamespace(roundInput=SimpleNamespace(
             elongation=SimpleNamespace(roundDir=str(self.attempt), base=self.base)))
-        obj.prepareHifiasmReads = lambda: str(self.seed)
+        obj.prepareHifiasmReads = lambda: str(two_reads)
         def command(cmd, **kwargs):
             if cmd.startswith("hifiasm -i"):
                 return subprocess.CompletedProcess(cmd, 1, "partial", "assembler failure")
@@ -475,6 +477,8 @@ class SingleRoundTests(unittest.TestCase):
 
     def test_zero_exit_hifiasm_error_is_not_normal_exhaustion(self):
         from FindExtensionContigs import FindExtensionContigs, HifiasmExecutionError
+        two_reads = self.attempt / "two_reads_err.fa"
+        two_reads.write_text(">r1\nACGT\n>r2\nTGCA\n")
         for strict in (True, False):
             for channel in ("stdout", "stderr"):
                 with self.subTest(strict=strict, channel=channel):
@@ -482,7 +486,7 @@ class SingleRoundTests(unittest.TestCase):
                     obj.strict_tools, obj.data_type = strict, "hifi"
                     obj.extensionReads = SimpleNamespace(roundInput=SimpleNamespace(
                         elongation=SimpleNamespace(roundDir=str(self.attempt), base=self.base)))
-                    obj.prepareHifiasmReads = lambda: str(self.seed)
+                    obj.prepareHifiasmReads = lambda: str(two_reads)
                     def command(cmd, **kwargs):
                         if cmd.startswith("hifiasm -i"):
                             error = "[ERROR] input is in fasta format rather than fastq format"
@@ -497,16 +501,41 @@ class SingleRoundTests(unittest.TestCase):
 
     def test_zero_exit_without_assembly_artifact_is_tool_failure(self):
         from FindExtensionContigs import FindExtensionContigs, HifiasmExecutionError
+        two_reads = self.attempt / "two_reads_nogfa.fa"
+        two_reads.write_text(">r1\nACGT\n>r2\nTGCA\n")
         obj = FindExtensionContigs.__new__(FindExtensionContigs)
         obj.strict_tools, obj.data_type = True, "hifi"
         obj.extensionReads = SimpleNamespace(roundInput=SimpleNamespace(
             elongation=SimpleNamespace(roundDir=str(self.attempt), base=self.base)))
-        obj.prepareHifiasmReads = lambda: str(self.seed)
+        obj.prepareHifiasmReads = lambda: str(two_reads)
         with patch("FindExtensionContigs.shutil.which", return_value="/fixture/hifiasm"), \
              patch("FindExtensionContigs.subprocess.run", return_value=subprocess.CompletedProcess("tool",0,"ok","")):
             with self.assertRaisesRegex(HifiasmExecutionError,"no primary-contig GFA"):
                 obj.hifiasm()
         self.assertFalse(Path(obj.hifiasmResult).exists())
+
+    def test_single_input_read_skips_hifiasm_without_invoking_assembler(self):
+        from FindExtensionContigs import FindExtensionContigs, _count_input_reads
+        one_fq = self.attempt / "one_ont.fastq"
+        one_fq.write_text("@read1\nACGTACGT\n+\n@IIIIIII\n")
+        two_fq = self.attempt / "two_ont.fastq"
+        two_fq.write_text("@read1\nACGTACGT\n+\n@IIIIIII\n@read2\nTGCATGCA\n+\nIIIIIIII\n")
+        self.assertEqual(_count_input_reads([str(one_fq)]), 1)
+        self.assertEqual(_count_input_reads([str(two_fq)]), 2)
+        for mode, path in (("ont", one_fq), ("hifi", self.seed)):
+            with self.subTest(mode=mode):
+                obj = FindExtensionContigs.__new__(FindExtensionContigs)
+                obj.strict_tools = True
+                obj.data_type = mode
+                obj.extensionReads = SimpleNamespace(roundInput=SimpleNamespace(
+                    elongation=SimpleNamespace(roundDir=str(self.attempt / f"one_{mode}"), base=self.base)))
+                obj.prepareHifiasmReads = lambda p=path: str(p)
+                with patch("FindExtensionContigs.shutil.which", return_value="/fixture/hifiasm"), \
+                     patch("FindExtensionContigs.subprocess.run", side_effect=AssertionError("hifiasm must not run on 1 read")):
+                    obj.hifiasm()
+                self.assertEqual(obj.hifiasmResultDict, {})
+                self.assertFalse(Path(obj.hifiasmResult).exists())
+                self.assertIn("single input read", obj.hifiasmCommand)
 
     def test_semantic_assembler_failure_does_not_publish_stage_receipt(self):
         from FindExtensionContigs import FindExtensionContigs, HifiasmExecutionError
