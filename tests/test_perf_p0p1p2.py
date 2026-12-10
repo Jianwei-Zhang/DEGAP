@@ -578,6 +578,8 @@ class Round2ReviewFixTests(unittest.TestCase):
             "size": 100000,
             "conversion_sha256": content_hash(manifest),
             "digest_mode": "stat-v2",
+            "pool_sha256": content_hash(fa),
+            "pool_stat": ont_mod.file_stat_identity(fa),
             "total_bytes": fa.stat().st_size,
             "outputs": {chunk.name: orig_fast},
             "sha256_outputs": {chunk.name: orig_sha},
@@ -641,8 +643,11 @@ class Round2ReviewFixTests(unittest.TestCase):
             "size": 100000,
             "conversion_sha256": content_hash(conv_manifest),
             "digest_mode": "sha256",
+            "pool_sha256": content_hash(parent_fa),
+            "pool_stat": ont_mod.file_stat_identity(parent_fa),
             "total_bytes": parent_fa.stat().st_size,
             "outputs": {p_chunk.name: content_hash(p_chunk)},
+            "sha256_outputs": {p_chunk.name: content_hash(p_chunk)},
         }))
 
         baseline = self.root / "baseline.fa"
@@ -978,6 +983,488 @@ class Round2ReviewFixTests(unittest.TestCase):
         with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
             ont_mod.restore_fastq(fa, ont_mod.source_contract(bgz), out_fq, self.root / "c_bgz")
         self.assertEqual(out_fq.read_text(), "@r1\nACGTACGT\n+\nIIIIIIII\n")
+
+
+class Round3ReviewFixTests(unittest.TestCase):
+    """Regression tests closing ALL Round 2 independent-review P1 & P2 findings on DEGAP."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_r3_p1_1_mixed_prefixed_and_plain_duplicate_parity_full_hit_miss_both_orders(self):
+        # Test BOTH file orders: [prefixed, plain] (collision on X_1_1) and [plain, prefixed] (collision on X_2_1).
+        for order_name, prefixed_first in (("prefixed_then_plain", True), ("plain_then_prefixed", False)):
+            dup_id = "X_1_1" if prefixed_first else "X_2_1"
+            pref_gz = self.root / f"{order_name}_pref.fq.gz"
+            plain_gz = self.root / f"{order_name}_plain.fq.gz"
+            with gzip.open(pref_gz, "wt") as fh:
+                fh.write("@orig1\nACGT\n+\nIIII\n@orig2\nGGGG\n+\nHHHH\n")
+            with gzip.open(plain_gz, "wt") as fh:
+                fh.write(f"@keep_plain\nTTTT\n+\nHHHH\n@{dup_id}\nACGT\n+\n!!!!\n")
+
+            if prefixed_first:
+                c_pref, c_plain = ont_mod.source_contract([pref_gz, plain_gz])
+                c_pref["id_prefix"] = "X"
+                contract = [c_pref, c_plain]
+            else:
+                c_plain, c_pref = ont_mod.source_contract([plain_gz, pref_gz])
+                c_pref["id_prefix"] = "X"
+                contract = [c_plain, c_pref]
+
+            sel = self.root / f"{order_name}_sel.fa"
+            sel.write_text(f">{dup_id}\nACGT\n")
+            wf_hit = self.root / f"{order_name}_wf_hit.fa"
+            wf_hit.write_text(f">{dup_id}\nACGT\n>keep_plain\nTTTT\n")
+            wf_miss = self.root / f"{order_name}_wf_miss.fa"
+            wf_miss.write_text(">keep_plain\nTTTT\n")
+
+            # (1) Full index (small SQLite)
+            with self.assertRaisesRegex(ValueError, "Duplicate ONT read ID", msg=f"{order_name}:full_sqlite"):
+                ont_mod.restore_fastq(sel, contract, self.root / f"{order_name}_out_full.fq", self.root / f"{order_name}_c_full")
+
+            # (2) Full qblocks (no working_fasta)
+            with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+                with self.assertRaisesRegex(ValueError, "Duplicate ONT read ID", msg=f"{order_name}:qblocks_full"):
+                    ont_mod.restore_fastq(sel, contract, self.root / f"{order_name}_out_qfull.fq", self.root / f"{order_name}_c_qfull")
+
+            # (3) Subset HIT (working_fasta contains the colliding ID)
+            with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+                with self.assertRaisesRegex(ValueError, "Duplicate ONT read ID", msg=f"{order_name}:subset_hit"):
+                    ont_mod.restore_fastq(
+                        sel, contract, self.root / f"{order_name}_out_hit.fq", self.root / f"{order_name}_c_hit",
+                        working_fasta=wf_hit,
+                    )
+
+            # (4) Subset MISS (working_fasta omits the colliding ID; fallback streaming runs)
+            with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+                with self.assertRaisesRegex(ValueError, "Duplicate ONT read ID", msg=f"{order_name}:subset_miss"):
+                    ont_mod.restore_fastq(
+                        sel, contract, self.root / f"{order_name}_out_miss.fq", self.root / f"{order_name}_c_miss",
+                        working_fasta=wf_miss,
+                    )
+
+    def test_r3_p1_2_parts_cache_rejects_same_size_changed_pool_and_legacy_stat_v1(self):
+        from FamilyTools import fast_file_fingerprint, full_stat_fingerprint
+        conv_dir = self.root / "conv_r3p12"
+        conv_dir.mkdir()
+        raw = self.root / "raw_r3p12.fa"
+        seq_a = "ACGT" * 280_000  # 1.12 MiB
+        seq_b = "TGCA" * 280_000  # same length, different bases
+        raw.write_text(f">r1\n{seq_a}\n")
+        binding = {
+            "recipe": "cgat.reads-to-fasta.v2",
+            "id_recipe": "cgat_<binding16>_<input_index>_<record_index>",
+            "inputs": [{"path": str(raw.resolve()), "sha256": content_hash(raw)}],
+        }
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        fa = conv_dir / f"reads_{key[:16]}.fa"
+        fa.write_text(f">cgat_{key[:16]}_1_1\n{seq_a}\n")
+        fai = conv_dir / (fa.name + ".fai")
+        fai.write_text(f"cgat_{key[:16]}_1_1\t{len(seq_a)}\t27\t{len(seq_a)}\t{len(seq_a) + 1}\n")
+        ids_gz = conv_dir / "read_ids.tsv.gz"
+        with gzip.open(ids_gz, "wt") as fh:
+            fh.write("converted_id\tinput_index\trecord_index\toriginal_id\n")
+        manifest = conv_dir / "conversion.json"
+        st_raw = raw.stat()
+        st_fa = fa.stat()
+        manifest.write_text(json.dumps({
+            "schema": "cgat.refinement-reads",
+            "schema_version": 1,
+            "binding": binding,
+            "reads": 1,
+            "bases": len(seq_a),
+            "input_stats": {str(raw.resolve()): {"size": st_raw.st_size, "mtime_ns": st_raw.st_mtime_ns}},
+            "output_stats": {fa.name: {"size": st_fa.st_size, "mtime_ns": st_fa.st_mtime_ns}},
+            "outputs": {fa.name: content_hash(fa), fai.name: content_hash(fai), "read_ids.tsv.gz": content_hash(ids_gz)},
+        }))
+        parts_dir = conv_dir / "degap-parts-v1"
+        parts_dir.mkdir()
+        chunk = parts_dir / "chunk-00000001.fa"
+        chunk.write_bytes(fa.read_bytes())
+        parts_json = parts_dir / "parts.json"
+        valid_v2 = {
+            "schema": "cgat.degap-parts.v1",
+            "size": 100000,
+            "conversion_sha256": content_hash(manifest),
+            "digest_mode": "stat-v2",
+            "pool_sha256": content_hash(fa),
+            "pool_stat": ont_mod.file_stat_identity(fa),
+            "total_bytes": fa.stat().st_size,
+            "outputs": {chunk.name: full_stat_fingerprint(chunk)},
+            "sha256_outputs": {chunk.name: content_hash(chunk)},
+        }
+        parts_json.write_text(json.dumps(valid_v2))
+        out_dir = self.root / "out_r3p12"
+
+        # Baseline valid hit succeeds.
+        info = validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+        self.assertEqual(info["parts"], str(parts_dir.resolve()))
+
+        # (a) Same-size, same-mtime changed-bases effective FASTA MUST fail closed!
+        fa_repl = conv_dir / "repl.fa"
+        fa_repl.write_text(f">cgat_{key[:16]}_1_1\n{seq_b}\n")
+        os.utime(fa_repl, ns=(st_fa.st_atime_ns, st_fa.st_mtime_ns))
+        os.replace(fa_repl, fa)
+        self.assertEqual(fa.stat().st_size, st_fa.st_size)
+        self.assertEqual(fa.stat().st_mtime_ns, st_fa.st_mtime_ns)
+        with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+            validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+
+        # Restore original fa and verify legacy >= 1 MiB stat-v1 receipt (no digest_mode) fails closed!
+        fa_orig = conv_dir / "orig.fa"
+        fa_orig.write_bytes(chunk.read_bytes())
+        os.utime(fa_orig, ns=(st_fa.st_atime_ns, st_fa.st_mtime_ns))
+        os.replace(fa_orig, fa)
+        legacy_stat_v1 = {
+            "schema": "cgat.degap-parts.v1",
+            "size": 100000,
+            "conversion_sha256": content_hash(manifest),
+            "outputs": {chunk.name: fast_file_fingerprint(chunk)},
+        }
+        parts_json.write_text(json.dumps(legacy_stat_v1))
+        with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+            validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+
+    def test_r3_p1_3_family_context_invalidates_on_same_size_same_mtime_ont_quality_change_and_rejects_stage_reuse(self):
+        import FamilyGap
+        import FamilyRound
+        from ExtensionFamilies import fingerprint
+
+        work = self.root / "fam_r3p13"
+        (work / "processed_reads").mkdir(parents=True)
+        ont_fq = self.root / "big_ont.fq"
+        seq = "ACGT" * 300_000  # 1.2 MiB sequence -> > 2.4 MiB FASTQ
+        ont_fq.write_text(f"@r1\n{seq}\n+\n" + ("I" * len(seq)) + "\n")
+        orig_st = ont_fq.stat()
+        self.assertGreater(orig_st.st_size, 1024 * 1024)
+
+        working_fa = work / "processed_reads" / "ont_reads.fa"
+        working_fa.write_text(f">cgat_test_1_1\n{seq}\n")
+        (work / "processed_reads" / "manifest.json").write_text(json.dumps({"normalized_ids": {"ont": "cgat_test"}}))
+
+        def _make_base():
+            return NS(
+                out=str(work),
+                data_type="ont",
+                ont_reads=[str(ont_fq)],
+                original_ont_reads=[str(ont_fq)],
+                original_reads_info={"original_ont": [str(ont_fq)]},
+                reads_info={"original_ont": [str(ont_fq)], "working_ont": str(working_fa)},
+                kmer_filter=False,
+                seedLen=500, hifiSeedLen=500, ontSeedLen=500, edge=500, thread=1,
+                kmer_size=21, kmer_num=5, filterDepthHifi=1, filterDepthOnt=1,
+                allow_terminal_backoff=True,
+            )
+
+        overlap_contract = {"tool": "mummer", "edge": 500}
+        b1 = _make_base()
+        ctx1 = FamilyGap.prepare_context(b1, overlap_contract)
+        self.assertIsNotNone(ctx1.get("ont_quality_sources"))
+        self.assertEqual(ctx1["ont_quality_sources"][0]["id_prefix"], "cgat_test")
+        self.assertIn("stat", ctx1["ont_quality_sources"][0])
+
+        # Persist a completed assembler stage under ctx1.
+        sr1 = FamilyRound.SingleRound(b1, context=ctx1)
+        round_dir = work / "round_0"
+        round_dir.mkdir()
+        id1 = fingerprint({"context": sr1.context, "stage": "assembler"})
+        sr1._stage(round_dir, "assembler", id1, lambda d: ((d / "asm.fa").write_text(">c1\nACGT\n") and None) or {"ok": True})
+
+        # Same-size, same-mtime quality replacement (I -> !), identical working FASTA!
+        repl = self.root / "big_ont_repl.fq"
+        repl.write_text(f"@r1\n{seq}\n+\n" + ("!" * len(seq)) + "\n")
+        os.utime(repl, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        os.replace(repl, ont_fq)
+        self.assertEqual(ont_fq.stat().st_size, orig_st.st_size)
+        self.assertEqual(ont_fq.stat().st_mtime_ns, orig_st.st_mtime_ns)
+
+        b2 = _make_base()
+        ctx2 = FamilyGap.prepare_context(b2, overlap_contract)
+        self.assertNotEqual(ctx1["ont_quality_sources"], ctx2["ont_quality_sources"])
+        self.assertNotEqual(fingerprint(ctx1), fingerprint(ctx2))
+
+        sr2 = FamilyRound.SingleRound(b2, context=ctx2)
+        id2 = fingerprint({"context": sr2.context, "stage": "assembler"})
+        self.assertNotEqual(id1, id2)
+        with self.assertRaisesRegex(ValueError, "Stage inputs changed"):
+            sr2._stage(round_dir, "assembler", id2, lambda _d: {"ok": "should_not_run"})
+
+    def test_r3_p1_4_published_cache_files_0600_and_new_dirs_0700_under_022_umask(self):
+        import stat as stat_mod
+        old_umask = os.umask(0o022)
+        try:
+            fq_plain = self.root / "perm.fq"
+            fq_plain.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n")
+            fq_plain.chmod(0o600)
+            fq_gz = self.root / "perm.fq.gz"
+            with gzip.open(fq_gz, "wt") as fh:
+                fh.write("@r1\nACGTACGT\n+\nIIIIIIII\n")
+            fq_gz.chmod(0o600)
+            sel = self.root / "sel_perm.fa"
+            sel.write_text(">r1\nACGTACGT\n")
+
+            cases = [
+                ("small_sqlite", fq_plain, 64 * 1024 * 1024),
+                ("offset_sqlite", fq_plain, 0),
+                ("qblocks_gz", fq_gz, 0),
+            ]
+            for label, src, limit in cases:
+                cache_dir = self.root / f"new_cache_{label}" / "nested"
+                out_fq = self.root / f"out_{label}.fq"
+                with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", limit):
+                    ont_mod.restore_fastq(sel, ont_mod.source_contract(src), out_fq, cache_dir)
+                # Newly created directories must be 0700.
+                self.assertEqual(stat_mod.S_IMODE(cache_dir.stat().st_mode), 0o700, label)
+                self.assertEqual(stat_mod.S_IMODE(cache_dir.parent.stat().st_mode), 0o700, label)
+                # Every published file in cache_dir (bin, sqlite, json, lock) must be 0600.
+                published = [p for p in cache_dir.iterdir() if p.is_file()]
+                self.assertTrue(published, label)
+                for item in published:
+                    self.assertEqual(stat_mod.S_IMODE(item.stat().st_mode), 0o600, f"{label}:{item.name}")
+                self.assertEqual(stat_mod.S_IMODE(out_fq.stat().st_mode), 0o600, f"{label}:out_fq")
+        finally:
+            os.umask(old_umask)
+
+    def test_r3_p2_1_sparse_ordinal_suffix_bounded_memory_and_exact_match(self):
+        wf = self.root / "sparse_wf.fa"
+        wf.write_text(">cgat_X_1_1\nAAAA\n>cgat_X_1_80000000000\nCCCC\n")
+        contract = [{"path": str(self.root / "d.fq.gz"), "sha256": "a" * 64, "id_prefix": "cgat_X"}]
+        staging = self.root / "stage_sparse"
+        staging.mkdir()
+        flt = ont_mod._WorkingFastaFilter(wf, contract, staging)
+        try:
+            # Must allocate at most 2 pages (16 KiB) — NEVER 10 GB!
+            self.assertLessEqual(flt.allocated_bitset_bytes(), 2 * ont_mod._BITSET_PAGE_BYTES)
+            self.assertTrue(flt.has_ordinal(1, 1))
+            self.assertTrue(flt.has_ordinal(1, 80_000_000_000))
+            self.assertFalse(flt.has_ordinal(1, 79_999_999_999))
+            self.assertFalse(flt.has_ordinal(1, 2))
+            self.assertEqual(flt.max_ordinal(1), 80_000_000_000)
+        finally:
+            flt.close()
+
+        # Also test SQLite spill when distinct pages exceed _MAX_BITSET_PAGES.
+        wf_many = self.root / "sparse_many.fa"
+        ords = [1, 100_000, 200_000, 300_000, 80_000_000_000]
+        wf_many.write_text("".join(f">cgat_X_1_{o}\nACGT\n" for o in ords))
+        with patch.object(ont_mod, "_MAX_BITSET_PAGES", 2):
+            flt2 = ont_mod._WorkingFastaFilter(wf_many, contract, staging)
+            try:
+                self.assertLessEqual(flt2.allocated_bitset_bytes(), 2 * ont_mod._BITSET_PAGE_BYTES)
+                self.assertIsNotNone(flt2._ord_conn)
+                for o in ords:
+                    self.assertTrue(flt2.has_ordinal(1, o), o)
+                self.assertFalse(flt2.has_ordinal(1, 150_000))
+            finally:
+                flt2.close()
+
+    def test_r3_p2_2_cli_and_env_plumbing_rejects_symlinked_ancestor_cache(self):
+        import subprocess as sp
+        real_parent = self.root / "real_parent"
+        (real_parent / "sub").mkdir(parents=True)
+        link_parent = self.root / "link_parent"
+        link_parent.symlink_to(real_parent)
+        redirected_cache = link_parent / "sub" / "cache"
+        traversal_cache = str(link_parent) + "/../real_parent/cache"
+
+        # (a) DEGAP.py CLI --ont-quality-cache rejects symlinked ancestor!
+        g_fa = self.root / "p22_g.fa"
+        g_fa.write_text(">chr1\n" + "A" * 100 + "\n")
+        fq = self.root / "p22.fq.gz"
+        with gzip.open(fq, "wt") as fh:
+            fh.write("@r1\nACGT\n+\nIIII\n")
+        proc = sp.run(
+            [
+                sys.executable, str(BIN / "DEGAP.py"),
+                "--mode", "telseeker",
+                "-o", str(self.root / "degap_p22_out"),
+                "--genome", str(g_fa),
+                "--motif", "TTTAGGG",
+                "-e", "chr1.R",
+                "--ont", str(fq),
+                "--ont-quality-cache", str(redirected_cache),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("symlink", (proc.stderr + proc.stdout).lower())
+
+        # (b) TelSeekerPart2.prepare_base_object rejects DEGAP_ONT_QUALITY_CACHE through symlinked ancestor!
+        import TelSeekerPart2
+        with patch.dict(os.environ, {"DEGAP_ONT_QUALITY_CACHE": str(redirected_cache)}):
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                TelSeekerPart2.prepare_base_object(
+                    "chr1.R", self.root / "ts_work", self.root / "ts_out",
+                    g_fa, "TTTAGGG", [], [], {}, 1,
+                )
+
+        # (c) AutoGapfillerPart3.JobExecutor._worker_env rejects symlinked ancestor!
+        import AutoGapfillerPart3
+        ex = AutoGapfillerPart3.JobExecutor.__new__(AutoGapfillerPart3.JobExecutor)
+        ex.runtime_dir = None
+        ex.main_output_dir = self.root / "ag_out"
+        ex.job_config = {"degap_params": {"ont_quality_cache": str(redirected_cache)}}
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            ex._worker_env()
+
+        # (d) Direct ONTAssemblyReads rejects both ancestor symlink and symlink/.. traversal!
+        sel = self.root / "p22_sel.fa"
+        sel.write_text(">r1\nACGT\n")
+        for bad in (redirected_cache, traversal_cache):
+            with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    ont_mod.restore_fastq(sel, ont_mod.source_contract(fq), self.root / "o.fq", bad)
+
+    def test_r3_p2_3_late_kill_between_replace_and_receipt_unlinks_orphan_before_rebuild(self):
+        fq_gz = self.root / "kill.fq.gz"
+        with gzip.open(fq_gz, "wt") as fh:
+            fh.write("@r1\nACGTACGT\n+\nIIIIIIII\n")
+        sel = self.root / "kill_sel.fa"
+        sel.write_text(">r1\nACGTACGT\n")
+        cache = self.root / "kill_cache"
+        cache.mkdir(mode=0o700)
+        contract = ont_mod.source_contract(fq_gz)
+        source_stats = [ont_mod.file_stat_identity(s["path"]) for s in contract]
+        identity = ont_mod.fingerprint({"schema": 5, "mode": "qblocks", "sources": contract, "source_stats": source_stats})
+        orphan_bin = cache / f"{identity}.qblocks.bin"
+        orphan_db = cache / f"{identity}.qblocks.sqlite"
+        # Simulate kill right after os.replace(tmp_bin, bin_path) and BEFORE writing receipt!
+        orphan_bin.write_bytes(b"ORPHAN_BIN_DATA" * 100)
+        orphan_db.write_bytes(b"ORPHAN_DB_DATA" * 100)
+
+        seen_before_staging = {}
+        real_open_staging = ont_mod._open_staging_dir
+
+        def spy_open_staging(dir_fd, cache_dir, ident):
+            seen_before_staging["bin_exists"] = orphan_bin.exists()
+            seen_before_staging["db_exists"] = orphan_db.exists()
+            return real_open_staging(dir_fd, cache_dir, ident)
+
+        out_fq = self.root / "kill_out.fq"
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0), patch.object(ont_mod, "_open_staging_dir", side_effect=spy_open_staging):
+            ont_mod.restore_fastq(sel, contract, out_fq, cache)
+        self.assertEqual(seen_before_staging, {"bin_exists": False, "db_exists": False})
+        self.assertEqual(out_fq.read_text(), "@r1\nACGTACGT\n+\nIIIIIIII\n")
+        self.assertTrue((cache / f"{identity}.qblocks.json").is_file())
+
+    def test_r3_p2_4_full_index_sqlite_large_db_same_size_mtime_tamper_fails_closed(self):
+        # Build a <= 64 MiB source whose compressed full-index SQLite DB is >= 1 MiB (exceeds stat-v1 threshold).
+        import random
+        rng = random.Random(42)
+        alphabet = "ACGT"
+        quals = "!#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHI"
+        fq = self.root / "large_small_backend.fq"
+        with fq.open("w") as fh:
+            for i in range(600):
+                s = "".join(rng.choices(alphabet, k=2000))
+                q = "".join(rng.choices(quals, k=2000))
+                fh.write(f"@r{i}\n{s}\n+\n{q}\n")
+        # Extract r0 for selection
+        with fq.open("r") as fh:
+            h0 = fh.readline().strip()[1:]
+            s0 = fh.readline().strip()
+            fh.readline()
+            q0 = fh.readline().strip()
+        sel = self.root / "sel_r0.fa"
+        sel.write_text(f">{h0}\n{s0}\n")
+        cache = self.root / "cache_p24"
+        contract = ont_mod.source_contract(fq)
+        out1 = self.root / "out1.fq"
+        ont_mod.restore_fastq(sel, contract, out1, cache)
+        self.assertEqual(out1.read_text(), f"@{h0}\n{s0}\n+\n{q0}\n")
+
+        db_file = next(cache.glob("*.sqlite"))
+        json_file = next(cache.glob("*.json"))
+        self.assertGreaterEqual(db_file.stat().st_size, 1024 * 1024)
+        orig_st = db_file.stat()
+
+        # Tamper a byte in the >= 1 MiB SQLite DB at same size and restored mtime_ns!
+        data = bytearray(db_file.read_bytes())
+        data[-1] ^= 0xFF
+        tmp_tamper = self.root / "tampered.sqlite"
+        tmp_tamper.write_bytes(bytes(data))
+        tmp_tamper.chmod(0o600)
+        os.utime(tmp_tamper, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        os.replace(tmp_tamper, db_file)
+        self.assertEqual(db_file.stat().st_size, orig_st.st_size)
+        self.assertEqual(db_file.stat().st_mtime_ns, orig_st.st_mtime_ns)
+
+        # (a) Fails closed on db_stat + true db_sha256!
+        with self.assertRaisesRegex(ValueError, "ONT quality cache changed"):
+            ont_mod.restore_fastq(sel, contract, self.root / "out_bad.fq", cache)
+        with self.assertRaisesRegex(ValueError, "ONT quality cache changed"):
+            ont_mod._quality_index(contract, cache)
+
+        # (b) Even if db_stat in receipt is forged to match the tampered DB, true db_sha256 still fails closed!
+        rec = json.loads(json_file.read_text())
+        rec["db_stat"] = ont_mod.file_stat_identity(db_file)
+        json_file.write_text(json.dumps(rec))
+        with self.assertRaisesRegex(ValueError, "ONT quality cache changed"):
+            ont_mod.restore_fastq(sel, contract, self.root / "out_bad2.fq", cache)
+
+    def test_r3_p2_6_offset_lookup_pins_raw_fastq_fd_across_seeks_on_rotation(self):
+        fq = self.root / "rot.fq"
+        fq.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n")
+        orig_st = fq.stat()
+        sel = self.root / "rot_sel.fa"
+        sel.write_text(">r1\nACGTACGT\n")
+        cache = self.root / "rot_cache"
+        contract = ont_mod.source_contract(fq)
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
+            ont_mod.restore_fastq(sel, contract, self.root / "rot_warm.fq", cache)
+
+        # Rotate the raw FASTQ with same size, same header/bases, different qualities, preserved mtime
+        # right after SQLite index query completes and before raw FASTQ seek!
+        real_connect = ont_mod._connect_sqlite_ro_pinned
+        rotated = [False]
+
+        @__import__("contextlib").contextmanager
+        def rotating_connect(*args, **kwargs):
+            with real_connect(*args, **kwargs) as conn:
+                yield conn
+            if not rotated[0]:
+                rotated[0] = True
+                repl = self.root / "rot_repl.fq"
+                repl.write_text("@r1\nACGTACGT\n+\n!!!!!!!!\n")
+                os.utime(repl, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+                os.replace(repl, fq)
+
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0), patch.object(ont_mod, "_connect_sqlite_ro_pinned", side_effect=rotating_connect):
+            with self.assertRaisesRegex(ValueError, "Original ONT FASTQ changed"):
+                ont_mod.restore_fastq(sel, contract, self.root / "rot_fail.fq", cache)
+        self.assertTrue(rotated[0])
+
+    def test_r3_p2_7_interior_omitted_fai_still_packs_all_reads_in_qblocks_zero_misses(self):
+        fq_gz = self.root / "fai_test.fq.gz"
+        with gzip.open(fq_gz, "wt") as fh:
+            fh.write("@r1\nAAAA\n+\nIIII\n@r2\nCCCC\n+\nHHHH\n@r3\nGGGG\n+\nJJJJ\n")
+        wf = self.root / "fai_wf.fa"
+        wf.write_text(">r1\nAAAA\n>r2\nCCCC\n>r3\nGGGG\n")
+        # Construct a plausible .fai with REAL first row (r1) and REAL last row (r3) matching EOF geometry,
+        # while silently omitting the interior row (r2)!
+        fai = Path(str(wf) + ".fai")
+        fai.write_text("r1\t4\t4\t4\t5\nr3\t4\t22\t4\t5\n")
+        # Sanity check that r3 offset 22 + 5 == 27 == wf size!
+        self.assertEqual(wf.stat().st_size, 27)
+
+        sel = self.root / "sel_r2.fa"
+        sel.write_text(">r2\nCCCC\n")
+        out_fq = self.root / "out_r2.fq"
+        with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0), patch.object(
+            ont_mod, "_stream_missing_reads", side_effect=AssertionError("interior read must be packed in qblocks!")
+        ):
+            ont_mod.restore_fastq(sel, ont_mod.source_contract(fq_gz), out_fq, self.root / "c_fai", working_fasta=wf)
+        self.assertEqual(out_fq.read_text(), "@r2\nCCCC\n+\nHHHH\n")
+
+        # Also stress-test _iter_working_fasta_ids across tiny chunk boundaries (1, 2, 3, 7 bytes) + CRLF + adjacent headers.
+        edge_fa = self.root / "edge.fa"
+        edge_fa.write_bytes(b">a desc\r\nACGT\r\n>b\n>c\nTTTT\n>d_no_nl")
+        for sz in (1, 2, 3, 7, 4 * 1024 * 1024):
+            self.assertEqual(list(ont_mod._iter_working_fasta_ids(edge_fa, chunk_size=sz)), [b"a", b"b", b"c", b"d_no_nl"], f"chunk_size={sz}")
 
 
 if __name__ == "__main__":
