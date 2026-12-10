@@ -152,30 +152,44 @@ class ONTQualityTests(unittest.TestCase):
             stream.write("@raw3\nTTTTTTTTTTTTT\n+\nIIIIIIIIIIIII\n")
         contract = [dict(source_contract(gz)[0], id_prefix="cgat_test")]
         self.selected.write_text(">cgat_test_1_2\nGTCAAAAGTCAAA\n")
+        # Direct unit check of legacy _streaming_quality_lookup helper.
+        stream_cache = self.root / "stream_cache"
+        resolved = ont_mod._streaming_quality_lookup(["cgat_test_1_2"], contract, stream_cache)
+        self.assertEqual(resolved, {"cgat_test_1_2": ("GTCAAAAGTCAAA", "1234567890123")})
+        stream_db, = stream_cache.glob("*.sqlite")
+        conn = sqlite3.connect(stream_db)
+        try:
+            stored = [row[0] for row in conn.execute("SELECT id FROM reads").fetchall()]
+        finally:
+            conn.close()
+        self.assertEqual(stored, ["cgat_test_1_2"])
+        with patch.object(ont_mod, "_stream_missing_reads", side_effect=AssertionError("re-streamed cached read")):
+            self.assertEqual(
+                ont_mod._streaming_quality_lookup(["cgat_test_1_2"], contract, stream_cache),
+                {"cgat_test_1_2": ("GTCAAAAGTCAAA", "1234567890123")},
+            )
+        stream_db.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "cache changed"):
+            ont_mod._streaming_quality_lookup(["cgat_test_1_2"], contract, stream_cache)
+
+        # Large (> FULL_INDEX_MAX_BYTES) restore_fastq uses O(1) qblocks sidecar for .fq.gz.
         with patch.object(ont_mod, "FULL_INDEX_MAX_BYTES", 0):
             restore_fastq(self.selected, contract, self.output, self.cache)
             rec = SeqIO.read(self.output, "fastq")
             self.assertEqual(rec.id, "cgat_test_1_2")
             self.assertEqual(rec.letter_annotations["phred_quality"], self.scores("1234567890123"))
-            # Only the single selected read should be stored in SQLite, never unselected reads.
-            database, = self.cache.glob("*.sqlite")
-            conn = sqlite3.connect(database)
-            try:
-                stored = [row[0] for row in conn.execute("SELECT id FROM reads").fetchall()]
-            finally:
-                conn.close()
-            self.assertEqual(stored, ["cgat_test_1_2"])
-            # Second lookup of the same read (reverse complement) must hit cache without re-streaming.
+            database, = self.cache.glob("*.qblocks.sqlite")
+            # Second lookup (reverse complement) hits qblocks sidecar without re-opening raw FASTQ.
             self.selected.write_text(">cgat_test_1_2\n" + str(Seq("GTCAAAAGTCAAA").reverse_complement()) + "\n")
-            with patch.object(ont_mod, "_stream_missing_reads", side_effect=AssertionError("re-streamed cached read")):
+            with patch.object(ont_mod, "_open_fastq_binary", side_effect=AssertionError("re-streamed cached read")):
                 restore_fastq(self.selected, contract, self.output, self.cache)
             rec_rc = SeqIO.read(self.output, "fastq")
             self.assertEqual(rec_rc.letter_annotations["phred_quality"], self.scores("1234567890123"[::-1]))
-            # Tampered streaming cache must be rejected.
+            # Tampered qblocks sidecar DB must be rejected.
             database.write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "cache changed"):
                 restore_fastq(self.selected, contract, self.output, self.cache)
-            # FASTA input must be rejected immediately in streaming mode.
+            # FASTA input must be rejected immediately in indexed mode.
             fasta_bad = self.root / "bad.fa.gz"
             with gzip.open(fasta_bad, "wt") as stream:
                 stream.write(">raw1\n" + self.sequence + "\n")
