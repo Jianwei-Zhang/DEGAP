@@ -1,4 +1,4 @@
-![DEGAP](./DEGAP.png)
+![DEGAP](./DEGAP.svg)
 
 # DEGAP 2.0 — 基因组组装路径动态延伸
 
