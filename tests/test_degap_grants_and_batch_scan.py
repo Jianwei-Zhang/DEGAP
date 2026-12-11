@@ -1077,6 +1077,33 @@ class InterruptionTests(unittest.TestCase):
             self.assertFalse(tools._rough_wave(tools._manifest([part]),[req],scratch=2))
             self.assertFalse(tools._rough_wave(tools._manifest([part]),[{}]*(tools.MAX_MEMBERS+1)))
 
+    def test_oversized_manifest_skips_pure_python_rough_wave(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / 'runtime'
+            runtime.mkdir()
+            part = root / 'chunk.fa'
+            part.write_text('>r1\n' + 'ACGT' * 64 + '\n')
+            pat = root / 'kmers.txt'
+            pat.write_bytes(b'ACGTACGT\n')
+            priv1 = root / 'p1'; priv1.mkdir()
+            priv2 = root / 'p2'; priv2.mkdir()
+            manifest = tools._manifest([part])
+            req = dict(patterns=str(pat), private=str(priv1))
+            with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(runtime), DEGAP_BATCH_SCAN_MAX_BYTES='64'), \
+                    patch.object(tools, '_rough_wave', wraps=tools._rough_wave) as wave:
+                self.assertFalse(tools._rough_wave(manifest, [req]))
+                with ThreadPoolExecutor(2) as pool:
+                    res = list(pool.map(
+                        lambda d: tools.batched_rough_inputs('hifi', [part], pat, d, window=.2),
+                        (priv1, priv2),
+                    ))
+                self.assertEqual(res, [False, False])
+                # Only the direct _rough_wave assertion above ran; batched_rough_inputs bailed out before queueing.
+                self.assertEqual(wave.call_count, 1)
+            with patch.dict(os.environ, DEGAP_SCAN_RUNTIME=str(runtime), DEGAP_BATCH_SCAN_MAX_BYTES='0'):
+                self.assertFalse(tools.batched_rough_inputs('hifi', [part], pat, priv1, window=.1))
+
     def test_abrupt_gap_worker_shell_is_drained(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);d=root/'03.gap_filling'/'job';d.mkdir(parents=True)
