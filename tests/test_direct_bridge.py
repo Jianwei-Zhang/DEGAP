@@ -799,5 +799,120 @@ class LocusProofTests(unittest.TestCase):
             self.assertEqual(census.call_count,2)
 
 
+class PolishParalogGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_cigar_identity_and_external_paralog_filter(self):
+        from DirectBridge import (
+            _paf_cigar_identity,
+            _polish_read_passes_identity,
+            _polished_passes_guard,
+        )
+
+        # 88% paralogous HiFi read must be rejected when external
+        paralog_paf = [
+            "m0", "3000", "0", "3000", "+", "bridge", "3000", "0", "3000",
+            "2640", "3000", "60", "cg:Z:2640=360X",
+        ]
+        self.assertAlmostEqual(_paf_cigar_identity(paralog_paf), 0.88, places=4)
+        self.assertFalse(_polish_read_passes_identity(paralog_paf, "hifi", "hifi", is_external=True))
+        self.assertFalse(_polish_read_passes_identity(paralog_paf, "ont", "hifi", is_external=True))
+
+        # 99.5% true HiFi read passes external filter
+        true_hifi_paf = [
+            "m1", "3000", "0", "3000", "+", "bridge", "3000", "0", "3000",
+            "2985", "3000", "60", "cg:Z:2985=15X",
+        ]
+        self.assertTrue(_polish_read_passes_identity(true_hifi_paf, "hifi", "hifi", is_external=True))
+        self.assertTrue(_polish_read_passes_identity(true_hifi_paf, "hifi", "hifi", is_external=False))
+
+        # Guard rejects >10% length contraction on HiFi seed (e.g. Chr07 3062 -> 2502 bp)
+        seed = ("ACGT" * 250)  # 1000 bp
+        self.assertTrue(_polished_passes_guard(seed, seed, "hifi"))
+        self.assertFalse(_polished_passes_guard(seed[:820], seed, "hifi"))
+        self.assertTrue(_polished_passes_guard(seed[:880], seed, "ont"))
+
+    def test_three_spanning_hifi_reads_exclude_external_paralogs(self):
+        """With >=3 flank-anchored HiFi spanning reads, external local reads are never mixed in."""
+        from DirectBridge import polish
+
+        import random
+        base = "".join(random.Random(42).choices("ACGT", k=1200))
+        true_consensus = base[:600] + "ACG" + base[600:]
+        seed = dict(seq=base, id="span1", length=len(base), platform="hifi")
+        group = [
+            seed,
+            dict(seed, id="span2", seq=true_consensus),
+            dict(seed, id="span3", seq=true_consensus),
+        ]
+        # 20 external paralogous reads with ~12% divergence
+        flip = str.maketrans("ACGT", "TGCA")
+        paralog = "".join(
+            ch.translate(flip) if idx % 8 == 0 else ch for idx, ch in enumerate(base)
+        )
+        local = {("hifi", f"paralog_{i}"): paralog for i in range(20)}
+
+        seen_query_counts = []
+        seen_presets = []
+
+        def fake_wave(tasks, threads, parallel=False):
+            for name, ref_p, q_p, out_p, preset, extra in tasks:
+                seen_presets.append(preset)
+                q_seqs = list(fasta(q_p))
+                if name == "directbridge.polish.screen":
+                    seen_query_counts.append(len(q_seqs))
+                lines = []
+                for qn, qs in q_seqs:
+                    lines.append(
+                        f"{qn}\t{len(qs)}\t0\t{len(qs)}\t+\tbridge\t{len(base)}\t0\t{len(base)}\t"
+                        f"{len(base)}\t{len(qs)}\t60\tcg:Z:600=3I600=\n"
+                    )
+                out_p.write_text("".join(lines))
+
+        with patch("DirectBridge._run_minimap2_wave", side_effect=fake_wave), \
+             patch("shutil.which", return_value=None):
+            text, method = polish(seed, group, local, 1, self.root)
+
+        self.assertEqual(seen_query_counts, [2])  # ONLY the 2 other spanning HiFi reads!
+        self.assertEqual(seen_presets, ["map-hifi", "map-hifi"])
+        self.assertEqual((text, method), (true_consensus, "anchored_poa"))
+
+    def test_single_hifi_seed_rejects_divergent_external_paralogs(self):
+        """With 1 spanning HiFi seed, divergent ~88% external reads are filtered out instead of corrupting seed."""
+        from DirectBridge import polish
+
+        import random
+        base = "".join(random.Random(99).choices("ACGT", k=1000))
+        seed = dict(seq=base, id="span1", length=len(base), platform="hifi")
+        flip = str.maketrans("ACGT", "TGCA")
+        paralog = "".join(
+            ch.translate(flip) if idx % 8 == 0 else ch for idx, ch in enumerate(base)
+        )
+        local = {("hifi", f"paralog_{i}"): paralog for i in range(10)}
+
+        def fake_wave(tasks, threads, parallel=False):
+            for name, ref_p, q_p, out_p, preset, extra in tasks:
+                q_seqs = list(fasta(q_p))
+                lines = []
+                for qn, qs in q_seqs:
+                    # 880=120X -> 88% identity (must fail 98% external HiFi cutoff)
+                    lines.append(
+                        f"{qn}\t{len(qs)}\t0\t{len(qs)}\t+\tbridge\t{len(base)}\t0\t{len(base)}\t"
+                        f"880\t1000\t60\tcg:Z:880=120X\n"
+                    )
+                out_p.write_text("".join(lines))
+
+        with patch("DirectBridge._run_minimap2_wave", side_effect=fake_wave), \
+             patch("shutil.which", return_value=None):
+            text, method = polish(seed, [seed], local, 1, self.root)
+
+        self.assertEqual((text, method), (base, "no_unique_polishing_alignments"))
+
+
 if __name__ == "__main__":
     unittest.main()
