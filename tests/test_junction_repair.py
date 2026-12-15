@@ -762,6 +762,17 @@ class SeamOverlapOptimizationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Completed junction alignment changed"):
                     verifier._align(iso_dir, "same-name", ref, hifi, "map-hifi", include_cs=False)
 
+    def test_overlap_cut_outside_right_flank_alignment_rejects_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verifier, cand, lv, rv, hifi, ont = self._make_overlap_fixture(root)
+            calls, fake_run = self._fake_minimap2(hifi, ont, "", "")
+            with patch("JunctionRepair.subprocess.run", side_effect=fake_run), \
+                 patch("JunctionRepair.target_boundary", side_effect=ValueError("Overlap cut is outside the original flank alignment")):
+                hit, reason = verifier(cand, lv, rv, root)
+            self.assertIsNone(hit)
+            self.assertEqual(reason, "unresolved_original_overlap_cut")
+
 
 if __name__ == "__main__":
     unittest.main()

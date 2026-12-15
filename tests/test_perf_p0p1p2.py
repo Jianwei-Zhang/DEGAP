@@ -1104,6 +1104,15 @@ class Round3ReviewFixTests(unittest.TestCase):
         info = validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
         self.assertEqual(info["parts"], str(parts_dir.resolve()))
 
+        # Cross-node distributed filesystem st_dev drift (identical content SHA-256) MUST succeed via full SHA-256 fallback!
+        drifted_v2 = dict(valid_v2)
+        drifted_v2["pool_stat"] = dict(valid_v2["pool_stat"], dev=valid_v2["pool_stat"]["dev"] + 7)
+        drifted_v2["outputs"] = {chunk.name: "0" * 64}
+        parts_json.write_text(json.dumps(drifted_v2))
+        info_drift = validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
+        self.assertEqual(info_drift["parts"], str(parts_dir.resolve()))
+        parts_json.write_text(json.dumps(valid_v2))
+
         # (a) Same-size, same-mtime changed-bases effective FASTA MUST fail closed!
         fa_repl = conv_dir / "repl.fa"
         fa_repl.write_text(f">cgat_{key[:16]}_1_1\n{seq_b}\n")

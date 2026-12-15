@@ -637,7 +637,10 @@ class BoundaryVerifier:
                                "start": 0, "end": len(text)})
         requires_seam = bool((candidate.evidence or {}).get("requires_seam_read_support"))
         if left_cut > right_cut:
-            trim = target_boundary(anchors["R"], left_cut)
+            try:
+                trim = target_boundary(anchors["R"], left_cut)
+            except ValueError:
+                return None, "unresolved_original_overlap_cut"
             if not 0 < trim <= len(original["R"]):
                 return None, "unresolved_original_overlap_cut"
             if (candidate.evidence or {}).get("tandem_cuts"):
