@@ -462,7 +462,7 @@ class BoundaryVerifier:
         screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(reference), str(queries)]
         exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
         from FamilyTools import stat_fingerprint
-        current_source = stat_fingerprint(queries)
+        current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
         identity = fingerprint(["window-v1", screen_cmd, exact_flags, digest(reference), current_source,
@@ -520,7 +520,7 @@ class BoundaryVerifier:
             command.append("--cs=long")
         command.extend(["--secondary=no", "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)])
         from FamilyTools import stat_fingerprint
-        current_source = stat_fingerprint(queries)
+        current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
         identity = fingerprint([command, digest(reference), current_source, self.tool_hash])

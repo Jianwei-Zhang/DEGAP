@@ -770,8 +770,13 @@ class SeamOverlapOptimizationTests(unittest.TestCase):
             with patch("JunctionRepair.subprocess.run", side_effect=fake_run), \
                  patch("JunctionRepair.target_boundary", side_effect=ValueError("Overlap cut is outside the original flank alignment")):
                 hit, reason = verifier(cand, lv, rv, root)
-            self.assertIsNone(hit)
-            self.assertEqual(reason, "unresolved_original_overlap_cut")
+                self.assertIsNone(hit)
+                self.assertEqual(reason, "unresolved_original_overlap_cut")
+                # Re-evaluating the same rejected candidate (rewriting originals.fa with fresh mtime) must reuse boundaries.paf cleanly!
+                hit2, reason2 = verifier(cand, lv, rv, root)
+            self.assertIsNone(hit2)
+            self.assertEqual(reason2, "unresolved_original_overlap_cut")
+            self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":
