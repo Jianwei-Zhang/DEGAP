@@ -433,7 +433,7 @@ class BoundaryVerifier:
                 self.sources.append((platform, str(Path(path).resolve()), cache[path]))
 
     WINDOW_SCREEN_THRESHOLD_BYTES = 4 * 1024 * 1024
-    WINDOW_SCREEN_PAD_BP = 50000
+    WINDOW_SCREEN_PAD_BP = 2000
 
     def _verify_tandem_seam(self, root, draft, cut, probes):
         path = root / "tandem-seam.fa"
@@ -459,14 +459,36 @@ class BoundaryVerifier:
         threads = str(getattr(self.base, "thread", 1))
         screen_lo = max(0, int(window[0]) - self.WINDOW_SCREEN_PAD_BP)
         screen_hi = int(window[1]) + self.WINDOW_SCREEN_PAD_BP
-        screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(reference), str(queries)]
+        # Slice single-record references to [screen_lo, screen_hi] during coarse read
+        # screening so distant repeats (e.g. mammalian LINE/SINE elements 40 kb away)
+        # cannot generate millions of irrelevant alignments; exact alignment still runs
+        # on the full unmodified reference for identical coordinates and MAPQ.
+        ref_records = []
+        with Path(reference).open("r", encoding="utf-8") as fh:
+            hdr, buf = None, []
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if hdr is not None:
+                        ref_records.append((hdr, "".join(buf)))
+                    hdr, buf = line[1:].split()[0], []
+                else:
+                    buf.append(line)
+            if hdr is not None:
+                ref_records.append((hdr, "".join(buf)))
+        use_slice = len(ref_records) == 1 and (min(screen_hi, len(ref_records[0][1])) - screen_lo) < len(ref_records[0][1])
+        screen_ref = root/(name+".screen_ref.fa.pending")
+        screen_target = screen_ref if use_slice else Path(reference)
+        screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(screen_target), str(queries)]
         exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
-        identity = fingerprint(["window-v1", screen_cmd, exact_flags, digest(reference), current_source,
-                                self.tool_hash, [screen_lo, screen_hi]])
+        identity = fingerprint(["window-v2", [self.tool, "-x", preset, "--secondary=no", "-t", threads], exact_flags,
+                                digest(reference), current_source, self.tool_hash, [screen_lo, screen_hi], use_slice])
         if receipt.exists():
             saved = read_json(receipt)
             if saved != {"identity": identity, "sha256": digest(path)}:
@@ -474,25 +496,31 @@ class BoundaryVerifier:
             return path
         screen_err = root/(name+".screen.stderr.log")
         keep_ids = set()
-        with screen_err.open("wb") as errors, subprocess.Popen(
-            screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True
-        ) as proc:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                if not line.strip():
-                    continue
-                row = line.split("\t", 9)
-                if len(row) < 9:
-                    raise ValueError("Malformed junction screen PAF")
-                ts, te = int(row[7]), int(row[8])
-                if te >= screen_lo and ts <= screen_hi:
-                    keep_ids.add(row[0])
-            rc = proc.wait()
-        if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
-            raise RuntimeError("minimap2 reported a junction alignment error")
         pending = path.with_suffix(".paf.pending")
         candidates = root/(name+".candidates.fa.pending")
         try:
+            if use_slice:
+                slice_seq = ref_records[0][1][screen_lo:min(screen_hi, len(ref_records[0][1]))]
+                screen_ref.write_text(f">{ref_records[0][0]}\n{slice_seq}\n")
+            with screen_err.open("wb") as errors, subprocess.Popen(
+                screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True
+            ) as proc:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if not line.strip():
+                        continue
+                    row = line.split("\t", 9)
+                    if len(row) < 9:
+                        raise ValueError("Malformed junction screen PAF")
+                    if use_slice:
+                        keep_ids.add(row[0])
+                    else:
+                        ts, te = int(row[7]), int(row[8])
+                        if te >= screen_lo and ts <= screen_hi:
+                            keep_ids.add(row[0])
+                rc = proc.wait()
+            if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
+                raise RuntimeError("minimap2 reported a junction alignment error")
             if not keep_ids:
                 pending.write_text("")
             else:
@@ -510,6 +538,8 @@ class BoundaryVerifier:
         finally:
             if candidates.exists():
                 candidates.unlink()
+            if screen_ref.exists():
+                screen_ref.unlink()
 
     def _align(self, root, name, reference, queries, preset, source_hash=None, *, include_cs=True):
         if not self.tool:

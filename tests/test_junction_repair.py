@@ -778,6 +778,49 @@ class SeamOverlapOptimizationTests(unittest.TestCase):
             self.assertEqual(reason2, "unresolved_original_overlap_cut")
             self.assertEqual(len(calls), 1)
 
+    def test_align_window_slices_screen_ref_and_preserves_full_exact_ref(self):
+        import io
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            verifier, _, _, _, _, _ = self._make_overlap_fixture(root)
+            ref = root / "protected.fa"
+            full_seq = "A" * 50000 + "C" * 10000 + "G" * 50000
+            ref.write_text(">protected\n" + full_seq + "\n")
+            reads = root / "reads.fa"
+            reads.write_text(">r_win\n" + "C" * 2000 + "\n>r_far\n" + "G" * 2000 + "\n")
+            seen = {"screen_len": None, "exact_ref": None}
+
+            class FakePopen:
+                def __init__(self, cmd, stdout=None, stderr=None, text=True):
+                    target = Path(cmd[-2])
+                    lines = [l.strip() for l in target.read_text().splitlines() if l.strip() and not l.startswith(">")]
+                    seen["screen_len"] = len("".join(lines))
+                    self.stdout = io.StringIO("r_win\t2000\t0\t2000\t+\tprotected\t14000\t2000\t4000\t2000\t2000\t60\n")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def wait(self):
+                    return 0
+
+            valid_cs = self._paf_row("r_win", 2000, 0, 2000, len(full_seq), 50000, 52000, 2000, 2000, mapq=60, tp="P", cs=":2000")
+            def fake_run(cmd, stdout=None, stderr=None, check=False):
+                seen["exact_ref"] = Path(cmd[-2])
+                stdout.write(valid_cs.encode())
+                return subprocess.CompletedProcess(cmd, 0)
+
+            out_dir = root / "win_test"
+            out_dir.mkdir()
+            with patch.object(BoundaryVerifier, "WINDOW_SCREEN_THRESHOLD_BYTES", 0), \
+                 patch("JunctionRepair.subprocess.Popen", side_effect=FakePopen), \
+                 patch("JunctionRepair.subprocess.run", side_effect=fake_run):
+                paf = verifier._align_window(out_dir, "support-hifi", ref, reads, "map-hifi", (50000, 60000))
+            self.assertEqual(seen["screen_len"], 10000 + 2 * BoundaryVerifier.WINDOW_SCREEN_PAD_BP)
+            self.assertEqual(seen["exact_ref"], ref)
+            self.assertFalse((out_dir / "support-hifi.screen_ref.fa.pending").exists())
+            self.assertTrue(paf.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
