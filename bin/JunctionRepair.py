@@ -6,6 +6,7 @@ proposed end edit separately from newly recovered gap sequence.
 """
 from dataclasses import replace
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -493,14 +494,32 @@ class BoundaryVerifier:
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
-        identity = fingerprint(["window-v3", [self.tool, "-x", preset, "--secondary=no", "-t", threads], exact_flags,
-                                digest(reference), current_source, self.tool_hash, [screen_lo, screen_hi],
-                                use_slice, min_screen_span])
+        identity = fingerprint(["window-v4", preset, digest(reference), current_source, self.tool_hash,
+                                [screen_lo, screen_hi], use_slice, min_screen_span])
         if receipt.exists():
             saved = read_json(receipt)
             if saved != {"identity": identity, "sha256": digest(path)}:
                 raise ValueError("Completed junction alignment changed")
             return path
+        # Content-addressed locus cache shared across all (L_i, R_j) pairs for the same gap:
+        # multiple version pairs often produce an identical protected.fa and support_window,
+        # avoiding O(R^2) redundant scans of the full read library.
+        cache_dir = self.directory / "_window_cache"
+        shared_paf = cache_dir / (identity + ".paf")
+        shared_receipt = cache_dir / (identity + ".json")
+        if shared_receipt.exists() and shared_paf.exists():
+            saved_shared = read_json(shared_receipt)
+            if saved_shared == {"identity": identity, "sha256": digest(shared_paf)}:
+                tmp_link = path.with_suffix(".paf.pending")
+                try:
+                    if tmp_link.exists():
+                        tmp_link.unlink()
+                    os.link(shared_paf, tmp_link)
+                except OSError:
+                    shutil.copy2(shared_paf, tmp_link)
+                tmp_link.replace(path)
+                atomic_json(receipt, saved_shared)
+                return path
         screen_err = root/(name+".screen.stderr.log")
         keep_ids = set()
         pending = path.with_suffix(".paf.pending")
@@ -539,7 +558,17 @@ class BoundaryVerifier:
             for _ in paf_records(pending):
                 pass
             pending.replace(path)
-            atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
+            paf_sha = digest(path)
+            receipt_data = {"identity": identity, "sha256": paf_sha}
+            atomic_json(receipt, receipt_data)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            shared_tmp = cache_dir / (identity + f".paf.{os.getpid()}.pending")
+            try:
+                os.link(path, shared_tmp)
+            except OSError:
+                shutil.copy2(path, shared_tmp)
+            shared_tmp.replace(shared_paf)
+            atomic_json(shared_receipt, receipt_data)
             return path
         finally:
             if candidates.exists():

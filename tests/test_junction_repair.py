@@ -816,13 +816,19 @@ class SeamOverlapOptimizationTests(unittest.TestCase):
 
             out_dir = root / "win_test"
             out_dir.mkdir()
+            out_dir2 = root / "win_test_pair2"
+            out_dir2.mkdir()
             with patch.object(BoundaryVerifier, "WINDOW_SCREEN_THRESHOLD_BYTES", 0), \
-                 patch("JunctionRepair.subprocess.Popen", side_effect=FakePopen), \
-                 patch("JunctionRepair.subprocess.run", side_effect=fake_run):
+                 patch("JunctionRepair.subprocess.Popen", side_effect=FakePopen) as m_popen, \
+                 patch("JunctionRepair.subprocess.run", side_effect=fake_run) as m_run:
                 paf = verifier._align_window(out_dir, "support-hifi", ref, reads, "map-hifi", (50000, 60000))
+                paf2 = verifier._align_window(out_dir2, "support-hifi", ref, reads, "map-hifi", (50000, 60000))
             self.assertEqual(seen["screen_len"], 10000 + 2 * BoundaryVerifier.WINDOW_SCREEN_PAD_BP)
             self.assertEqual(seen["exact_ref"], ref)
             self.assertEqual(seen["cand_ids"], ["r_win"])
+            self.assertEqual(m_popen.call_count, 1)
+            self.assertEqual(m_run.call_count, 1)
+            self.assertEqual(paf.read_bytes(), paf2.read_bytes())
             self.assertFalse((out_dir / "support-hifi.screen_ref.fa.pending").exists())
             self.assertTrue(paf.exists())
 
