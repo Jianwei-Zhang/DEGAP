@@ -481,14 +481,21 @@ class BoundaryVerifier:
         use_slice = len(ref_records) == 1 and (min(screen_hi, len(ref_records[0][1])) - screen_lo) < len(ref_records[0][1])
         screen_ref = root/(name+".screen_ref.fa.pending")
         screen_target = screen_ref if use_slice else Path(reference)
+        # Every downstream consumer (read_support >= anchor+read_margin=700 bp,
+        # exact_seam_witnesses >= 1000 bp) requires a multi-hundred-bp alignment span.
+        # Filtering out short repeat hits (e.g. 592 bp mammalian SINEs) during coarse
+        # screening prevents extracting tens of GB of unrelated reads while remaining
+        # strictly lossless for every read that can pass downstream span checks.
+        min_screen_span = max(0, min(self.policy["anchor"] + self.policy["read_margin"], 700) - 50)
         screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(screen_target), str(queries)]
         exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries) if source_hash else digest(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
-        identity = fingerprint(["window-v2", [self.tool, "-x", preset, "--secondary=no", "-t", threads], exact_flags,
-                                digest(reference), current_source, self.tool_hash, [screen_lo, screen_hi], use_slice])
+        identity = fingerprint(["window-v3", [self.tool, "-x", preset, "--secondary=no", "-t", threads], exact_flags,
+                                digest(reference), current_source, self.tool_hash, [screen_lo, screen_hi],
+                                use_slice, min_screen_span])
         if receipt.exists():
             saved = read_json(receipt)
             if saved != {"identity": identity, "sha256": digest(path)}:
@@ -512,12 +519,11 @@ class BoundaryVerifier:
                     row = line.split("\t", 9)
                     if len(row) < 9:
                         raise ValueError("Malformed junction screen PAF")
-                    if use_slice:
+                    ts, te = int(row[7]), int(row[8])
+                    if (te - ts) < min_screen_span:
+                        continue
+                    if use_slice or (te >= screen_lo and ts <= screen_hi):
                         keep_ids.add(row[0])
-                    else:
-                        ts, te = int(row[7]), int(row[8])
-                        if te >= screen_lo and ts <= screen_hi:
-                            keep_ids.add(row[0])
                 rc = proc.wait()
             if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
                 raise RuntimeError("minimap2 reported a junction alignment error")
