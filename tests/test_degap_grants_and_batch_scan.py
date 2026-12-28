@@ -570,6 +570,7 @@ pathlib.Path(str(out)+'.p_ctg.gfa').write_text('S\\tfixture\\tACGT\\n')
 
     def test_gap_and_endpoint_launch_boundaries(self):
         executor = JobExecutor.__new__(JobExecutor)
+        executor.main_output_dir = self.root
         executor.runtime_dir, executor.total_cpu, executor.workers = str(self.root), 16, 4
         with patch.dict(os.environ, executor._worker_env()):
             for remaining, expected in [(6,4),(4,4),(3,5),(2,8),(1,16)]:
