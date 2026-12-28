@@ -866,3 +866,72 @@ class SubtractionTests(unittest.TestCase):
         self.assertEqual(r_fast["output_fasta"]["sha256"], r_strict["output_fasta"]["sha256"])
         self.assertEqual(r_fast["parent_fasta"]["sha256"], r_strict["parent_fasta"]["sha256"])
         self.assertEqual(r_fast["baseline_fasta"]["sha256"], r_strict["baseline_fasta"]["sha256"])
+
+    def test_verified_parent_digest_identity_strict_and_resume(self):
+        import FamilyTools as tools
+
+        with self.parent.open('rb') as stream:
+            binding = sub.parent_digest_identity(self.parent, os.fstat(stream.fileno()))
+        digest = tools.content_hash(self.parent)
+        token = tools.stat_fingerprint(self.parent)
+        with self.mapper(), patch.dict(os.environ, CGAT_STRICT_VERIFY='0', DEGAP_STRICT_HASH='0'):
+            cases = [(binding, digest, False, False), (None, digest, False, True),
+                     (binding, token, False, True), (binding, digest, True, True),
+                     (dict(binding, ino=-1), '0' * 64, False, True)]
+            for idx, (stamp, sha, strict, reread) in enumerate(cases):
+                dest = self.root / f'digest{idx}'
+                with self.subTest(idx=idx), patch.object(sub, 'content_hash', wraps=tools.content_hash) as hashed:
+                    for _ in range(2):
+                        hashed.reset_mock()
+                        sub.run(self.parent, self.baseline, 'hifi', dest, mode='auto', strict=strict,
+                                parent_sha256=sha, parent_identity=stamp)
+                        self.assertEqual(any(Path(c.args[0]) == self.parent for c in hashed.call_args_list), reread)
+                    receipt = json.loads((dest / 'read-subtraction.json').read_text())
+                    self.assertEqual(receipt['parent_fasta']['sha256'], digest)
+            st = self.parent.stat()
+            self.parent.write_bytes(self.parent.read_bytes().replace(b'AAA', b'TTT'))
+            os.utime(self.parent, ns=(st.st_atime_ns, st.st_mtime_ns))
+            with patch.object(sub, '_FAST_VERIFY_FULL_HASH_MAX_BYTES', 1), self.assertRaisesRegex(ValueError, 'parent_fasta'):
+                sub.run(self.parent, self.baseline, 'hifi', self.root / 'digest0', mode='auto', strict=False,
+                        parent_sha256=digest, parent_identity=binding)
+
+    def test_coalesced_ranges_verify_every_header_and_never_cross_skipped_bytes(self):
+        self.parent.write_bytes(b'>a notes\r\nAC\r\nGT\r\n>b\nTC\n>skip\nAAA\n>c\nGG\n>d\nT')
+        with FaiReadStore(self.parent, directory=self.root) as store:
+            rows = store._rows
+            acc = sub.PAFAccumulator(dict(store.iter_record_lengths()), self.ctx, {})
+            def verdict(idx):
+                return idx == 2, 'interior' if idx == 2 else 'unmapped'
+            acc.paf_verdict_idx = verdict
+            with patch.object(os, 'pread', wraps=os.pread) as pread:
+                records = list(sub._parent_records(rows, store._file.fileno(), acc, None, True, False, None))
+                spans = [(c.args[2], c.args[1]) for c in pread.call_args_list]
+            self.assertEqual(spans, [(0, rows['b'][2]), (rows['c'][0], rows['d'][2] - rows['c'][0])])
+            self.assertEqual([r[-1] for r in records], [b'ACGT\n', b'TC\n', None, b'GG\n', b'T\n'])
+            corrupt = {'a': rows['a'], 'wrong': rows['b']}
+            with self.assertRaisesRegex(ValueError, 'header mismatch: wrong'):
+                list(sub._parent_records(corrupt, store._file.fileno(), None, 'failure', True, False, None))
+
+    def test_interleaved_paf_full_payload_and_tag_projection(self):
+        self.parent.write_text(''.join(f'>{k} x\n' + 'C' * 10000 + '\n' for k in ('a', 'b', 'bad', 'unseen')))
+        primary = self.row('a', 350000)
+        secondary = self.row('a', 100, tp='S').replace('s1:i:1000', 's1:i:850')
+        other = self.row('b', 400000)
+        bad = self.row('bad', 450000).rstrip() + '\tcm:i:-1\n'
+        results = []
+        for i, text in enumerate((primary + secondary + other + bad, secondary + bad + other + primary)):
+            self.paf.write_text(text)
+            dest = self.root / f'ordered{i}'
+            with self.mapper(), patch.object(sub, '_PARENT_BATCH_BYTES', 1 if i == 0 else 4 << 20):
+                sub.run(self.parent, self.baseline, 'hifi', dest, mode='auto')
+            receipt = json.loads((dest / 'read-subtraction.json').read_text())
+            results.append(([receipt[k] for k in ('counts', 'dv_summary', 'depth_summary', 'thresholds')],
+                            [(dest / name).read_bytes() for name in ('filtered_hifi.fa', 'filtered_hifi.fa.fai',
+                                                                     'subtracted_ids.txt.gz', 'terminal_safe_ids.txt.gz')]))
+        self.assertEqual(*results)
+        self.assertEqual(receipt['counts']['retention_reasons'], {'chain_competition': 1, 'invalid_tags': 1, 'unmapped': 1})
+        self.assertEqual(gzip.decompress(results[0][1][2]), b'b\n')
+        self.assertEqual(gzip.decompress(results[0][1][3]), b'a\nbad\nunseen\n')
+        self.paf.write_text(primary.rstrip() + '\tcm:i:1\tcm:i:2\n')
+        with self.assertRaisesRegex(ValueError, 'Duplicate PAF tag: cm'):
+            sub.context(self.baseline, self.paf)
