@@ -158,6 +158,51 @@ class FamilyResultTests(unittest.TestCase):
         for link in re.findall(r'href="([^"]+)"', copied.read_text()):
             self.assertTrue((copied.parent / link).exists(), link)
 
+    def test_direct_bridge_publication_renders_visual_svg_report_and_rebases_links(self):
+        candidate = {"seq": "TTTT", "length": 4}
+        evidence = {
+            "bridge_method": "external_contig_bridge",
+            "support_reads": 0,
+            "confidence_tier": "assembly_dual_anchor",
+            "selection_reason": "best dual anchor",
+            "source": {
+                "id": "ext_ctg_1",
+                "platform": "external",
+                "strand": "+",
+                "start": 8,
+                "end": 12,
+                "length": 4,
+                "anchors": [
+                    {"bp": 8, "identity": 1.0, "mapq": 60, "strand": "+", "clip": 0, "clip_mode": "exact",
+                     "cut": 8, "query": [0, 8], "target": [0, 8], "cigar": "8="},
+                    {"bp": 8, "identity": 1.0, "mapq": 60, "strand": "+", "clip": 0, "clip_mode": "exact",
+                     "cut": 12, "query": [12, 20], "target": [0, 8], "cigar": "8="},
+                ],
+            },
+            "alternative_candidates": [],
+        }
+        result = publish_search(self.search(False), bridge=(candidate, evidence))
+        self.assertEqual(load_result(self.job), result)
+        html = (self.job / "family-report.html").read_text()
+        self.assertIn("Closed · chr1.gap1.bidirectional.final.fa", html)
+        self.assertIn("<svg", html)
+        self.assertIn("ext_ctg_1", html)
+        self.assertIn("Raw Bridge Evidence JSON / 原始跨桥证据 JSON", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn('class="overlap-bridge"', html)
+        visualizer = GapFillingVisualizer.__new__(GapFillingVisualizer)
+        visualizer.main_output_dir = self.root
+        visualizer.output_dir = self.root / "reports_bridge"
+        visualizer.output_dir.mkdir()
+        visualizer.gap_filling_results = {"gaps": [{"chromosome": "chr1", "gap_id": "gap1", "filled": True,
+                                                   "fill_direction": "bidirectional", "report_direction": "bidirectional"}]}
+        visualizer._copy_subtask_reports()
+        copied = visualizer.output_dir / "chr1.gap1.bidirectional.html"
+        hrefs = re.findall(r'href="([^"]+)"', copied.read_text())
+        self.assertGreaterEqual(len(hrefs), 5)
+        for link in hrefs:
+            self.assertTrue((copied.parent / link).exists(), link)
+
     def test_manifest_metadata_corruption_rejected(self):
         publish_search(self.search())
         path = self.job / "family-result.json"
