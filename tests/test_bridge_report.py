@@ -1,4 +1,4 @@
-"""Dedicated unit tests for DirectBridge visual HTML + inline SVG reports."""
+"""Dedicated unit tests for DirectBridge true-scale collinearity SVG reports & streamlined drawers."""
 
 from html.parser import HTMLParser
 import importlib.util
@@ -8,12 +8,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 
-from FamilyReport import render_bridge
+import DirectBridge as db
+from FamilyReport import _bridge_source_label, render_bridge
 from FamilyResult import render_family_report_from_data
 
 
@@ -53,63 +55,72 @@ def _overview_html(html):
     return m.group(0)
 
 
-def _external_bridge_fixture():
+def _evidence_html(html):
+    m = re.search(r'<section class="chapter" id="fr-overview">.*?</section>(.*?)<footer>', html, re.S)
+    assert m is not None, "Missing evidence chapter"
+    return m.group(1)
+
+
+def _external_bridge_fixture(*, with_display_id=False):
     long_cigar = "1500=1X1200=2I800=1D1500=1X200=5I100="
+    src = {
+        "id": "src_" + "a634ed9f" * 8,
+        "platform": "external",
+        "strand": "+",
+        "start": 105200,
+        "end": 130031,
+        "length": 24831,
+        "source_called_ppm": 999850,
+        "sha256": "a" * 64,
+        "anchors": [
+            {
+                "bp": 10496,
+                "identity": 0.9983,
+                "mapq": 22,
+                "strand": "+",
+                "clip": 0,
+                "clip_mode": "exact",
+                "cut": 105200,
+                "query": [94704, 105200],
+                "target": [39504, 50000],
+                "cigar": long_cigar,
+            },
+            {
+                "bp": 5705,
+                "identity": 0.9989,
+                "mapq": 60,
+                "strand": "+",
+                "clip": 140,
+                "clip_mode": "tolerant_clip",
+                "cut": 130031,
+                "query": [130171, 135876],
+                "target": [140, 5845],
+                "cigar": "5695=10X",
+            },
+        ],
+    }
+    if with_display_id:
+        src["display_id"] = "DS1_hifiasm_bp_p_ctg:ptg000065l"
+    alt = {
+        "id": "src_" + "b7210c4a" * 8,
+        "display_id": "DS2_hifiasm:h2tg000091l",
+        "platform": "external",
+        "strand": "-",
+        "length": 24810,
+        "source_called_ppm": 995000,
+        "anchors": [
+            {"bp": 4100, "identity": 0.9910, "mapq": 48},
+            {"bp": 3980, "identity": 0.9895, "mapq": 45},
+        ],
+    }
     evidence = {
         "bridge_method": "external_contig_bridge",
         "support_reads": 0,
         "confidence_tier": "assembly_dual_anchor",
         "selection_reason": "maximum cardinality, aggregate dual-anchor identity/bp/MAPQ, source called fraction",
         "competing_gaps": ["Chr09.2"],
-        "source": {
-            "id": "src_" + "a634ed9f" * 8,
-            "platform": "external",
-            "strand": "+",
-            "start": 105200,
-            "end": 130031,
-            "length": 24831,
-            "source_called_ppm": 999850,
-            "sha256": "a" * 64,
-            "anchors": [
-                {
-                    "bp": 10496,
-                    "identity": 0.9983,
-                    "mapq": 22,
-                    "strand": "+",
-                    "clip": 0,
-                    "clip_mode": "exact",
-                    "cut": 105200,
-                    "query": [94704, 105200],
-                    "target": [39504, 50000],
-                    "cigar": long_cigar,
-                },
-                {
-                    "bp": 5705,
-                    "identity": 0.9989,
-                    "mapq": 60,
-                    "strand": "+",
-                    "clip": 140,
-                    "clip_mode": "tolerant_clip",
-                    "cut": 130031,
-                    "query": [130171, 135876],
-                    "target": [140, 5845],
-                    "cigar": "5695=10X",
-                },
-            ],
-        },
-        "alternative_candidates": [
-            {
-                "id": "h2tg000091l",
-                "platform": "external",
-                "strand": "-",
-                "length": 24810,
-                "source_called_ppm": 995000,
-                "anchors": [
-                    {"bp": 4100, "identity": 0.9910, "mapq": 48},
-                    {"bp": 3980, "identity": 0.9895, "mapq": 45},
-                ],
-            }
-        ],
+        "source": src,
+        "alternative_candidates": [alt],
     }
     return {
         "status": "closed",
@@ -155,7 +166,60 @@ def _external_bridge_fixture():
     }
 
 
-def _read_consensus_fixture():
+def _chr10_overlap_rev_fixture():
+    """Realistic Chr10-like -6,628 bp negative-gap overlap on reverse (-) strand."""
+    data = _external_bridge_fixture(with_display_id=True)
+    data["final_sequence"] = "Chr10.1.bidirectional.final.fa"
+    data["gap_length"] = -6628
+    data["junction"] = {
+        "mode": "overlap",
+        "gap_length": -6628,
+        "overlap_trim": 6628,
+        "flank_length_delta": 0,
+    }
+    data["bridge"]["source"] = {
+        "id": "src_" + "c9912f01" * 8,
+        "display_id": "DS1_hifiasm_bp_p_ctg:ptg000018l",
+        "platform": "external",
+        "strand": "-",
+        "start": 78000,
+        "end": 84628,
+        "length": -6628,
+        "molecule_length": 120000,
+        "source_called_ppm": 1_000_000,
+        "anchors": [
+            {
+                "bp": 12000,
+                "identity": 0.9994,
+                "mapq": 60,
+                "strand": "-",
+                "clip": 0,
+                "clip_mode": "exact",
+                "cut": 42000,
+                "query": [78000, 90000],
+                "target": [38000, 50000],
+                "cigar": "11993=7X",
+            },
+            {
+                "bp": 10628,
+                "identity": 0.9991,
+                "mapq": 60,
+                "strand": "-",
+                "clip": 0,
+                "clip_mode": "exact",
+                "cut": 35372,
+                "query": [74000, 84628],
+                "target": [0, 10628],
+                "cigar": "10618=10X",
+            },
+        ],
+    }
+    data["bridge"]["alternative_candidates"] = []
+    data["bridge"]["competing_gaps"] = []
+    return data
+
+
+def _read_consensus_fixture(*, n_support=3):
     seed = {
         "id": "m84001_read_seed",
         "molecule_id": "m84001_read_seed",
@@ -165,6 +229,7 @@ def _read_consensus_fixture():
         "end": 12400,
         "length": 4400,
         "molecule_length": 21500,
+        "source_called_ppm": 1_000_000,
         "anchors": [
             {
                 "bp": 3800,
@@ -192,38 +257,30 @@ def _read_consensus_fixture():
             },
         ],
     }
-    sup2 = {
-        "id": "m84001_read_sup2",
-        "molecule_id": "m84001_read_sup2",
-        "platform": "hifi",
-        "strand": "+",
-        "length": 4402,
-        "anchors": [
-            {"bp": 3710, "identity": 0.9975, "mapq": 60},
-            {"bp": 3590, "identity": 0.9970, "mapq": 60},
-        ],
-    }
-    sup3 = {
-        "id": "m84001_read_sup3",
-        "molecule_id": "m84001_read_sup3",
-        "platform": "hifi",
-        "strand": "+",
-        "length": 4401,
-        "anchors": [
-            {"bp": 3680, "identity": 0.9970, "mapq": 60},
-            {"bp": 3540, "identity": 0.9965, "mapq": 60},
-        ],
-    }
+    supporting = [seed]
+    for i in range(2, n_support + 1):
+        supporting.append({
+            "id": f"m84001_read_sup{i}",
+            "molecule_id": f"m84001_read_sup{i}",
+            "platform": "hifi",
+            "strand": "+",
+            "length": 4400 + (i % 3),
+            "source_called_ppm": 1_000_000,
+            "anchors": [
+                {"bp": 3710 - i * 10, "identity": 0.9975, "mapq": 60},
+                {"bp": 3590 - i * 10, "identity": 0.9970, "mapq": 60},
+            ],
+        })
     prop_sha = "b" * 64
     evidence = {
         "bridge_method": "spanning_read_consensus",
-        "support_reads": 3,
+        "support_reads": n_support,
         "confidence_tier": "multi_molecule",
         "polish_method": "anchored_poa",
         "delivered_insert_sha256": prop_sha,
         "selection_reason": "HiFi support, independent molecules, mean identity, anchor bp, MAPQ",
         "source": seed,
-        "supporting_molecules": [seed, sup2, sup3],
+        "supporting_molecules": supporting,
         "alternative_clusters": [
             {
                 "lengths": [4120, 4135],
@@ -235,8 +292,8 @@ def _read_consensus_fixture():
             "policy": "read-slippage-v1",
             "decision": "pass",
             "reason": None,
-            "positive_voters": 5,
-            "winner_votes": 3,
+            "positive_voters": n_support + 2,
+            "winner_votes": n_support,
             "positive_clusters": 2,
             "singleton_clusters": 0,
             "min_bp": 4120,
@@ -265,7 +322,6 @@ class DirectBridgeReportTests(unittest.TestCase):
         parsed = _ParsedHTML(html)
         self.assertTrue(any(t == "meta" and a.get("name") == "viewport" for t, a in parsed.tags))
         self.assertEqual(sum(t == "h1" for t, _ in parsed.tags), 1)
-        # Same shell attributes & interactive controls as iterative render()
         html_attrs = dict(next(a for t, a in parsed.tags if t == "html"))
         self.assertEqual(html_attrs.get("lang"), "en")
         self.assertEqual(html_attrs.get("data-lang"), "en")
@@ -274,10 +330,8 @@ class DirectBridgeReportTests(unittest.TestCase):
         self.assertIn('data-theme-toggle="1"', html)
         self.assertIn('html[data-theme="dark"]', html)
         self.assertEqual(sum(t == "script" for t, _ in parsed.tags), 1)
-        # Zero duplicated "EN / 中文" slash labels anywhere in visible HTML text
         visible_text = " ".join(parsed.texts)
         self.assertNotRegex(visible_text, r"/\s*[\u4e00-\u9fff]")
-        # Zero external links/scripts/images/fonts
         for tag, attrs in parsed.tags:
             self.assertNotIn(tag, {"iframe", "object", "embed", "base", "form", "frameset"})
             for attr in ("src", "href", "xlink:href", "poster", "data", "action", "formaction"):
@@ -292,23 +346,20 @@ class DirectBridgeReportTests(unittest.TestCase):
             self.assertTrue(ref.startswith("#"), ref)
         return parsed
 
-    def test_external_contig_bridge_reuses_iterative_layout_and_cuts_clutter(self):
-        data = _external_bridge_fixture()
+    def test_external_contig_bridge_true_scale_collinearity_and_streamlined_drawers(self):
+        data = _external_bridge_fixture(with_display_id=True)
         html = render_family_report_from_data(data)
         parsed = self.assert_shell_and_offline_safe(html)
         text = " ".join(parsed.texts)
         ov_html = _overview_html(html)
+        ev_html = _evidence_html(html)
         ov_text_no_titles = " ".join(
             _ParsedHTML(re.sub(r"<title>.*?</title>", "", ov_html, flags=re.S)).texts
         )
 
-        # Topbar matches iterative render(): format_display_title + single Closed badge
+        # Topbar + 3-column fr-ov-kpis
         self.assertIn("Chr09 · Gap 1", text)
         self.assertIn('class="fr-status-plate is-closed"', html)
-        self.assertNotIn("br-banner", html)
-        self.assertNotIn("br-kpis", html)
-
-        # Exact 3-column fr-ov-kpis
         self.assertIn('class="fr-ov-kpis"', ov_html)
         self.assertEqual(len(re.findall(r'class="fr-ov-kpi(?:\s|")', ov_html)), 3)
         self.assertIn("Gap filled", ov_text_no_titles)
@@ -321,110 +372,212 @@ class DirectBridgeReportTests(unittest.TestCase):
         self.assertIn("99.89%", ov_text_no_titles)
         self.assertIn("MAPQ 60", ov_text_no_titles)
 
-        # Clutter & repetition removed from Overview visible text
-        # 24,831 bp appears only in Col 1 (en+zh spans inside one KPI card), never in SVG text or banner
-        self.assertNotIn("external_contig_bridge", ov_text_no_titles)
-        self.assertNotIn("assembly_dual_anchor", ov_text_no_titles)
-        self.assertNotIn("maximum cardinality", ov_text_no_titles)
+        # Collinearity heading + exact display_id (untruncated) + raw ID only in tooltip
+        self.assertIn("Bridge collinearity", ov_text_no_titles)
+        self.assertIn("跨桥共线图", ov_text_no_titles)
+        self.assertNotIn("Bridge schematic", ov_text_no_titles)
+        self.assertIn("DS1_hifiasm_bp_p_ctg:ptg000065l", ov_text_no_titles)
         self.assertNotIn(data["bridge"]["source"]["id"], ov_text_no_titles)
-        self.assertNotIn("Query [", ov_text_no_titles)
-        self.assertNotIn("Target [", ov_text_no_titles)
-        self.assertNotIn("L cut", ov_text_no_titles)
+        self.assertIn(data["bridge"]["source"]["id"], ov_html)
+        self.assertIn("maximum cardinality", ov_html)
+        self.assertNotIn("maximum cardinality", ov_text_no_titles)
 
-        # Clean compact SVG schematic + rich hover tooltips
-        self.assertIn('class="graphic"', ov_html)
-        self.assertIn('viewBox="0 0 1120 196"', ov_html)
-        self.assertIn("L anchor · 10.5 kb", ov_html)
-        self.assertIn("R anchor · 5.7 kb", ov_html)
-        self.assertIn(">24.8 kb</text>", ov_html)
+        # True-scale 2-track collinearity SVG (1120 x 216) with real bp ticks, break marks, and clip nub
+        self.assertIn('viewBox="0 0 1120 216"', ov_html)
+        self.assertIn("50 Kb", ov_text_no_titles)
+        self.assertIn("94.7 Kb", ov_text_no_titles)
+        self.assertIn("135.9 Kb", ov_text_no_titles)
+        self.assertIn("24.8 kb", ov_text_no_titles)
+        self.assertIn('class="seg-break"', ov_html)
         self.assertIn('class="br-clip-nub"', ov_html)
         self.assertNotIn('class="overlap-bridge"', html)
-        # Tooltips carry full coordinates, ID, cut, clip, and selection reason
-        self.assertIn("10,496 bp · 99.83% · MAPQ 22", ov_html)
         self.assertIn("target [39,504, 50,000)", ov_html)
         self.assertIn("query [94,704, 105,200)", ov_html)
         self.assertIn("cut 105,200", ov_html)
         self.assertIn("clip 140 bp (tolerant_clip)", ov_html)
-        self.assertIn(data["bridge"]["source"]["id"], ov_html)  # in title tooltips
-        self.assertIn("maximum cardinality", ov_html)  # in tooltip, not main text
 
-        # Runtime bar + dialog reused from render_runtime()
+        # Runtime bar + dialog
         self.assertIn('data-rt-open="1"', ov_html)
         self.assertIn('id="frRuntimeDialog"', html)
 
-        # Only 2 chapters: Overview + 01 Evidence & provenance (all secondary details in collapsed drawers)
+        # Streamlined 01 Evidence & provenance: NO Raw JSON, NO 0-round Sequence history
         self.assertEqual(html.count('<section class="chapter"'), 2)
-        details_tags = [a for t, a in parsed.tags if t == "details"]
-        self.assertGreaterEqual(len(details_tags), 5)
-        self.assertTrue(all("open" not in a for a in details_tags))
-        self.assertIn("Dual-anchor alignment", text)
+        self.assertNotIn("Raw bridge evidence (JSON)", text)
+        self.assertNotIn("Sequence history & SHA-256", text)
+        self.assertNotIn("Dual-anchor alignment", text)
+        self.assertIn("Alignment coordinates", text)
         self.assertIn("Alternative candidates", text)
-        self.assertIn("Sequence history & SHA-256", text)
-        self.assertIn("Raw bridge evidence (JSON)", text)
-        self.assertIn("Artifacts & provenance", text)
+        self.assertIn("Artifacts", text)
+        self.assertNotIn("Artifacts & provenance", text)
 
-        # Secondary details preserved inside collapsed drawers
-        self.assertIn("=5,300 X2 I7 D1 (11 ops)", text)
-        self.assertIn("1500=1X1200=2I800=1D1500=1X200=5I100=", text)
-        self.assertIn("h2tg000091l", text)
+        # All drawers & inline CIGAR folds collapsed by default
+        details_tags = [a for t, a in parsed.tags if t == "details"]
+        self.assertTrue(all("open" not in a for a in details_tags))
+
+        # Alignment coordinates table: ONLY Side, Target, Query, Cut, CIGAR (no duplicate Length/Identity/MAPQ)
+        align_tbl = re.search(r'Alignment coordinates.*?</table>', ev_html, re.S)
+        self.assertIsNotNone(align_tbl)
+        align_headers = re.findall(r'<th scope="col">(.*?)</th>', align_tbl.group(0), re.S)
+        self.assertEqual(len(align_headers), 5)
+        align_head_txt = " ".join(_ParsedHTML(" ".join(align_headers)).texts)
+        for col in ("Side", "Target", "Query", "Cut", "CIGAR"):
+            self.assertIn(col, align_head_txt)
+        for dup in ("Length", "Identity", "MAPQ"):
+            self.assertNotIn(dup, align_head_txt)
+        # Non-100% called note present; full metrics preserved in row tooltip; CIGAR inline inside cell
+        self.assertIn("99.98%", ev_html)
+        self.assertIn('class="br-cigar-cell"', align_tbl.group(0))
+        self.assertIn('class="br-cigar-fold"', align_tbl.group(0))
+        self.assertIn("=5,300 X2 I7 D1 (11 ops)", align_tbl.group(0))
+        self.assertIn("1500=1X1200=2I800=1D1500=1X200=5I100=", align_tbl.group(0))
+        self.assertIn("10,496 bp · 99.83% · MAPQ 22", align_tbl.group(0))
+
+        # Alternative candidates uses display_id, omits uniform Platform column, keeps sub-100% called note
+        alt_tbl = re.search(r'Alternative candidates.*?</table>', ev_html, re.S)
+        self.assertIsNotNone(alt_tbl)
+        alt_headers = re.findall(r'<th scope="col">(.*?)</th>', alt_tbl.group(0), re.S)
+        alt_head_txt = " ".join(_ParsedHTML(" ".join(alt_headers)).texts)
+        self.assertNotIn("Platform", alt_head_txt)
+        self.assertIn("DS2_hifiasm:h2tg000091l", alt_tbl.group(0))
+        self.assertIn(data["bridge"]["alternative_candidates"][0]["id"], alt_tbl.group(0))
+        self.assertIn("called 99.50%", alt_tbl.group(0))
         self.assertIn("Chr09.2", text)
-        self.assertIn(json.dumps(data["bridge"], indent=2), text)
 
-        # Artifact links preserved
+        # Core Artifacts only (no family-components.fa, families.json, or connection-diagnostics.json)
         links = {a["href"] for t, a in parsed.tags if t == "a" and "href" in a}
-        self.assertTrue(
+        self.assertEqual(
+            links,
             {
                 "Chr09.1.bidirectional.final.fa",
                 "process.agp",
-                "family-components.fa",
                 "family-result.json",
-                "families.json",
                 "junction-evidence.json",
-            }.issubset(links)
+            },
         )
 
-    def test_read_consensus_bridge_renders_support_clusters_and_assessment_in_drawers(self):
-        data = _read_consensus_fixture()
+    def test_chr10_reverse_strand_overlap_renders_three_track_collinearity(self):
+        data = _chr10_overlap_rev_fixture()
+        html = render_family_report_from_data(data)
+        parsed = self.assert_shell_and_offline_safe(html)
+        ov_html = _overview_html(html)
+        ev_html = _evidence_html(html)
+        ov_text_no_titles = " ".join(
+            _ParsedHTML(re.sub(r"<title>.*?</title>", "", ov_html, flags=re.S)).texts
+        )
+
+        self.assertIn("Chr10 · Gap 1", ov_text_no_titles + " " + " ".join(parsed.texts))
+        self.assertIn("Overlap trimmed", ov_text_no_titles)
+        self.assertIn("6,628 bp", ov_text_no_titles)
+        # 3-track collinearity SVG (1120 x 258): L flank, Bridge, R flank
+        self.assertIn('viewBox="0 0 1120 258"', ov_html)
+        self.assertIn("L flank", ov_text_no_titles)
+        self.assertIn("Bridge", ov_text_no_titles)
+        self.assertIn("R flank", ov_text_no_titles)
+        self.assertIn('class="br-overlap-band"', ov_html)
+        self.assertIn('class="br-overlap-seg"', ov_html)
+        self.assertIn("DS1_hifiasm_bp_p_ctg:ptg000018l (-)", ov_text_no_titles)
+        # Descending query coords for '-' strand: 90 Kb -> 74 Kb
+        self.assertIn("90 Kb → 74 Kb", ov_text_no_titles)
+        self.assertIn("-6.6 kb", ov_text_no_titles)
+        # 100.00% called noise omitted everywhere
+        self.assertNotIn("100.00%", ev_html)
+        # Optional candidates drawer omitted when no alternatives/support/clusters/competing_gaps/assessment
+        self.assertNotIn("Alternative candidates", ev_html)
+        self.assertNotIn("Supporting reads", ev_html)
+
+    def test_read_consensus_bridge_renders_stacked_support_track_and_supporting_reads_drawer(self):
+        data = _read_consensus_fixture(n_support=3)
         html = render_family_report_from_data(data)
         parsed = self.assert_shell_and_offline_safe(html)
         text = " ".join(parsed.texts)
         ov_html = _overview_html(html)
+        ev_html = _evidence_html(html)
 
-        self.assertIn("Chr10 · Gap 1", text)
         self.assertIn("Spanning read consensus", ov_html)
         self.assertIn("3 reads", ov_html)
         self.assertIn("4,400 bp", ov_html)
-        self.assertIn("4.4 kb", ov_html)
-        # Secondary details inside collapsed drawers
-        self.assertIn("anchored_poa", text)
-        self.assertIn("21,500 bp", text)
-        self.assertIn("m84001_read_seed", text)
-        self.assertIn("m84001_read_sup2", text)
+        # Base 216 + 3 * 20 + 8 = 284
+        self.assertIn('viewBox="0 0 1120 284"', ov_html)
+        self.assertIn('class="br-sup-seed"', ov_html)
+        self.assertIn('class="br-sup-bar"', ov_html)
+        self.assertIn("m84001_read_seed", ov_html)
+        self.assertIn("m84001_read_sup2", ov_html)
+        self.assertIn("m84001_read_sup3", ov_html)
+        # '-' strand descending query ticks (17.3 Kb before 5.5 Kb)
+        self.assertLess(ov_html.index("17.3 Kb"), ov_html.index("5.5 Kb"))
+
+        # Streamlined drawer naming: Supporting reads (not Alternative candidates) when no alternatives
+        self.assertIn("Supporting reads", ev_html)
+        self.assertNotIn("Alternative candidates", ev_html)
+        self.assertIn("Polish", ev_html)
+        self.assertIn("anchored_poa", ev_html)
+        self.assertNotIn("called 100.00%", ev_html)
         self.assertIn("4,120 – 4,135 bp", text)
         self.assertIn("m84001_alt1", text)
         self.assertIn("read-slippage-v1", text)
         self.assertIn("3/5", text)
 
-    def test_negative_overlap_and_zero_length_bridges(self):
-        overlap = _external_bridge_fixture()
-        overlap["gap_length"] = -1200
-        overlap["bridge"]["source"]["length"] = -1200
-        html_ov = render_bridge(overlap)
-        self.assert_shell_and_offline_safe(html_ov)
-        self.assertIn("Overlap trimmed", html_ov)
-        self.assertIn("1,200 bp", html_ov)
-        self.assertIn(">-1.2 kb</text>", html_ov)
-        self.assertIn("Overlap", html_ov)
+        # >6 supporting reads renders capped 6 bars + "+2 more supporting reads" note
+        many = _read_consensus_fixture(n_support=8)
+        html_many = render_family_report_from_data(many)
+        self.assert_shell_and_offline_safe(html_many)
+        ov_many = _overview_html(html_many)
+        self.assertIn("+2 more supporting reads", ov_many)
+        self.assertIn("另有 2 条支持读段", ov_many)
+        self.assertNotIn("m84001_read_sup7", ov_many)
 
-        exact = _external_bridge_fixture()
+    def test_source_label_preference_platform_column_and_multi_version_history(self):
+        self.assertEqual(
+            _bridge_source_label({"display_id": "DS1:ctg1", "molecule_id": "mol1", "id": "src_1"}),
+            ("DS1:ctg1", "src_1"),
+        )
+        self.assertEqual(
+            _bridge_source_label({"molecule_id": "mol1", "id": "src_1"}),
+            ("mol1", "src_1"),
+        )
+        self.assertEqual(
+            _bridge_source_label({"id": "src_1"}),
+            ("src_1", "src_1"),
+        )
+
+        # Mixed platforms in candidates table -> Platform column IS shown; 100% called noise omitted
+        data = _external_bridge_fixture(with_display_id=True)
+        data["bridge"]["alternative_candidates"].append({
+            "id": "ont_read_42",
+            "molecule_id": "ont_orig_42",
+            "platform": "ont",
+            "length": 24800,
+            "source_called_ppm": 1_000_000,
+            "anchors": [{"bp": 3200, "identity": 0.98, "mapq": 50}, {"bp": 3100, "identity": 0.98, "mapq": 50}],
+        })
+        # Also include supporting_molecules to verify "Candidates & support" title
+        data["bridge"]["supporting_molecules"] = [data["bridge"]["source"]]
+        # Add a second version on L to confirm Sequence history appears ONLY when len(versions) > 1
+        data["families"][0]["versions"].append({"number": 1, "length": 51000, "sha256": "3" * 64})
+        html = render_bridge(data)
+        self.assert_shell_and_offline_safe(html)
+        ev_html = _evidence_html(html)
+        self.assertIn("Candidates &amp; support", ev_html)
+        self.assertIn("Platform", ev_html)
+        self.assertIn("ont_orig_42", ev_html)
+        self.assertNotIn("called 100.00%", ev_html)
+        self.assertIn("Sequence history &amp; SHA-256", ev_html)
+
+    def test_zero_length_direct_join_and_minimal_fallback(self):
+        exact = _external_bridge_fixture(with_display_id=True)
         exact["gap_length"] = 0
         exact["bridge"]["source"]["length"] = 0
+        exact["bridge"]["source"]["anchors"][0]["query"] = [94704, 105200]
+        exact["bridge"]["source"]["anchors"][0]["target"] = [39504, 50000]
+        exact["bridge"]["source"]["anchors"][0]["clip"] = 0
+        exact["bridge"]["source"]["anchors"][1]["query"] = [105200, 110905]
+        exact["bridge"]["source"]["anchors"][1]["target"] = [0, 5705]
+        exact["bridge"]["source"]["anchors"][1]["clip"] = 0
         html_zero = render_bridge(exact)
         self.assert_shell_and_offline_safe(html_zero)
         self.assertIn("Direct join", html_zero)
-        self.assertIn(">0 bp</text>", html_zero)
+        self.assertIn("Direct join · 0 bp", html_zero)
 
-    def test_minimal_and_partial_evidence_fixtures_are_defensive(self):
         minimal = {
             "status": "closed",
             "final_sequence": "chr1.gap1.final.fa",
@@ -442,11 +595,12 @@ class DirectBridgeReportTests(unittest.TestCase):
         self.assertIn("750 bp", text)
         self.assertIn("Anchor coordinates not recorded", html)
         self.assertIn("No per-anchor alignment coordinates recorded.", text)
-        self.assertIn("Raw bridge evidence (JSON)", text)
-        # Optional Alternative candidates drawer omitted when none exist
+        self.assertNotIn("Raw bridge evidence (JSON)", text)
         self.assertNotIn("Alternative candidates", text)
+        links = {a["href"] for t, a in parsed.tags if t == "a" and "href" in a}
+        self.assertEqual(links, {"chr1.gap1.final.fa", "process.agp", "family-result.json"})
 
-        # Percent-scale identity (e.g. 99.4 instead of 0.994) and partial anchor dicts
+        # Partial anchor without target/query falls back gracefully to schematic
         partial = {
             "status": "closed",
             "final_sequence": "chr2.gap3.final.fa",
@@ -464,6 +618,7 @@ class DirectBridgeReportTests(unittest.TestCase):
         self.assert_shell_and_offline_safe(html2)
         self.assertIn("99.40%", html2)
         self.assertIn("alt_minimal", html2)
+        self.assertIn("Anchor coordinates not recorded", html2)
 
     def test_xss_escaping_and_unsafe_final_sequence_href_rejected(self):
         evil = '<script>alert("xss")</script>&"'
@@ -476,6 +631,7 @@ class DirectBridgeReportTests(unittest.TestCase):
                 "selection_reason": evil,
                 "source": {
                     "id": evil,
+                    "display_id": evil,
                     "platform": evil,
                     "anchors": [
                         {
@@ -521,14 +677,49 @@ class DirectBridgeReportTests(unittest.TestCase):
         self.assertNotIn("[1, 0)", text)
         self.assertIn("MAPQ —", text)
 
-        # No clip legend when neither anchor has a positive clip
         no_clip = _read_consensus_fixture()
         html_no_clip = render_bridge(no_clip)
         self.assertNotIn('class="br-swatch-clip"', html_no_clip)
 
+    def test_direct_bridge_load_external_display_ids_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_sha = "a1b2c3d4e5f6"
+            pool = root / f"{pool_sha}.fa"
+            pool.write_text(">src_1\nACGT\n>src_2\nTGCA\n")
+
+            # Missing receipt -> empty dict
+            self.assertEqual(db._load_external_display_ids(pool), {})
+
+            # Corrupt JSON + non-matching sha256 -> ignored gracefully
+            (root / "00_corrupt.json").write_text("{not valid json")
+            (root / "01_wrong.json").write_text(json.dumps({
+                "sha256": "other_sha",
+                "members": {"src_1": {"dataset": "WRONG", "contig": "ctgX"}},
+            }))
+            self.assertEqual(db._load_external_display_ids(pool), {})
+
+            # Matching receipt with valid + incomplete member entries
+            (root / "02_receipt.json").write_text(json.dumps({
+                "sha256": pool_sha,
+                "members": {
+                    "src_1": {"dataset": "DS1_hifiasm_bp_p_ctg", "contig": "ptg000065l"},
+                    "src_2": {"dataset": "DS2", "contig": ""},
+                    "src_3": "malformed",
+                },
+            }))
+            self.assertEqual(
+                db._load_external_display_ids(pool),
+                {"src_1": "DS1_hifiasm_bp_p_ctg:ptg000065l"},
+            )
+
+            # Nonexistent path -> empty dict, no exception
+            self.assertEqual(db._load_external_display_ids(root / "missing.fa"), {})
+            self.assertEqual(db._load_external_display_ids(None), {})
+
     @unittest.skipUnless(shutil.which("node"), "Node required for bridge interactive control test")
     def test_bridge_script_controls_lang_theme_and_runtime_dialog(self):
-        html = render_family_report_from_data(_external_bridge_fixture())
+        html = render_family_report_from_data(_external_bridge_fixture(with_display_id=True))
         script = _ParsedHTML(html).script
         subprocess.run(["node", "--check"], input=script, text=True, check=True)
         harness = """
@@ -588,7 +779,8 @@ assert.equal(langEn.getAttribute('aria-pressed'),'false');
         spec.loader.exec_module(mod)
 
         for label, fixture in (
-            ("external", _external_bridge_fixture()),
+            ("external", _external_bridge_fixture(with_display_id=True)),
+            ("overlap_rev", _chr10_overlap_rev_fixture()),
             ("read_consensus", _read_consensus_fixture()),
         ):
             with self.subTest(label=label):
@@ -597,7 +789,7 @@ assert.equal(langEn.getAttribute('aria-pressed'),'false');
                 transformed, stats = mod.transform(raw, (), (), artifact_job=job)
                 self.assertIn(b"Content-Security-Policy", transformed)
                 self.assertEqual(stats["scripts"], 1)
-                self.assertGreaterEqual(stats["detached_native_artifact_links"], 5)
+                self.assertGreaterEqual(stats["detached_native_artifact_links"], 3)
                 self.assertIn(b"<style>", transformed)
                 self.assertIn(b"<svg", transformed)
 

@@ -190,7 +190,9 @@ class FamilyResultTests(unittest.TestCase):
         self.assertIn('data-theme-toggle="1"', html)
         self.assertIn("<svg", html)
         self.assertIn("ext_ctg_1", html)
-        self.assertIn("Raw bridge evidence (JSON)", html)
+        self.assertIn("Alignment coordinates", html)
+        self.assertNotIn("Raw bridge evidence (JSON)", html)
+        self.assertNotIn("Sequence history &amp; SHA-256", html)
         self.assertNotIn('class="overlap-bridge"', html)
         visualizer = GapFillingVisualizer.__new__(GapFillingVisualizer)
         visualizer.main_output_dir = self.root
@@ -201,7 +203,7 @@ class FamilyResultTests(unittest.TestCase):
         visualizer._copy_subtask_reports()
         copied = visualizer.output_dir / "chr1.gap1.bidirectional.html"
         hrefs = re.findall(r'href="([^"]+)"', copied.read_text())
-        self.assertGreaterEqual(len(hrefs), 5)
+        self.assertGreaterEqual(len(hrefs), 3)
         for link in hrefs:
             self.assertTrue((copied.parent / link).exists(), link)
 

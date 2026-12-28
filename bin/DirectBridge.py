@@ -4052,7 +4052,60 @@ def scan(
         # certified the same molecule and both *physical* cuts. A changed-tail
         # alternative is never fed into the ordinary winner selection.
         _filter_repeat_tail_rows(found, alternatives)
+    if platform == "external" and found:
+        display_ids = _load_external_display_ids(pool)
+        if display_ids:
+            for rows in found.values():
+                for cand in rows:
+                    label = display_ids.get(cand.get("id"))
+                    if label:
+                        cand["display_id"] = label
     return found
+
+
+def _load_external_display_ids(pool_path):
+    """Best-effort map from anonymized external pool IDs to '<dataset>:<contig>' via sibling receipt JSON."""
+    if not pool_path:
+        return {}
+    try:
+        resolved = Path(pool_path).resolve()
+        parent = resolved.parent
+        stem = resolved.stem
+        if not parent.is_dir():
+            return {}
+        fallback = {}
+        for receipt in sorted(parent.glob("*.json")):
+            if not receipt.is_file():
+                continue
+            try:
+                data = json.loads(receipt.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            members = data.get("members")
+            if not isinstance(members, dict):
+                continue
+            has_sha = "sha256" in data and data["sha256"] is not None
+            if has_sha and str(data["sha256"]) != stem:
+                continue
+            labels = {}
+            for key, meta in members.items():
+                if not isinstance(key, str) or not isinstance(meta, dict):
+                    continue
+                ds = meta.get("dataset")
+                ctg = meta.get("contig")
+                if isinstance(ds, str) and ds.strip() and isinstance(ctg, str) and ctg.strip():
+                    labels[key] = f"{ds.strip()}:{ctg.strip()}"
+            if not labels:
+                continue
+            if has_sha:
+                return labels
+            if not fallback:
+                fallback = labels
+        return fallback
+    except (OSError, ValueError, TypeError):
+        return {}
 
 
 def _exact_projected_tail(anchor, seq, wing, side):
@@ -4252,6 +4305,28 @@ def plan_winner(plan, wings, edge, budget):
         or summary(c) != source
     ):
         raise ValueError("Unverified bridge interval")
+    display_ids = _load_external_display_ids(plan.get("pool"))
+    if display_ids:
+        src_label = display_ids.get(source.get("id"))
+        if src_label and "display_id" not in source:
+            source = dict(source, display_id=src_label)
+            evidence = dict(evidence, source=source)
+        alts = evidence.get("alternative_candidates")
+        if isinstance(alts, list) and any(
+            isinstance(a, dict) and "display_id" not in a and a.get("id") in display_ids
+            for a in alts
+        ):
+            evidence = dict(
+                evidence,
+                alternative_candidates=[
+                    (
+                        dict(a, display_id=display_ids[a["id"]])
+                        if isinstance(a, dict) and "display_id" not in a and a.get("id") in display_ids
+                        else a
+                    )
+                    for a in alts
+                ],
+            )
     return c, evidence
 
 
