@@ -340,21 +340,21 @@ def load_gap_hashes():
         number, checksum = binding.split(":", 1)
         fd = int(number)
         st = os.fstat(fd)
-        if (fd < 3 or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink
+        if (fd < 3 or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
                 or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
-                or stat.S_IMODE(st.st_mode) != 0o400 or st.st_size > 64 << 20):
+                or st.st_size > 64 << 20):
             return
         # Forked jobs share the file description; never advance a shared offset.
         data = os.pread(fd, st.st_size, 0)
         if len(data) != st.st_size or hashlib.sha256(data).hexdigest() != checksum:
             return
+        os.close(fd)
         table = {}
         for path, (stamp, digest) in json.loads(data).items():
             if (len(stamp) != 5 or not all(type(x) is int for x in stamp)
                     or not re.fullmatch("[0-9a-f]{64}", digest)):
                 return
             table[path] = (tuple(stamp), digest)
-        os.set_inheritable(fd, False)
         _RUN_HASHES.set(MappingProxyType(table))
     except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         return

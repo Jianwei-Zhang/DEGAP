@@ -2153,7 +2153,7 @@ _BRIDGE_CSS = """
 .br-cigar-fold[open] > summary::before {content:"\\25BE"}
 .br-cigar-full {display:block;margin-top:4px;padding:5px 7px;max-width:340px;max-height:110px;overflow:auto;word-break:break-all;font-size:10.5px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:var(--radius-sm)}
 .br-tbl th,.br-tbl td {white-space:nowrap}
-.br-tbl td.br-wrap {white-space:normal;min-width:160px}
+.rt-badge.tone-neutral {color:var(--tone-neutral-ink);background:var(--tone-neutral-bg);border-color:var(--tone-neutral-line)}
 .br-assess-strip {display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:8px 12px;margin-bottom:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:12px;color:var(--ink-secondary);font-variant-numeric:tabular-nums}
 .br-assess-strip b {color:var(--ink);font-family:var(--font-mono);font-weight:600}
 .br-json-pre {margin:4px 0 10px;padding:12px 14px;max-height:460px;overflow:auto;background:var(--surface-subtle);border:1px solid var(--border);border-radius:var(--radius-sm);font-family:var(--font-mono);font-size:11.5px;line-height:1.45;color:var(--ink);white-space:pre;tab-size:2}
@@ -2204,6 +2204,10 @@ def _bridge_ident(val):
     return pct, f"{pct:.2f}%"
 
 
+def _is_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _fmt_int(val, suffix=""):
     if isinstance(val, bool) or val is None:
         return "—"
@@ -2217,7 +2221,7 @@ def _fmt_int(val, suffix=""):
 def _fmt_interval(pair_val):
     if isinstance(pair_val, (list, tuple)) and len(pair_val) == 2:
         a, b = pair_val
-        if isinstance(a, int) and isinstance(b, int) and not isinstance(a, bool) and not isinstance(b, bool):
+        if _is_int(a) and _is_int(b):
             return f"[{a:,}, {b:,})"
     return "—"
 
@@ -2276,7 +2280,7 @@ def _anchor_inline_summary(anchor):
         return "—"
     bp_s = _fmt_int(anchor.get("bp"), " bp")
     _, id_s = _bridge_ident(anchor.get("identity"))
-    mq_s = f"MAPQ {anchor['mapq']}" if isinstance(anchor.get("mapq"), int) and not isinstance(anchor.get("mapq"), bool) else "MAPQ —"
+    mq_s = f"MAPQ {anchor['mapq']}" if _is_int(anchor.get("mapq")) else "MAPQ —"
     return f"{bp_s} / {id_s} / {mq_s}"
 
 
@@ -2321,12 +2325,14 @@ def _bridge_svg(source, left_anchor, right_anchor, gap_length, left_wing_len, ri
     ]
 
     # --- Top track: Flanking wings + Left & Right Target Anchors ---
-    lw_title = f"Left flanking wing ({_fmt_int(left_wing_len, ' bp')})" if left_wing_len else "Left flanking wing"
-    rw_title = f"Right flanking wing ({_fmt_int(right_wing_len, ' bp')})" if right_wing_len else "Right flanking wing"
+    lw_ok = _is_int(left_wing_len) and left_wing_len > 0
+    rw_ok = _is_int(right_wing_len) and right_wing_len > 0
+    lw_title = f"Left flanking wing ({_fmt_int(left_wing_len, ' bp')})" if lw_ok else "Left flanking wing"
+    rw_title = f"Right flanking wing ({_fmt_int(right_wing_len, ' bp')})" if rw_ok else "Right flanking wing"
     parts.append(rect(wing_l_x0, y_top, wing_l_x1 - wing_l_x0, h_top, ORIGINAL, lw_title, cls="br-wing-outer", rx=3))
-    parts.append(text((wing_l_x0 + wing_l_x1) / 2.0, y_top + 15.5, "L wing" + (f" · {bp_tick(left_wing_len).lstrip('+')}" if left_wing_len else ""), "middle", "br-coord-txt"))
+    parts.append(text((wing_l_x0 + wing_l_x1) / 2.0, y_top + 15.5, "L wing" + (f" · {bp_tick(left_wing_len).lstrip('+')}" if lw_ok else ""), "middle", "br-coord-txt"))
     parts.append(rect(wing_r_x0, y_top, wing_r_x1 - wing_r_x0, h_top, ORIGINAL, rw_title, cls="br-wing-outer", rx=3))
-    parts.append(text((wing_r_x0 + wing_r_x1) / 2.0, y_top + 15.5, "R wing" + (f" · {bp_tick(right_wing_len).lstrip('+')}" if right_wing_len else ""), "middle", "br-coord-txt"))
+    parts.append(text((wing_r_x0 + wing_r_x1) / 2.0, y_top + 15.5, "R wing" + (f" · {bp_tick(right_wing_len).lstrip('+')}" if rw_ok else ""), "middle", "br-coord-txt"))
 
     # Original gap dashed void on top track between L cut and R cut
     void_label = "Homologous overlap" if is_overlap else "Gap region"
@@ -2373,7 +2379,7 @@ def _bridge_svg(source, left_anchor, right_anchor, gap_length, left_wing_len, ri
     if left_anchor:
         _, l_id_s = _bridge_ident(left_anchor.get("identity"))
         l_bp_s = _fmt_int(left_anchor.get("bp"), " bp")
-        l_mq_s = f"MAPQ {left_anchor['mapq']}" if isinstance(left_anchor.get("mapq"), int) else "MAPQ —"
+        l_mq_s = f"MAPQ {left_anchor['mapq']}" if _is_int(left_anchor.get("mapq")) else "MAPQ —"
         l_tgt = _fmt_interval(left_anchor.get("target"))
         l_top_title = f"Left Anchor · {l_bp_s} · {l_id_s} · {l_mq_s} · strand {l_strand} · T {l_tgt}"
         parts.append(arrow_block(anc_l_x0, anc_l_x1, y_top, h_top, l_dir, LEFT, l_top_title, cls="br-anchor-l"))
@@ -2391,7 +2397,7 @@ def _bridge_svg(source, left_anchor, right_anchor, gap_length, left_wing_len, ri
     if right_anchor:
         _, r_id_s = _bridge_ident(right_anchor.get("identity"))
         r_bp_s = _fmt_int(right_anchor.get("bp"), " bp")
-        r_mq_s = f"MAPQ {right_anchor['mapq']}" if isinstance(right_anchor.get("mapq"), int) else "MAPQ —"
+        r_mq_s = f"MAPQ {right_anchor['mapq']}" if _is_int(right_anchor.get("mapq")) else "MAPQ —"
         r_tgt = _fmt_interval(right_anchor.get("target"))
         r_top_title = f"Right Anchor · {r_bp_s} · {r_id_s} · {r_mq_s} · strand {r_strand} · T {r_tgt}"
         parts.append(arrow_block(anc_r_x0, anc_r_x1, y_top, h_top, r_dir, RIGHT, r_top_title, cls="br-anchor-r"))
@@ -2688,9 +2694,9 @@ def render_bridge(result):
         src_items.append(f'<span>Molecule length <span class="bilingual-zh">/ 分子长度</span>: <b>{esc(_fmt_int(source.get("molecule_length"), " bp"))}</b></span>')
     elif source.get("length") is not None:
         src_items.append(f'<span>Bridged span <span class="bilingual-zh">/ 跨桥长度</span>: <b>{esc(_fmt_int(source.get("length"), " bp"))}</b></span>')
-    if isinstance(source.get("start"), int) and isinstance(source.get("end"), int):
+    if _is_int(source.get("start")) and _is_int(source.get("end")):
         src_items.append(f'<span>Source interval <span class="bilingual-zh">/ 分子区间</span>: <b>[{source["start"]:,}, {source["end"]:,})</b></span>')
-    if isinstance(source.get("source_called_ppm"), int) and not isinstance(source.get("source_called_ppm"), bool):
+    if _is_int(source.get("source_called_ppm")):
         src_items.append(f'<span>Called bases: <b>{source["source_called_ppm"] / 10000:.2f}%</b></span>')
     rt_obj = result.get("runtime") if isinstance(result.get("runtime"), dict) else {}
     rt_total = _finite_float(rt_obj.get("total_s"))
@@ -2715,8 +2721,8 @@ def render_bridge(result):
     r_pct, r_id_s = _bridge_ident((right_anchor or {}).get("identity"))
     l_bp_s = _fmt_int((left_anchor or {}).get("bp"), " bp")
     r_bp_s = _fmt_int((right_anchor or {}).get("bp"), " bp")
-    l_mq_s = f"MAPQ {left_anchor['mapq']}" if isinstance((left_anchor or {}).get("mapq"), int) else "MAPQ —"
-    r_mq_s = f"MAPQ {right_anchor['mapq']}" if isinstance((right_anchor or {}).get("mapq"), int) else "MAPQ —"
+    l_mq_s = f"MAPQ {left_anchor['mapq']}" if _is_int((left_anchor or {}).get("mapq")) else "MAPQ —"
+    r_mq_s = f"MAPQ {right_anchor['mapq']}" if _is_int((right_anchor or {}).get("mapq")) else "MAPQ —"
 
     kpi1 = (
         '<div class="fr-ov-kpi is-ok">'
@@ -2769,12 +2775,22 @@ def render_bridge(result):
     kpi_strip = f'<div class="br-kpis">{kpi1}{kpi2}{kpi3}{kpi4}{kpi5}</div>'
 
     # --- Inline SVG Dual-Anchor Bridge Schematic ---
+    has_clip_legend = any(
+        _is_int((anc or {}).get("clip")) and anc["clip"] > 0
+        for anc in (left_anchor, right_anchor)
+    )
+    clip_leg_html = (
+        '<span class="fr-leg-item"><span class="br-swatch-clip"></span>Clip / 裁剪</span>'
+        if has_clip_legend
+        else ""
+    )
     svg_legend = (
         '<div class="fr-legend">'
         '<span class="fr-leg-item"><span class="fr-swatch is-orig"></span>Flanking wing / 原始侧翼</span>'
         '<span class="fr-leg-item"><span class="fr-swatch is-l"></span>Left anchor / 左锚定</span>'
         '<span class="fr-leg-item"><span class="fr-swatch is-bridge"></span>Bridged fill / 跨桥填补</span>'
         '<span class="fr-leg-item"><span class="fr-swatch is-r"></span>Right anchor / 右锚定</span>'
+        f'{clip_leg_html}'
         '<span class="fr-leg-item"><span class="br-swatch-cut"></span>Cut site / 切点</span>'
         '<span class="fr-leg-item"><span class="br-swatch-mol"></span>Source molecule / 跨桥分子</span>'
         '</div>'
@@ -2861,7 +2877,7 @@ def render_bridge(result):
         sec_no += 1
 
     # --- Final Chapter: Evidence & Provenance (Raw JSON drawer + Sequence history + Artifacts) ---
-    raw_json_str = json.dumps(evidence, indent=2)
+    raw_json_str = json.dumps(evidence, indent=2, default=str)
     drawers = [
         drawer(
             'Raw Bridge Evidence JSON / 原始跨桥证据 JSON',
@@ -2875,7 +2891,7 @@ def render_bridge(result):
             (
                 s,
                 f"v{v.get('number', 0)}",
-                bp(v.get("length")),
+                _fmt_int(v.get("length"), " bp"),
                 f'<span class="hash hash-short" title="{esc(str(v.get("sha256") or ""))}">{esc(str(v.get("sha256") or "—"))}</span>',
             )
             for s in ("L", "R")
@@ -2903,7 +2919,8 @@ def render_bridge(result):
         "family-result.json",
         "families.json",
     ]
-    if result.get("connection_diagnostics") or "connection-diagnostics.json" in (result.get("evidence_artifacts") or {}).values():
+    ev_artifacts = result.get("evidence_artifacts")
+    if result.get("connection_diagnostics") or (isinstance(ev_artifacts, dict) and "connection-diagnostics.json" in ev_artifacts.values()):
         links.append("connection-diagnostics.json")
     if result.get("junction"):
         links.append("junction-evidence.json")

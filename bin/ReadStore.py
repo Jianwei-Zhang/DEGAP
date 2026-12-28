@@ -479,6 +479,7 @@ class LazyReadIndex:
             self._files.append(fai)
         self._stamp = self._identity()
         self._store = None
+        self._pid = None
 
     def _identity(self):
         try:
@@ -487,6 +488,9 @@ class LazyReadIndex:
             raise ChangedReadIndex("Unavailable input: " + str(self.path)) from exc
 
     def get(self):
+        pid = os.getpid()
+        if self._store is not None and self._pid != pid:
+            self._store = None
         if self._store is None:
             if self._identity() != self._stamp:
                 raise ChangedReadIndex("Changed input before index open: " + str(self.path))
@@ -499,12 +503,15 @@ class LazyReadIndex:
                 store.close()
                 raise
             self._store = store
+            self._pid = pid
         return self._store
 
     def close(self):
         if self._store is not None:
-            self._store.close()
+            if self._pid == os.getpid():
+                self._store.close()
             self._store = None
+            self._pid = None
 
 
 def open_store(path, directory, kind, *, legacy_path=None):

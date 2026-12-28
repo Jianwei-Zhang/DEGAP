@@ -227,6 +227,59 @@ Path('fixture.final.fa').write_text('>synthetic\\nACGT\\n')
         ReadStore.write_parent_stats(stat, ReadStore.fasta_stats(fa), standalone=True)
         self.assertEqual(stat.read_bytes(), b"Number\t20\nTolalLenth\t39\nMaxLength\t20\nMeanLength\t2\nSeedLength\t30\n")
 
+    def test_load_gap_hashes_tolerates_nfs_nlink_acl_and_closes_verified_fd(self):
+        pool = self.root / "pool.fa"
+        pool.write_bytes(b">read\nACGT\n")
+        with tools.run_hashes([pool]) as table:
+            data = json.dumps(dict(table), separators=(",", ":")).encode()
+        checksum = hashlib.sha256(data).hexdigest()
+        manifest_path = self.root / "nfs_silly_rename.json"
+        manifest_path.write_bytes(data)
+        manifest_path.chmod(0o644)  # non-0400 mode + st_nlink == 1 (NFS/ACL)
+        probe = """import os, sys, FamilyTools as h
+fd = int(os.environ['_DEGAP_RUN_HASH_FD'].split(':', 1)[0])
+h.load_gap_hashes()
+try:
+    os.fstat(fd)
+    closed = 0
+except OSError:
+    closed = 1
+from unittest.mock import patch
+with patch.object(h, '_read_hash', wraps=h._read_hash) as read:
+    print(h.content_hash(sys.argv[1]), read.call_count, closed)
+"""
+        with manifest_path.open("rb") as ro:
+            env = dict(os.environ, PYTHONPATH=str(BIN), DEGAP_STRICT_HASH="0")
+            fds = tools.gap_hash_env(env, (ro.fileno(), checksum))
+            out = subprocess.check_output(
+                [sys.executable, "-c", probe, str(pool)], text=True, env=env, pass_fds=fds
+            ).strip()
+            self.assertEqual(out, f"{hashlib.sha256(pool.read_bytes()).hexdigest()} 0 1")
+        with manifest_path.open("r+b") as rw:
+            env = dict(os.environ, PYTHONPATH=str(BIN), DEGAP_STRICT_HASH="0")
+            fds = tools.gap_hash_env(env, (rw.fileno(), checksum))
+            out = subprocess.check_output(
+                [sys.executable, "-c", probe, str(pool)], text=True, env=env, pass_fds=fds
+            ).strip()
+            self.assertEqual(out, f"{hashlib.sha256(pool.read_bytes()).hexdigest()} 1 0")
+
+    def test_telomere_final_cleanup_does_not_open_or_crash_lazy_indexes(self):
+        processed = self.root / "processed_reads"
+        processed.mkdir()
+        (self.root / "HiFi.reads.stat").write_text("SeedLength\t10\nMaxLength\t4\n")
+        (processed / "hifi_reads.fa").write_text(">read\nACGT\n")
+        ext = tel.TelomereExtender.__new__(tel.TelomereExtender)
+        ext.chr_end = "chr.R"
+        with patch.object(ReadStore, "FaiReadStore", wraps=ReadStore.FaiReadStore) as opened:
+            ext.base = tel.prepare_base_object("chr.R", self.root, self.root, 4, 41, 1, 500)
+            ext._final_cleanup()
+            self.assertEqual(opened.call_count, 0)
+            # Also safe after opening an index
+            self.assertEqual(len(ext.base.readsDict), 1)
+            self.assertEqual(opened.call_count, 1)
+            ext._final_cleanup()
+            self.assertIsNone(ext.base._primary._store)
+
     @unittest.skipUnless(shutil.which("seqkit"), "optional tiny native stats oracle")
     def test_mean_matches_seqkit_tsv(self):
         fa = self.root / "reads.fa"

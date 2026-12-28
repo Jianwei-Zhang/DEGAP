@@ -1404,9 +1404,11 @@ class TelomereExtender:
         
         # Clear base object's large data structures
         if hasattr(self, 'base') and self.base is not None:
-            # Clear reads-related attributes
+            if hasattr(self.base, 'close_indexes'):
+                self.base.close_indexes()
+            # Clear non-property reads-related attributes without triggering lazy index opens
             for attr in ['readsDict', 'ont_readsdict', 'original_reads_info']:
-                if hasattr(self.base, attr):
+                if not isinstance(getattr(type(self.base), attr, None), property) and hasattr(self.base, attr):
                     setattr(self.base, attr, None)
         
         # Clear extension checker

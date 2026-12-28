@@ -443,6 +443,30 @@ class DirectBridgeReportTests(unittest.TestCase):
         hrefs = [a["href"] for t, a in parsed.tags if t == "a" and "href" in a]
         self.assertFalse(any("alert" in h or "<" in h for h in hrefs))
 
+    def test_defensive_non_numeric_and_boolean_fields_plus_neutral_badge_and_clip_legend(self):
+        data = _external_bridge_fixture()
+        data["families"][0]["versions"][0]["length"] = "not-a-number"
+        data["families"][1]["versions"][0]["length"] = True
+        data["evidence_artifacts"] = ["unexpected-list"]
+        data["bridge"]["source"]["start"] = True
+        data["bridge"]["source"]["end"] = False
+        data["bridge"]["source"]["anchors"][0]["mapq"] = True
+        data["bridge"]["source"]["anchors"][0]["identity"] = "nan"
+        data["bridge"]["source"]["anchors"][1]["mapq"] = "high"
+        html = render_bridge(data)
+        parsed = self.assert_csp_and_offline_safe(html)
+        text = " ".join(parsed.texts)
+        self.assertIn(".rt-badge.tone-neutral", html)
+        self.assertIn("Clip / 裁剪", html)
+        self.assertNotIn("MAPQ True", text)
+        self.assertNotIn("[1, 0)", text)
+        self.assertIn("MAPQ —", text)
+
+        # No clip legend when neither anchor has a positive clip
+        no_clip = _read_consensus_fixture()
+        html_no_clip = render_bridge(no_clip)
+        self.assertNotIn("Clip / 裁剪", html_no_clip)
+
     def test_cgat_refinement_native_reports_sanitizer_accepts_bridge_html(self):
         sanitizer_path = Path("/home/xbzhang/CGAT/GPM2.0/server/tools/refinement_native_reports.py")
         if not sanitizer_path.is_file():
