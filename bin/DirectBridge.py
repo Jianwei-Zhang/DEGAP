@@ -2284,12 +2284,47 @@ def _merge_chunk_pafs(chunk_pafs, out_paf, name_to_ordinal):
             fh.close()
 
 
-def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.90):
-    """Verify biological negative-gap overlap (>=500 bp, >=94% collinear unique-21-mer chain).
+def _low_copy_anchors(a, b, k):
+    """Bound the repeat search to four copies per word on *both* flanks."""
+    counts = Counter(a[i:i+k] for i in range(len(a) - k + 1))
+    positions = defaultdict(list)
+    for j in range(len(b) - k + 1):
+        word = b[j:j+k]
+        if 0 < counts[word] <= 4 and len(positions[word]) <= 4:
+            positions[word].append(j)
+    # Descending target coordinates within a query position prevent the
+    # strictly increasing subsequence from using that position twice.
+    band = min(len(a), len(b)) // 20
+    for i in range(len(a) - k + 1):
+        hits = positions.get(a[i:i+k], ())
+        if len(hits) <= 4:
+            for j in reversed(hits):
+                if abs(i - j) <= band:
+                    yield i, j
 
-    Matches CGAT's refinement_admission.homologous_overlap contract so any accepted
-    negative overlap is guaranteed to pass admission.
+
+def _low_copy_identity(a, b, chain, k):
+    """Score a concrete end-to-end alignment, charging all unmatched bases.
+
+    Nonoverlapping exact words pin the diagonal after indels. In between,
+    score ungapped columns then charge the entire length difference as edits.
+    This conservative lower bound cannot hide a deletion in overlapping words.
     """
+    x = y = matches = columns = 0
+    for i, j in chain + [(len(a), len(b))]:
+        if i < x or j < y:
+            continue
+        matches += sum(u == v for u, v in zip(a[x:i], b[y:j]))
+        columns += max(i - x, j - y)
+        if i < len(a):
+            matches += k
+            columns += k
+            x, y = i + k, j + k
+    return matches / columns
+
+
+def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.90):
+    """Prove a forward overlap by unique words or a stricter long low-copy chain."""
     from bisect import bisect_left
 
     s1, s2 = left_seq.upper(), right_seq.upper()
@@ -2312,8 +2347,13 @@ def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span
         for km, i in pos1.items()
         if i >= 0 and pos2.get(km, -1) >= 0
     )
-    if len(anchors) < 8:
-        return False
+    low_copy = len(anchors) < 8
+    if low_copy:
+        if min_len < 2000 or not 0.95 <= la / lb <= 1.05 or (s1 + s2).strip("ACGT"):
+            return False
+        anchors = list(_low_copy_anchors(s1, s2, k))
+        if len(anchors) < 8:
+            return False
     tails = []
     tail_idx = []
     prev = [-1] * len(anchors)
@@ -2333,7 +2373,12 @@ def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span
         chain.append(anchors[cur])
         cur = prev[cur]
     chain.reverse()
-    max_end_clip = min(80, max(25, min_len // 10))
+    if low_copy:
+        span = min(chain[-1][axis] - chain[0][axis] + k for axis in (0, 1))
+        return (len(chain) >= 8 and span >= min_len * max(.90, min_span_frac)
+                and _low_copy_identity(s1, s2, chain, k) >= max(.96, min_identity))
+    max_end_clip = (min(500, min_len // 20) if min_len >= 2000
+                    else min(80, max(25, min_len // 10)))
     if chain[0][0] > max_end_clip and chain[0][1] > max_end_clip:
         return False
     if (la - (chain[-1][0] + k)) > max_end_clip and (lb - (chain[-1][1] + k)) > max_end_clip:
@@ -2375,7 +2420,7 @@ def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span
 
 
 def verified_original_overlap(left_seq, right_seq, trim, left_overlap=None):
-    """Mirror CGAT's exact_anchor OR homologous_overlap proof for mode='overlap'."""
+    """Prove an exact shared end or homologous independently projected slices."""
     if type(trim) is not int or trim <= 0 or trim > len(right_seq):
         return False
     if trim <= len(left_seq):
@@ -5424,29 +5469,27 @@ def _resolve_read_ids_map(prepared, platform):
     return resolved_parent / "read_ids.tsv.gz"
 
 
-def original_molecules(rows, base):
-    """Resolve selected normalized IDs only; two captures of a molecule are one vote."""
-    import csv
-    import gzip
-    import json
-
-    # Deduplicate ordinary and edge-rescue pools independently by original
-    # molecule ID so rescue captures never shadow ordinary captures and a stray
-    # weak ordinary read never discards viable rescue candidates.
-    ids = {}
+def normalized_read_maps(base):
+    """Prepared-ID bindings shared by bridge votes and seam witnesses."""
+    if not getattr(base, "out", None):
+        return {}
     prepared = Path(base.out) / "processed_reads"
     receipt = prepared / "manifest.json"
-    prefixes = (
-        json.loads(receipt.read_text()).get("normalized_ids", {})
-        if receipt.exists()
-        else {}
-    )
-    for platform in ("hifi", "ont"):
-        wanted = {r["id"] for r in rows if r["platform"] == platform}
-        prefix = prefixes.get(platform)
-        if not prefix or not wanted:
+    prefixes = json.loads(receipt.read_text()).get("normalized_ids", {}) if receipt.exists() else {}
+    return {p: (prefixes[p], _resolve_read_ids_map(prepared, p))
+            for p in ("hifi", "ont") if prefixes.get(p)}
+
+
+def original_read_ids(keys, maps):
+    """Resolve only requested (platform, converted ID) pairs; raw IDs need no map."""
+    import csv
+    import gzip
+
+    ids = {}
+    for platform, (_, mapping) in maps.items():
+        wanted = {name for p, name in keys if p == platform}
+        if not wanted:
             continue
-        mapping = _resolve_read_ids_map(prepared, platform)
         with gzip.open(mapping, "rt") as stream:
             for entry in csv.DictReader(stream, delimiter="\t"):
                 key = entry["converted_id"]
@@ -5457,6 +5500,13 @@ def original_molecules(rows, base):
                         break
         if wanted:
             raise ValueError("Selected bridge reads absent from original ID map")
+    return ids
+
+
+def original_molecules(rows, base):
+    """Resolve selected normalized IDs only; two captures of a molecule are one vote."""
+    ids = original_read_ids([(r["platform"], r["id"]) for r in rows], normalized_read_maps(base))
+    # Deduplicate separately so ordinary and rescue captures never shadow one another.
     unique = {}
     for row in sorted(
         rows,
@@ -6084,6 +6134,7 @@ def assess_negative_overlap_conflict(seed, group, alternatives):
         for a in (alternatives or ())
         if a.get("lengths") and a["lengths"][0] > 0
     ]
+    # read_bridge already resolves captures through original_molecules().
     winner_votes = len(group)
     if not pos_clusters:
         return dict(
@@ -6099,13 +6150,22 @@ def assess_negative_overlap_conflict(seed, group, alternatives):
     pos_lengths = [n for c in pos_clusters for n in c]
     lo, hi = min(pos_lengths), max(pos_lengths)
     singletons = sum(len(c) == 1 for c in pos_clusters)
-    severe = _severely_dispersed(
-        pos_voters, max(len(c) for c in pos_clusters), n_pos_clusters, singletons, lo, hi
+    max_pos = max(map(len, pos_clusters))
+    severe = _severely_dispersed(pos_voters, max_pos, n_pos_clusters, singletons, lo, hi)
+    # Only discount dispersion *among the outliers*, never a competing vote.
+    # The two strong anchors must belong to the same molecule (255 is unknown).
+    overwhelming = (
+        winner_votes >= max(5, 3 * pos_voters)
+        and max_pos < max(3, winner_votes // 4)
+        and any(len(row.get("anchors", ())) == 2
+                and all(50 <= a.get("mapq", 0) < 255 for a in row["anchors"])
+                for row in group)
     )
     conflicting = (
         pos_voters > winner_votes
         or (n_pos_clusters >= 2 and pos_voters >= winner_votes)
-        or severe
+        or (winner_votes < 5 and singletons >= 3)
+        or (severe and not overwhelming)
     )
     return dict(
         decision="diagnostic_only" if conflicting else "pass",
