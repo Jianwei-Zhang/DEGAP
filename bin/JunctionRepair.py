@@ -6,7 +6,9 @@ proposed end edit separately from newly recovered gap sequence.
 """
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import replace
+import errno
 import fcntl
 import hashlib
 import os
@@ -15,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import uuid
 
 from DirectBridge import WING_MINIMIZER_BOUNDS
@@ -67,6 +70,8 @@ def paf_records(path, *, window=None, windows=None, require_cs=True, min_mapq=0,
     Seam witnesses veto duplicate primaries *before* quality filtering. Keep
     those primary headers on request, without constructing their edit paths.
     """
+    if window is not None and windows is not None:
+        raise ValueError("Specify at most one of window or windows")
     if window is not None:
         windows = (window,)
     with open(path) as stream:
@@ -172,6 +177,39 @@ def _seam_window(length, cut, probes=()):
         lo = min(lo, cut + offset - 100)
         hi = max(hi, cut + offset + 131)
     return max(0, lo), min(length, hi)
+
+
+_CACHE_LOCK_STRIPES = tuple(threading.Lock() for _ in range(64))
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    code for code in (errno.ENOLCK, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.ENOSYS)
+)
+_CACHE_READONLY_ERRNOS = frozenset({errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOENT, errno.ENOTDIR})
+
+
+@contextlib.contextmanager
+def _cache_lock(lock_path, mode):
+    """Serialize per-key cache access; degrade cleanly on lockless or read-only filesystems."""
+    stripe = _CACHE_LOCK_STRIPES[hash(str(lock_path)) & 63]
+    with stripe:
+        lock = None
+        try:
+            lock = lock_path.open("a+b")
+            try:
+                fcntl.flock(lock, mode)
+            except OSError as exc:
+                if exc.errno not in _FLOCK_UNSUPPORTED_ERRNOS:
+                    raise
+        except OSError as exc:
+            if lock is not None:
+                lock.close()
+                lock = None
+            if exc.errno not in _CACHE_READONLY_ERRNOS:
+                raise
+        try:
+            yield lock is not None
+        finally:
+            if lock is not None:
+                lock.close()
 
 
 def _atomic_link_or_copy(source, destination):
@@ -614,15 +652,20 @@ class BoundaryVerifier:
         windows = sorted(windows) if windows is not None else [window]
         if not windows:
             raise ValueError("Missing junction support windows")
+        if any(lo > hi for lo, hi in windows):
+            raise ValueError("Invalid junction support window")
 
         def consume(paf):
             # Validate before publication, handing the same decoded rows to
             # the caller. Cached PAFs go through exactly the same filters.
-            for row in paf_records(paf, windows=windows, primary_only=True,
-                                   min_mapq=min(20, self.policy["min_mapq"]), min_identity=.90,
-                                   keep_filtered_primary=True):
-                if records is not None:
-                    records.append((preset.removeprefix("map-"), row))
+            staged = [
+                (preset.removeprefix("map-"), row)
+                for row in paf_records(paf, windows=windows, primary_only=True,
+                                       min_mapq=min(20, self.policy["min_mapq"]), min_identity=.90,
+                                       keep_filtered_primary=True)
+            ]
+            if records is not None:
+                records.extend(staged)
 
         if Path(queries).stat().st_size <= self.WINDOW_SCREEN_THRESHOLD_BYTES:
             return self._align(root, name, reference, queries, preset, source_hash, consume=consume, threads=threads)
@@ -658,7 +701,9 @@ class BoundaryVerifier:
             header, seq = ref_records[0]
             for i, (lo, hi) in enumerate(merged):
                 target = header if len(merged) == 1 else f"w{i}"
-                slices.append((target, max(0, lo - pad), min(len(seq), hi + pad)))
+                start = min(len(seq), max(0, lo - pad))
+                end = max(start, min(len(seq), hi + pad))
+                slices.append((target, start, end))
             if len(slices) > 1:
                 targets = {key: (interval, start) for (key, start, _), interval in zip(slices, merged)}
         screen_ref = root/(name+".screen_ref.fa.pending")
@@ -688,39 +733,63 @@ class BoundaryVerifier:
         # multiple version pairs often produce identical protected.fa and support windows,
         # avoiding O(R^2) redundant scans of the full read library.
         cache_dir = self.directory / "_window_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_writable = True
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if exc.errno not in _CACHE_READONLY_ERRNOS:
+                raise
+            cache_writable = False
         shared_paf = cache_dir / (identity + ".paf")
         shared_receipt = cache_dir / (identity + ".json")
         # Pin a matching PAF/receipt generation across concurrent processes.
         # Never hold the cache lock during a mapper invocation.
         lock_path = cache_dir / (identity + ".lock")
-        with lock_path.open('a+b') as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            if shared_receipt.exists() and shared_paf.exists():
-                saved_shared = read_json(shared_receipt)
-                if saved_shared == {"identity": identity, "sha256": digest(shared_paf)}:
-                    _atomic_link_or_copy(shared_paf, path)
-                    consume(path)
-                    atomic_json(receipt, saved_shared)
-                    return path
-        screen_err = root/(name+".screen.stderr.log")
         pending = path.with_suffix(".paf.pending")
+        try:
+            with _cache_lock(lock_path, fcntl.LOCK_SH):
+                if shared_receipt.exists() and shared_paf.exists():
+                    saved_shared = None
+                    try:
+                        candidate_receipt = read_json(shared_receipt)
+                        _atomic_link_or_copy(shared_paf, pending)
+                        if candidate_receipt == {"identity": identity, "sha256": digest(pending)}:
+                            consume(pending)
+                            saved_shared = candidate_receipt
+                    except (OSError, ValueError):
+                        pass
+                    if saved_shared is not None:
+                        try:
+                            pending.replace(path)
+                            atomic_json(receipt, saved_shared)
+                            return path
+                        finally:
+                            pending.unlink(missing_ok=True)
+                    pending.unlink(missing_ok=True)
+        except OSError as exc:
+            if exc.errno not in _CACHE_READONLY_ERRNOS:
+                raise
+        screen_err = root/(name+".screen.stderr.log")
         candidates = root/(name+".candidates.fa.pending")
         try:
-            if slices:
-                with screen_ref.open('w') as output:
-                    for key, lo, hi in slices:
-                        output.write(f">{key}\n{seq[lo:hi]}\n")
-            with screen_err.open("wb") as errors, subprocess.Popen(
-                screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True, **launch
-            ) as proc:
-                assert proc.stdout is not None
-                keep_ids = _screen_candidates(proc.stdout, merged[0], slices[0][1] if slices else 0,
-                                              min_screen_span, self.policy["min_mapq"], self.MAX_SCREEN_CANDIDATES,
-                                              pad, targets=targets)
-                rc = proc.wait()
-            if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
-                raise RuntimeError("minimap2 reported a junction alignment error")
+            active_slices = [(key, lo, hi) for key, lo, hi in slices if hi > lo]
+            if slices and not active_slices:
+                keep_ids = set()
+            else:
+                if active_slices:
+                    with screen_ref.open('w') as output:
+                        for key, lo, hi in active_slices:
+                            output.write(f">{key}\n{seq[lo:hi]}\n")
+                with screen_err.open("wb") as errors, subprocess.Popen(
+                    screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True, **launch
+                ) as proc:
+                    assert proc.stdout is not None
+                    keep_ids = _screen_candidates(proc.stdout, merged[0], slices[0][1] if slices else 0,
+                                                  min_screen_span, self.policy["min_mapq"], self.MAX_SCREEN_CANDIDATES,
+                                                  pad, targets=targets)
+                    rc = proc.wait()
+                if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
+                    raise RuntimeError("minimap2 reported a junction alignment error")
             if not keep_ids:
                 pending.write_text("")
             else:
@@ -735,10 +804,14 @@ class BoundaryVerifier:
             paf_sha = digest(path)
             receipt_data = {"identity": identity, "sha256": paf_sha}
             atomic_json(receipt, receipt_data)
-            with lock_path.open('a+b') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                _atomic_link_or_copy(path, shared_paf)
-                atomic_json(shared_receipt, receipt_data)
+            if cache_writable:
+                try:
+                    with _cache_lock(lock_path, fcntl.LOCK_EX):
+                        _atomic_link_or_copy(path, shared_paf)
+                        atomic_json(shared_receipt, receipt_data)
+                except OSError as exc:
+                    if exc.errno not in _CACHE_READONLY_ERRNOS:
+                        raise
             return path
         finally:
             pending.unlink(missing_ok=True)
