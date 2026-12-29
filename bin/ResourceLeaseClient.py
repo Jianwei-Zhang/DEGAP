@@ -229,7 +229,7 @@ def request(stage, attempt, cpu, peak_bytes=256 << 20):
     state = os.environ.get('DEGAP_GAP_BUDGET')
     if state and stage in ('minimap2', 'overlap-mapping', 'hifiasm'):
         total, slots, _ = _gap_budget(state)
-        base = total // slots // (2 if _side_limit.get() else 1)
+        base = max(1, total // slots // 2) if _side_limit.get() else (total // slots)
         peak_bytes += max(0, positive(cpu) - base) * _EXTRA_THREAD_BYTES
     label = str(attempt)
     if len(label) > 512:
@@ -715,14 +715,35 @@ class _ForkChild:
             time.sleep(.01)
 
 
+def _flush_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
+
+
 def _owned_job(parent, cancel, result, proof, fn, args):
     import pickle
     _subreaper()
+    terminated = [False]
+
+    def _on_stop(_signum, _frame):
+        terminated[0] = True
+
+    prev_sig = {sig: signal.signal(sig, _on_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    if terminated[0]:
+        cancel.touch()
+        raise RuntimeError('Job guardian interrupted before launch')
     ready, writer = os.pipe()
     go, authorize = os.pipe()
+    _flush_stdio()
     pid = os.fork()
     if not pid:
         try:
+            for sig, handler in prev_sig.items():
+                signal.signal(sig, handler)
             os.close(ready)
             os.setsid()
             os.close(authorize)
@@ -734,13 +755,28 @@ def _owned_job(parent, cancel, result, proof, fn, args):
                 value = ('ok', fn(*args))
             except Exception as exc:
                 value = ('exception', exc)
-            pickle.dump(value, result); result.flush()
+            try:
+                payload = pickle.dumps(value)
+                if value[0] == 'exception':
+                    pickle.loads(payload)
+            except Exception:
+                if value[0] == 'exception':
+                    exc = value[1]
+                    payload = pickle.dumps(('exception', RuntimeError(f'{type(exc).__name__}: {exc}')))
+                else:
+                    raise
+            result.write(payload); result.flush()
+            _flush_stdio()
             os._exit(0)
         except BaseException:
+            _flush_stdio()
             os._exit(125)
     os.close(writer); os.close(go)
     try:
         with _exit_probe(pid) as probe:
+            while not select.select([ready], [], [], .05)[0]:
+                if terminated[0] or cancel.exists() or os.getppid() != parent or probe():
+                    raise RuntimeError('Lost worker before session setup')
             if os.read(ready, 1) != b'1':
                 raise RuntimeError('Lost worker before session setup')
             if sys.platform.startswith('linux'):
@@ -755,14 +791,14 @@ def _owned_job(parent, cancel, result, proof, fn, args):
                     if getattr(exited, "si_status", 0):
                         cancel.touch()  # no new admissions while draining a broken group
                     break
-                if cancel.exists() or os.getppid() != parent:
+                if terminated[0] or cancel.exists() or os.getppid() != parent:
                     break
                 time.sleep(.02)
     finally:
         os.close(ready); os.close(authorize)
         code = _drain(_ForkChild(pid), grace=4)
         proof[1] = 1
-    if code:
+    if code or terminated[0]:
         cancel.touch()
         raise RuntimeError(f'Job worker exited abruptly: {code}')
 
@@ -824,6 +860,7 @@ class OwnedJobs:
                 # Anonymous inherited fd: no recovery pickle on disk/by path.
                 buf = tempfile.TemporaryFile()
                 proof = self.ctx.RawArray("q", 2)
+                _flush_stdio()
                 p = self.ctx.Process(target=_owned_job, args=(os.getpid(),self.cancel,buf,proof,fn,args))
                 p.start()
                 self.active[f] = p, buf, proof

@@ -3,6 +3,8 @@ import multiprocessing
 import os
 from pathlib import Path
 import random
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -204,6 +206,114 @@ class PairedSearch(unittest.TestCase):
         os.environ['CGAT_RESOURCE_BROKER'] = '/broker'
         with leases.side_budget(4, 'private'), leases.standalone_assembly(100, 4) as fds:
             self.assertEqual(fds, ())  # broker remains the sole RAM authority
+        budget.write_text('8 8 1')
+        with leases.side_budget(4, 'private'):
+            req = leases.request('hifiasm', 'side1', 1, 100)
+            self.assertEqual(req['peak_bytes'], 100)
+
+    def test_child_crash_and_sigterm_drain_grandchildren_without_corrupting_checkpoint(self):
+        gc_pid = self.root / 'gc.pid'
+        def crash_left(family, directory):
+            if family.key == 'R':
+                subprocess.run(['sh', '-c', f'echo $$ > "{gc_pid}"; exec sleep 15'], check=True)
+            deadline = time.monotonic() + 5
+            while (not gc_pid.exists() or not gc_pid.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(.02)
+            os.kill(os.getpid(), signal.SIGKILL)
+        self.adapter._call = crash_left
+        with self.assertRaisesRegex(RuntimeError, 'Broken worker pool'):
+            self.run_pair(self.search(name='crash'))
+        pid = int(gc_pid.read_text().strip())
+        self.assertFalse(Path('/proc', str(pid)).exists())
+        s = self.search(name='crash')
+        self.assertEqual([i['family'] for i in s.pending], ['L', 'R'])
+        self.assertEqual((s.total_rounds, s.completed_attempts), (2, 0))
+        self.adapter._call = self.grow
+        self.run_pair(s)
+        self.assertEqual((s.completed_attempts, s.total_length), (2, 8))
+
+        # Guardian receiving SIGTERM must drain its setsid() worker and grandchildren.
+        gc_term = self.root / 'gc_term.pid'
+        guard_pid = self.root / 'guard.pid'
+        def hold_child(family, directory):
+            if family.key == 'L':
+                guard_pid.write_text(str(os.getppid()))
+                subprocess.run(['sh', '-c', f'echo $$ > "{gc_term}"; exec sleep 15'], check=True)
+            deadline = time.monotonic() + 5
+            while (not gc_term.exists() or not gc_term.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(.02)
+            os.kill(int(guard_pid.read_text().strip()), signal.SIGTERM)
+            time.sleep(15)
+        self.adapter._call = hold_child
+        with self.assertRaisesRegex(RuntimeError, 'Broken worker pool'):
+            self.run_pair(self.search(name='sigterm'), lambda *_: [])
+        self.assertFalse(Path('/proc', gc_term.read_text().strip()).exists())
+
+    def test_stdio_flush_across_fork_and_unpicklable_worker_exception(self):
+        class LocalError(Exception):
+            def __init__(self, a, b):
+                super().__init__(f'{a}:{b}')
+        def bad_left(family, directory):
+            if family.key == 'L':
+                raise LocalError('left', 42)
+            return self.grow(family, directory)
+        self.adapter._call = bad_left
+        with self.assertRaisesRegex(RuntimeError, 'LocalError: left:42'):
+            self.run_pair(self.search(name='unpicklable'))
+
+        script = (
+            "import sys; sys.path.insert(0, %r)\n"
+            "import ResourceLeaseClient as leases\n"
+            "sys.stdout.write('BEFORE_FORK\\n')\n"
+            "def work(tag):\n"
+            "    sys.stdout.write(f'CHILD_{tag}\\n')\n"
+            "    return tag\n"
+            "with leases.job_runtime('test-stdio-') as rt, leases.OwnedJobs(2, rt) as jobs:\n"
+            "    futs = [jobs.submit(work, t) for t in ('L', 'R')]\n"
+            "    for _ in futs: jobs.next_done()\n"
+            "    assert [f.result() for f in futs] == ['L', 'R']\n"
+        ) % str(Path(__file__).resolve().parents[1] / 'bin')
+        proc = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=True)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(lines.count('BEFORE_FORK'), 1)
+        self.assertIn('CHILD_L', lines)
+        self.assertIn('CHILD_R', lines)
+
+    def test_concurrent_ont_quality_cache_and_fai_read_store_across_paired_sides(self):
+        from ONTAssemblyReads import restore_fastq, source_contract
+        from ReadStore import FaiReadStore
+
+        fq = self.root / 'ont.fq'
+        fa = self.root / 'ont.fa'
+        reads = [('rL', 'ACGTACGTACGT', 'IIIIIIIIIIII'), ('rR', 'TGCATGCATGCA', 'JJJJJJJJJJJJ')]
+        fq.write_text(''.join(f'@{rid}\n{seq}\n+\n{qual}\n' for rid, seq, qual in reads))
+        fa.write_text(''.join(f'>{rid}\n{seq}\n' for rid, seq, _ in reads))
+        contract = source_contract([str(fq)])
+        cache_dir = self.root / 'ont-quality-cache'
+        store = FaiReadStore(fa, directory=self.root)
+        self.addCleanup(store.close)
+        self.adapter.base.readsDict = store
+        self.adapter.base.ont_readsDict = store
+        barrier = multiprocessing.get_context('fork').Barrier(2, timeout=6)
+
+        def concurrent_io(family, directory):
+            rid = 'rL' if family.key == 'L' else 'rR'
+            expected_qual = 'IIIIIIIIIIII' if family.key == 'L' else 'JJJJJJJJJJJJ'
+            barrier.wait()
+            rec = store[rid]
+            sel = directory / f'{rid}.fa'
+            sel.write_text(f'>{rid}\n{str(rec.seq)}\n')
+            out_fq = directory / f'{rid}.fq'
+            restore_fastq(str(sel), contract, str(out_fq), str(cache_dir))
+            fq_lines = out_fq.read_text().splitlines()
+            self.assertEqual(fq_lines[0], f'@{rid}')
+            self.assertEqual(fq_lines[1], str(rec.seq))
+            self.assertEqual(fq_lines[3], expected_qual)
+            return self.grow(family, directory)
+
+        self.adapter._call = concurrent_io
+        s = self.run_pair(self.search(2, name='ont_race'))
+        self.assertEqual((s.completed_attempts, s.total_length), (2, 8))
 
 
 class Polish(unittest.TestCase):
@@ -302,3 +412,42 @@ class Polish(unittest.TestCase):
         self.assertEqual(results[0], results[2])
         self.assertEqual(len(results[0]['a']), 30)
         self.assertEqual(stages, ['directbridge.polish_cand.hifi'] * 2 + ['directbridge.polish_recruit.hifi'])
+
+    def test_stage2_needy_names_noncontiguous_multi_gap_mapping_exact(self):
+        rng = random.Random(2026)
+        drafts = {g: ''.join(rng.choices('ACGT', k=2000)) for g in 'abcd'}
+        observed = []
+
+        def wave(jobs, threads, **kwargs):
+            for stage, ref, query, paf, *_ in jobs:
+                targets = [line for line in ref.read_text().splitlines() if line.startswith('>')]
+                observed.append((stage, targets))
+                if 'polish_cand' in stage:
+                    paf.write_text(self.hits('b0', 'cand_a_') + self.hits('b2', 'cand_c_'))
+                elif stage.endswith('.hifi'):
+                    # b1 -> gap b (partial coverage only), b3 -> gap d (full coverage)
+                    paf.write_text(self.hits('b1', 'hifi_b_', 400) + self.hits('b3', 'hifi_d_', 2000))
+                else:
+                    # Only b1 (gap b) remains needy for ONT
+                    paf.write_text(self.hits('b1', 'ont_b_', 2000))
+
+        def extract(_, ids, **kwargs):
+            return {rid: ('ACGT', i) for i, rid in enumerate(sorted(ids))}
+
+        pool = db._PolishPool()
+        pool.add('a', ((f'cand_a_{i}', (60, 2), ('ACGT', i)) for i in range(30)))
+        pool.add('c', ((f'cand_c_{i}', (60, 2), ('ACGT', 100 + i)) for i in range(30)))
+        with patch.object(db, '_run_minimap2_wave', wave), patch.object(db, '_extract_fasta_records', extract):
+            result = db._recruit_polishing_pointers(self.pools[::-1], drafts, {}, 4, self.root,
+                                                    candidate_pools={'hifi': pool})
+        self.assertEqual(observed, [
+            ('directbridge.polish_cand.hifi', ['>b0', '>b1', '>b2', '>b3']),
+            ('directbridge.polish_recruit.hifi', ['>b1', '>b3']),
+            ('directbridge.polish_recruit.ont', ['>b1']),
+        ])
+        self.assertTrue(all(p['id'].startswith('cand_a_') for p in result['a']))
+        self.assertTrue(all(p['id'].startswith('cand_c_') for p in result['c']))
+        self.assertTrue(all(p['id'].startswith('hifi_d_') for p in result['d']))
+        self.assertEqual({p['platform'] for p in result['d']}, {'hifi'})
+        self.assertEqual({p['id'].split('_')[0] for p in result['b']}, {'hifi', 'ont'})
+        self.assertTrue(all('_b_' in p['id'] for p in result['b']))

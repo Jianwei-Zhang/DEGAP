@@ -4119,7 +4119,7 @@ def scan(
         p1_hits_by_read.clear()
         # Keep the locus/score until Pass 2 has identified bridge molecules
         # (already used separately and ineligible for additional polishing).
-        ranked_polish = isinstance(_polish_candidates, _PolishPool)
+        ranked_polish = collect_polish and isinstance(_polish_candidates, _PolishPool)
         nominations = defaultdict(dict)
         for (gap, _strand), bucket in dual_buckets.items():
             _prune_top_k_dict(bucket, dual_cap)
