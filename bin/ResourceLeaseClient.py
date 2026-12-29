@@ -98,7 +98,13 @@ def _assembly_slots(directory):
                 reserved += positive(int(probe.read()))
             else:
                 free = path
-    return reserved, free if free is not None else directory / str(len(paths))
+    if free is None:
+        names = {path.name for path in paths}
+        idx = len(paths)
+        while str(idx) in names:
+            idx += 1
+        free = directory / str(idx)
+    return reserved, free
 
 
 @contextlib.contextmanager

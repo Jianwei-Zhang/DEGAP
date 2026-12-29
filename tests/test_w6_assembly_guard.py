@@ -222,3 +222,52 @@ class StandaloneAssemblyTests(unittest.TestCase):
             with leases.standalone_assembly(16 * GIB, 2) as fds:
                 self.assertEqual(fds, ())
             self.assertFalse((self.root / 'assembly-slots').exists())
+
+    def test_missing_readonly_and_flock_errors_fail_closed_and_noncontiguous_slots_safe(self):
+        import errno
+        with patch.object(db, '_available_memory_bytes', return_value=200 * GIB):
+            # Missing runtime directory fails closed.
+            with patch.dict(os.environ, {'DEGAP_ASSEMBLY_RUNTIME': str(self.root / 'missing')}):
+                with self.assertRaises(leases.AssemblyAdmissionError):
+                    with leases.standalone_assembly(16 * GIB, 2):
+                        self.fail('admitted with missing runtime dir')
+
+            # Read-only runtime directory fails closed (skip if running as root).
+            if os.geteuid() != 0:
+                ro = self.root / 'readonly'
+                ro.mkdir(mode=0o500)
+                self.addCleanup(lambda: ro.chmod(0o700))
+                with patch.dict(os.environ, {'DEGAP_ASSEMBLY_RUNTIME': str(ro)}):
+                    with self.assertRaises(leases.AssemblyAdmissionError):
+                        with leases.standalone_assembly(16 * GIB, 2):
+                            self.fail('admitted with read-only runtime dir')
+
+            # NFS/filesystem flock failures (ENOLCK / EOPNOTSUPP) fail closed.
+            for err in (errno.ENOLCK, errno.EOPNOTSUPP):
+                with patch.dict(os.environ, self.worker_env(8, self.root)), \
+                     patch('fcntl.flock', side_effect=OSError(err, 'lock unsupported')):
+                    with self.assertRaises(leases.AssemblyAdmissionError):
+                        with leases.standalone_assembly(16 * GIB, 2):
+                            self.fail('admitted despite flock error')
+
+            # Non-contiguous live slot file ('1' locked with no '0') must not collide.
+            nc = self.root / 'noncontig'
+            slots = nc / 'assembly-slots'
+            slots.mkdir(parents=True)
+            with (slots / '1').open('a+b') as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.write(str(16 * GIB).encode('ascii'))
+                held.flush()
+                with patch.dict(os.environ, {'DEGAP_ASSEMBLY_RUNTIME': str(nc)}):
+                    with leases.standalone_assembly(16 * GIB, 2) as fds:
+                        self.assertEqual(int(os.pread(fds[0], 64, 0)), 16 * GIB)
+
+            # Body TimeoutExpired / OSError must propagate unchanged and release slot.
+            with patch.dict(os.environ, self.worker_env(8, self.root)), \
+                 patch.object(leases.time, 'sleep', side_effect=AssertionError('stranded slot')):
+                for body_exc in (subprocess.TimeoutExpired('hifiasm', 3600), OSError(errno.ENOENT, 'missing')):
+                    with self.assertRaises(type(body_exc)):
+                        with leases.standalone_assembly(16 * GIB, 2):
+                            raise body_exc
+                with leases.standalone_assembly(16 * GIB, 2):
+                    pass

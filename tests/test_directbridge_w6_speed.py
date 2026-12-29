@@ -109,6 +109,17 @@ class DualCandidates(ScanFixture):
         self.assertEqual(self.screen(pair('a', matches=1800) + pair('z')), {'z'})
         self.assertEqual(self.screen(pair('a') + pair('z', span=2100)), {'z'})
         self.assertFalse(self.screen([hit('x', 'L'), hit('x', 'R', strand='-')]))
+        # A higher-MAPQ merely-qualified hit must never overwrite a lower-MAPQ
+        # strong (unambiguous) hit on the same (gap, strand, side), in any order.
+        strong_vs_qual = [
+            hit('keep', 'L', mq=5, span=2000),  # unambiguous at qs=0..2000 -> strong
+            hit('keep', 'L', mq=18, span=2000, insert=0).replace('\t0\t2000\t', '\t4000\t6000\t'),
+            hit('keep', 'L', gap=1, mq=18, span=2000, insert=0).replace('\t0\t2000\t', '\t4000\t6000\t'),
+            hit('keep', 'R', mq=15, span=2000, insert=5000),
+            hit('keep', 'R', gap=1, mq=15, span=2000, insert=5000),
+        ]
+        for order in (strong_vs_qual, list(reversed(strong_vs_qual))):
+            self.assertEqual(self.screen(order), {'keep'})
 
     @patch.object(db, 'MAX_DUAL_CANDIDATES_PER_GAP_STRAND', 1)
     def test_polish_union_without_edge_only_and_additive_one_side(self):
