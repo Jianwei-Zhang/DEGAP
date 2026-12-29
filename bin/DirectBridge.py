@@ -4907,8 +4907,20 @@ def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, p
 
 
 def _edge_single(row):
-    return row["platform"] == "hifi" and all(
-        a["bp"] >= 5000 and a["identity"] >= 0.985 for a in row["anchors"]
+    anchors = row["anchors"]
+    if len(anchors) != 2:
+        return False
+    if row["platform"] == "hifi":
+        if not all(a["identity"] >= 0.985 for a in anchors):
+            return False
+        shortest = min(a["bp"] for a in anchors)
+        return shortest >= 5000 or (
+            shortest >= 4000 and sum(a["bp"] for a in anchors) >= 10000
+            and all(a.get("clip", 999) <= 200 for a in anchors)
+        )
+    return row["platform"] == "ont" and all(
+        a["bp"] >= 7000 and a["identity"] >= 0.99 and a.get("clip", 999) <= 50
+        for a in anchors
     )
 
 
@@ -4952,13 +4964,27 @@ def _choose_reads_pool(rows, *, rescue):
             and a.get("clip", 999) <= 100
         )
 
+    def strong_pair(anchors):
+        if len(anchors) != 2:
+            return False
+        if all(_anchor_strong(a) for a in anchors):
+            return True
+        # Only a long, tightly projected opposite anchor can borrow uniqueness.
+        left, right = anchors
+        return any(
+            unique["mapq"] >= 50 and unique["bp"] >= 5000 and unique["identity"] >= 0.95
+            and other["mapq"] >= 20 and other["bp"] >= 10000
+            and other["identity"] >= 0.97 and other.get("clip", 999) <= 50
+            for unique, other in ((left, right), (right, left))
+        )
+
     if rescue:
         peak = max(map(len, clusters), default=0)
         eligible = [g for g in clusters if len(g) == peak]
         if len(eligible) != 1 or (peak == 1 and not _edge_single(eligible[0][0])):
             return None
     else:
-        eligible = [g for g in clusters if len(g) > 1 or all(_anchor_strong(a) for a in g[0]["anchors"])]
+        eligible = [g for g in clusters if len(g) > 1 or strong_pair(g[0]["anchors"])]
     if not eligible:
         return None
     best = min(eligible, key=priority)
@@ -6381,7 +6407,7 @@ def read_bridge(search, base, wings):
         )
         if seed.get("anchor_mode") == EDGE_RESCUE:
             evidence["anchor_mode"] = EDGE_RESCUE
-            evidence["selection_reason"] = "Unique leading length band by independent molecules or sole strong HiFi"
+            evidence["selection_reason"] = "Unique leading length band by independent molecules or sole strong HiFi/ONT read"
         originals = tuple(next(fasta(path))[1] for path in (base.seqleft, base.seqright))
         if seed["length"] > 0:
             # Mapping may use cropped gap-facing windows; assess/hash the original inputs.

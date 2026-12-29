@@ -552,6 +552,87 @@ if __name__=='__main__':
 
 
 class InwardTandemTests(unittest.TestCase):
+    @staticmethod
+    def plan(rid, tip=10329, side="R", probes=5, length=10000, identity=98.0, array=366):
+        return dict(read_id=rid, end_type=side, number=1, unique_probes=list(range(probes)),
+                    net=500, array=dict(distal_array_bp=array, distal_offset=0),
+                    alignment=dict(ref_len=50000, e1=50000-tip, s1=tip+1,
+                                   len1=length, len2=length, identity=identity))
+
+    def test_breakpoint_consensus_negative_controls(self):
+        a = self.plan('a')
+        b = self.plan('b')
+        for other in (self.plan('a'), self.plan('b', probes=4), self.plan('b', identity=97.99),
+                      self.plan('b', length=9999), self.plan('b', array=0), self.plan('b', side='L'),
+                      self.plan('b', tip=10380), dict(b, net=50, array=dict(distal_array_bp=30, distal_offset=50))):
+            with self.subTest(other=other):
+                self.assertIsNone(T._tandem_consensus([a, other], set(), 'R'))
+        for tip in (0, 25001):
+            self.assertIsNone(T._tandem_consensus([self.plan(r, tip) for r in 'ab'], set(), 'R'))
+        self.assertIsNone(T._tandem_consensus([a], set(), 'R'))
+        self.assertIsNone(T._tandem_consensus([a, b], {'a'}, 'R'))
+        self.assertIsNone(T._tandem_consensus([a, b, self.plan('c', 10500), self.plan('d', 10500)], set(), 'R'))
+        self.assertIsNone(T._tandem_consensus([a, self.plan('b', 10379), self.plan('c', 10429)], set(), 'R'))
+
+    def test_complete_breakpoint_band_and_deterministic_selection(self):
+        for side in 'LR':
+            plans = [self.plan('z', 25000, side, length=12000), self.plan('b', 24950, side),
+                     self.plan('a', 24960, side, length=12000), self.plan('outlier', 100, side, array=900)]
+            for rows in (plans, plans[::-1]):
+                winner = T._tandem_consensus(rows, set(), side)
+                self.assertEqual(winner['read_id'], 'a')
+                self.assertEqual(winner['cluster_supporting_read_ids'], ['a', 'b', 'z'])
+                self.assertEqual(winner['tip_trim_bp'], 24960)
+
+    @unittest.skipUnless(TOOLS and shutil.which('rg'), 'minimap2 and rg required')
+    def test_round_zero_noisy_ont_tandem_publication_and_resume(self):
+        from TandemTail import rc, seal
+        core = 'C' + ''.join(random.Random(171).choices('ACGT', k=12000)) + 'C'
+        reference = core + 'TTA' * 3443
+        graft = 'TTA' * 250 + dna(10000, 199)
+        best = core + graft + 'TTAGGG' * 120
+        other = core + graft[:1000] + 'GACC' + graft[1004:] + 'TTAGGG' * 100
+        for side, orient in (('R', str), ('L', rc)):
+            with self.subTest(side=side), tempfile.TemporaryDirectory() as tmp:
+                name = 'chr.' + side
+                work = Path(tmp) / name
+                work.mkdir()
+                (work / 'ONT.reads.stat').touch()
+                for filename in ('source.genome.fa', 'seed.fa'):
+                    write_fasta(work / filename, [('chr', orient(reference))])
+                write_fasta(work / 'telo.reads.fa', [('z', orient(best + 'C' * 17)), ('a', orient(other)),
+                                                    ('noise', orient(core + dna(12000, 17)))])
+                manager = S.DirectConnectionChecker(Path(tmp), [name], {name: work}, max_workers=1, motif='TTAGGG')
+                result = manager.run_checks()[name]
+                self.assertTrue(result['success'], result)
+                check = work / 'direct.check'
+                receipt = json.loads((check / 'telomere-check.json').read_text())
+                info = receipt['connection_info']
+                self.assertEqual(info, receipt['connection'])
+                self.assertEqual(info['method'], 'isolated_tandem_replacement')
+                self.assertEqual(info['support_tier'], 'multi_molecule')
+                self.assertEqual(info['supporting_read_ids'], ['a', 'z'])
+                self.assertEqual(info['tip_trim_bp'], 10329)
+                self.assertEqual(info['leader_trim_bp'], 17)
+                self.assertEqual(info['novel_bases'], len(best) - len(reference))
+                plan = info['tandem_plan']
+                self.assertEqual(plan['tip_trim_bp'], 10329)
+                self.assertGreaterEqual(len(plan['unique_probes']), 5)
+                self.assertEqual(plan['cluster_supporting_read_ids'], ['a', 'z'])
+                self.assertEqual(plan['supporting_read_ids'], ['z'])
+                self.assertEqual(plan['spanning_molecules'], 3)
+                evidence = json.loads((check / 'tandem-alternatives.json').read_text())
+                self.assertEqual(evidence['sha256'], seal(evidence['plans']))
+                self.assertEqual(len({p['payload_sha256'] for p in evidence['plans']}), 2)
+                self.assertEqual(str(SeqIO.read(work / 'linker.fa', 'fasta').seq), orient(best))
+                self.assertIn('Connection Method: isolated_tandem_replacement', (work / 'linker.info').read_text())
+                self.assertIn('Chromosome Sequence Retained At Join: No', (check / 'direct.check.log').read_text())
+                resumed = S.extend_single_chr_end(name, work, Path(tmp), 10, 41, 1, 500,
+                                                  max_rounds=0, motif='TTAGGG')
+                self.assertEqual(resumed['connection_info'], info)
+                disabled = S.check_single_chr_end(name, work, motif='TTAGGG', isolated_tandem=False)
+                self.assertIn('Changed published telomere check contract', disabled['error'])
+
     def test_two_end_coordinate_liftover_and_no_internal_only_motif(self):
         from TelomereEvidence import tandem_target, verified_target_sequence
         from TandemTail import rc
@@ -626,7 +707,9 @@ class InwardTandemTests(unittest.TestCase):
                         self.assertEqual(
                             Path(result["linker_file"]).read_text().splitlines()[1], core + payload
                         )
-                    else:self.assertIsNone(result)
+                    else:
+                        self.assertIsNone(result)
+                        self.assertTrue(all(plan['delivery'] == 'diagnostic_only' for plan in plans))
 
 
 def _mutate_seq(seq, *, sub_rate=0.0, indel_rate=0.0, seed=1):

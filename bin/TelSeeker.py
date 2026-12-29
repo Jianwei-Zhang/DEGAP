@@ -16,7 +16,7 @@ class TelSeeker:
     TelSeeker main class - receives and validates parameters from DEGAP.py
     """
     
-    def __init__(self, parameter: list, kparameters: list):
+    def __init__(self, parameter: list, kparameters: list, *, isolated_tandem=True):
         """
         Initialize TelSeeker with parameters from DEGAP.py.
 
@@ -128,6 +128,7 @@ class TelSeeker:
             self.original_reads_info = parameter[18]
             self.ont_readsdict = parameter[19]
 
+        self.isolated_tandem = isolated_tandem
         # Parse k-mer parameters
         self.kmer_size = kparameters[0]
         self.kmer_num = kparameters[1]
@@ -680,6 +681,7 @@ class TelSeeker:
             '-t', str(self.thread),
             '--edge', str(self.edge),
             '--motif', str(self.motif),
+            '--isolated-tandem' if self.isolated_tandem else '--no-isolated-tandem',
         ]
 
         # Forward explicit kmer_filter state so TelSeekerPart2 honors --no-kmer-filter

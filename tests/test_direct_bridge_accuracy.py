@@ -109,6 +109,57 @@ class RescueTests(unittest.TestCase):
             self.assertIsNotNone(db.choose_reads([self.row("x", n), self.row("y", n + delta)]))
             self.assertIsNone(db.choose_reads([self.row("x", n), self.row("y", n + delta + 1)]))
 
+    def test_calibrated_edge_singletons_selection_and_delivery(self):
+        for platform, lengths, identities, clip, accept in (
+            ("hifi", (6451, 4747), (.9972, .9918), 0, True),
+            ("hifi", (3800, 4747), (.9972, .9918), 0, False),
+            ("hifi", (6000, 4000), (.985, .985), 200, True),
+            ("hifi", (5999, 4000), (.985, .985), 0, False),
+            ("hifi", (6500, 3999), (.985, .985), 0, False),
+            ("hifi", (6451, 4747), (.9972, .9918), 201, False),
+            ("ont", (7986, 7985), (.9934, .9956), 0, True),
+            ("ont", (7000, 7000), (.99, .99), 50, True),
+            ("ont", (6000, 6000), (.9934, .9956), 0, False),
+            ("ont", (7986, 7985), (.9934, .97), 0, False),
+            ("ont", (7986, 7985), (.9934, .9956), 100, False),
+        ):
+            with self.subTest(platform=platform, lengths=lengths, ids=identities, clip=clip):
+                row = self.row("a", platform=platform)
+                row["anchors"] = [dict(bp=n, identity=i, mapq=60, clip=c)
+                                  for n, i, c in zip(lengths, identities, (0, clip))]
+                self.assertEqual(db.choose_reads([row]) is not None, accept)
+                metrics = db.assess_read_bridge(row, [row], [], self.wings, self.insert, "unpolished")
+                self.assertEqual(metrics["edge_single"], accept)
+                self.assertEqual(metrics["decision"] == "pass", accept)
+                if accept:
+                    for veto in (dict(severe_dispersion=True),
+                                 dict(seed_top10_5mer_fraction=db.REPEAT_TOP_KMER_FRAC)):
+                        self.assertEqual(db._read_decision(dict(metrics, **veto), "unpolished")["reason"],
+                                         db.SLIPPAGE_REASON)
+
+    def test_asymmetric_ordinary_singleton_both_directions(self):
+        unique = dict(bp=10491, mapq=60, identity=.9665, clip=0)
+        other = dict(bp=24036, mapq=29, identity=.9906, clip=0)
+        row = self.row("a")
+        del row["anchor_mode"]
+        for left, right, accept in (
+            (unique, other, True), (other, unique, True),
+            (dict(unique, mapq=50, bp=5000, identity=.95),
+             dict(other, mapq=20, bp=10000, identity=.97, clip=50), True),
+            (dict(unique, mapq=40), other, False), (dict(unique, bp=4000), other, False),
+            (dict(unique, identity=.949), other, False), (unique, dict(other, bp=4000), False),
+            (unique, dict(other, clip=51), False), (unique, dict(other, identity=.969), False),
+            (unique, dict(other, mapq=19), False),
+        ):
+            with self.subTest(left=left, right=right):
+                row["anchors"] = [left, right]
+                self.assertEqual(db._has_usable_ordinary([row]), accept)
+                choice = db.choose_reads([row])
+                self.assertEqual(choice is not None, accept)
+                if choice:
+                    metrics = db.assess_read_bridge(*choice, self.wings, self.insert, "unpolished")
+                    self.assertEqual(metrics["decision"], "pass")
+
     def test_two_originals_and_polish_required(self):
         prepared = self.root / "processed_reads"
         prepared.mkdir()
@@ -162,6 +213,24 @@ class RescueTests(unittest.TestCase):
         self.assertEqual(row["anchors"][0]["target"][1], len(self.wings[0]))
         self.assertEqual(evidence["source"]["anchor_mode"], db.EDGE_RESCUE)
         self.assertTrue(evidence["assessment"]["edge_single"])
+
+    @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
+    def test_ultraclean_ont_single_survives_edge_mapping_and_final_delivery(self):
+        rng = random.Random(72)
+        left = "".join(rng.choices("ACGT", k=7986))
+        right = "".join(rng.choices("ACGT", k=7985))
+        read = left + self.insert + right
+        wings = (read + self.left + left, right + self.right + read)
+        for path, wing in zip((self.base.seqleft, self.base.seqright), wings):
+            path.write_text(">w\n" + wing + "\n")
+        pool = self.root / "ont.fa"
+        pool.write_text(">one\n" + read + "\n")
+        self.base.reads_info = {"working_ont": pool}
+        row, evidence = db.read_bridge(self.search, self.base, wings)
+        self.assertEqual(row["seq"], self.insert)
+        self.assertTrue(evidence["assessment"]["edge_single"])
+        self.assertEqual(evidence["assessment"]["decision"], "pass")
+        self.assertIn("ONT", evidence["selection_reason"])
 
     @unittest.skipUnless(shutil.which("minimap2"), "minimap2 required")
     def test_ont_delivery_requires_polished_independent_molecules(self):

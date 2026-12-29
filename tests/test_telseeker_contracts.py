@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import importlib.util
 from pathlib import Path
 
@@ -79,6 +80,20 @@ class TelSeekerContractTests(unittest.TestCase):
             self.assertEqual(runner.tel_n, 80)
             self.assertEqual(runner.tel_r, 0.7)
             self.assertEqual(runner.tel_mm, 1)
+
+    def test_round_zero_tandem_default_and_opt_out(self):
+        from TelSeekerPart2 import parse_arguments
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.make_telseeker_parameter(Path(tmp))
+            for options, expected in (({}, True), ({"isolated_tandem": False}, False)):
+                cmd = TelSeeker(args, [41, 20, False], **options)._build_part2_command()
+                flag = "--isolated-tandem" if expected else "--no-isolated-tandem"
+                self.assertIn(flag, cmd)
+                with patch.object(sys, "argv", cmd[1:]):
+                    self.assertEqual(parse_arguments().isolated_tandem, expected)
+                cmd.remove(flag)
+                with patch.object(sys, "argv", cmd[1:]):
+                    self.assertTrue(parse_arguments().isolated_tandem)
 
     def test_step0_load_target_ends_writes_part2_input_file(self):
         with tempfile.TemporaryDirectory() as tmp:

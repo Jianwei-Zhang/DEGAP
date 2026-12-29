@@ -173,4 +173,13 @@ def verified_target_sequence(plan, reference, query):
     linked = reference[:t] + payload if side == "R" else payload + reference[t:]
     if len(linked) - len(reference) != plan["net"] or plan["net"] <= 0:
         raise ValueError("Invalid telomere net growth")
+    if "tip_trim_bp" in plan:
+        tip = len(reference) - t if side == "R" else t
+        if tip != plan["tip_trim_bp"] or not 0 < tip <= 25000:
+            raise ValueError("Tandem breakpoint disagrees with certified replacement cut")
+        leader = plan["leader_trim_bp"]
+        if leader:
+            if not 0 < leader <= 200 or leader != plan["array"]["distal_offset"] or leader >= plan["net"]:
+                raise ValueError("Invalid telomere distal leader trim")
+            linked = linked[:-leader] if side == "R" else linked[leader:]
     return linked
