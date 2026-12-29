@@ -698,6 +698,11 @@ def nucmer_thread_options(executable, executable_hash):
 
 def _tandem_consensus(plans, conflicting_ids, end_type):
     """Require one unambiguous breakpoint band, not an identical noisy payload."""
+    def molecule_key(read_id):
+        name = str(read_id).split()[0]
+        parts = name.split("/")
+        return "/".join(parts[:2]) if len(parts) >= 3 and parts[1].isdigit() else name
+
     def rank(plan):
         a = plan["alignment"]
         return (-plan["array"]["distal_array_bp"], -min(a["len1"], a["len2"]),
@@ -711,9 +716,13 @@ def _tandem_consensus(plans, conflicting_ids, end_type):
         tip = a["ref_len"] - a["e1"] if end_type == "R" else a["s1"] - 1
         offset = plan["array"]["distal_offset"]
         leader = offset if 0 < offset <= 200 else 0
+        # Grafted payload length beyond the replacement cut equals net + tip;
+        # trimming a long misassembled tandem tail can yield net <= 0 while still
+        # delivering a positive telomere-capped graft after leader trimming.
+        novel_outward_bp = plan["net"] + tip
         if (0 < tip <= 25000 and len(set(plan["unique_probes"])) >= 5
                 and min(a["len1"], a["len2"]) >= 10000 and a["identity"] >= 98.0
-                and plan["array"]["distal_array_bp"] > 0 and plan["net"] > leader):
+                and plan["array"]["distal_array_bp"] > 0 and novel_outward_bp > leader):
             rid = plan["read_id"]
             if rid not in by_id or rank(plan) < rank(by_id[rid]):
                 by_id[rid] = dict(plan, tip_trim_bp=tip, leader_trim_bp=leader)
@@ -726,7 +735,7 @@ def _tandem_consensus(plans, conflicting_ids, end_type):
         if not bands or plan["tip_trim_bp"] - bands[-1][-1]["tip_trim_bp"] > 50:
             bands.append([])
         bands[-1].append(plan)
-    supported = [band for band in bands if len(band) >= 2]
+    supported = [band for band in bands if len({molecule_key(p["read_id"]) for p in band}) >= 2]
     if len(supported) != 1:
         return None
     cluster = supported[0]

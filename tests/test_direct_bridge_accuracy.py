@@ -399,3 +399,151 @@ class RescueTests(unittest.TestCase):
                 found = db.scan_libraries(pools, {"g": self.wings}, 500, None, 2, self.root, parallel=parallel)
                 self.assertEqual(found["g"], [{"id": "normal"}])
             wave.assert_not_called()
+
+    def test_read_bridge_polishing_reads_not_rescanned_by_scan_libraries(self):
+        import json
+
+        rng = random.Random(20261229)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        wL = dna(11000)
+        wR = dna(11000)
+        ins = dna(4000)
+        cand_seq = wL + ins + wR
+        polish_seqs = [wL[-1500:] + ins + wR[:1500] for _ in range(5)]
+        for path, seq in zip((self.base.seqleft, self.base.seqright), (wL, wR)):
+            path.write_text(">w\n" + seq + "\n")
+        prepared = self.root / "processed_reads"
+        prepared.mkdir()
+        ont_pool = prepared / "ont_reads.fa"
+        hifi_pool = prepared / "hifi_reads.fa"
+        ont_pool.write_text(f">span1\n{cand_seq}\n")
+        hifi_pool.write_text("".join(f">pol{i}\n{s}\n" for i, s in enumerate(polish_seqs)))
+        ont_off = dict((k, off) for k, _, off in db.located_fasta(ont_pool))
+        hifi_off = dict((k, off) for k, _, off in db.located_fasta(hifi_pool))
+
+        plan_path = self.root / "read-bridge-plan.json"
+        plan_path.write_text(json.dumps({
+            "schema": "degap-read-bridge-plan-v2",
+            "wings": [db.sha(wL), db.sha(wR)],
+            "pools": {
+                "ont": db._pool_binding(ont_pool),
+                "hifi": db._pool_binding(hifi_pool),
+            },
+            "candidates": [{
+                "id": "span1",
+                "platform": "ont",
+                "start": len(wL),
+                "end": len(wL) + len(ins),
+                "strand": "+",
+                "length": len(ins),
+                "sha256": db.sha(ins),
+                "record_offset": ont_off["span1"],
+                "molecule_sha256": db.sha(cand_seq),
+                "molecule_length": len(cand_seq),
+                "anchors": [
+                    dict(bp=10500, identity=0.9901, mapq=60, clip=0),
+                    dict(bp=10500, identity=0.9954, mapq=60, clip=0),
+                ],
+            }],
+            "polishing_reads": [
+                {
+                    "platform": "hifi",
+                    "id": f"pol{i}",
+                    "record_offset": hifi_off[f"pol{i}"],
+                    "sha256": db.sha(s),
+                    "pool": "working",
+                }
+                for i, s in enumerate(polish_seqs)
+            ],
+        }))
+        self.base.read_bridge_plan = str(plan_path)
+        seen_polish_local = {}
+
+        def fake_polish(seed, group, local, *args, **kwargs):
+            seen_polish_local.update(local)
+            return seed["seq"], "racon"
+
+        with patch.object(db, "scan_libraries", side_effect=AssertionError("polishing_reads must never be re-scanned")), \
+             patch.object(db, "polish", side_effect=fake_polish):
+            out = db.read_bridge(self.search, self.base, (wL, wR))
+
+        self.assertIsNotNone(out)
+        cand, evidence = out
+        self.assertEqual(cand["id"], "span1")
+        self.assertEqual(evidence["assessment"]["decision"], "pass")
+        for i in range(len(polish_seqs)):
+            self.assertIn(("hifi", f"pol{i}"), seen_polish_local)
+        self.assertIn(("ont", "span1"), seen_polish_local)
+
+    def test_read_bridge_unverified_negative_overlap_cannot_shadow_positive_bridge(self):
+        import json
+
+        rng = random.Random(20261230)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        # Completely distinct left/right flanks -> NO genuine negative overlap exists!
+        wL = dna(11000)
+        wR = dna(11000)
+        ins = dna(6000)
+        pos_seq = wL + ins + wR
+        fake_neg_seq = wL + dna(1200) + wR
+        for path, seq in zip((self.base.seqleft, self.base.seqright), (wL, wR)):
+            path.write_text(">w\n" + seq + "\n")
+        prepared = self.root / "processed_reads"
+        prepared.mkdir()
+        ont_pool = prepared / "ont_reads.fa"
+        ont_pool.write_text(f">bad_neg\n{fake_neg_seq}\n>good_pos\n{pos_seq}\n")
+        offs = dict((k, off) for k, _, off in db.located_fasta(ont_pool))
+
+        neg_slice = fake_neg_seq[len(wL):len(wL) + 1200]
+        plan_path = self.root / "read-bridge-plan.json"
+        plan_path.write_text(json.dumps({
+            "schema": "degap-read-bridge-plan-v2",
+            "wings": [db.sha(wL), db.sha(wR)],
+            "pools": {"ont": db._pool_binding(ont_pool)},
+            "candidates": [
+                {
+                    "id": "bad_neg",
+                    "platform": "ont",
+                    "start": len(wL),
+                    "end": len(wL) + 1200,
+                    "strand": "+",
+                    "length": -1200,
+                    "right_trim": 1200,
+                    "left_overlap": 1200,
+                    "sha256": db.sha(neg_slice),
+                    "record_offset": offs["bad_neg"],
+                    "molecule_sha256": db.sha(fake_neg_seq),
+                    "molecule_length": len(fake_neg_seq),
+                    "anchors": [
+                        dict(bp=10500, identity=0.99, mapq=60, clip=0),
+                        dict(bp=10500, identity=0.99, mapq=60, clip=0),
+                    ],
+                },
+                {
+                    "id": "good_pos",
+                    "platform": "ont",
+                    "start": len(wL),
+                    "end": len(wL) + len(ins),
+                    "strand": "+",
+                    "length": len(ins),
+                    "sha256": db.sha(ins),
+                    "record_offset": offs["good_pos"],
+                    "molecule_sha256": db.sha(pos_seq),
+                    "molecule_length": len(pos_seq),
+                    "anchors": [
+                        dict(bp=10400, identity=0.9901, mapq=60, clip=0),
+                        dict(bp=10800, identity=0.9954, mapq=60, clip=0),
+                    ],
+                },
+            ],
+            "polishing_reads": [],
+        }))
+        self.base.read_bridge_plan = str(plan_path)
+        with patch.object(db, "polish", side_effect=lambda seed, *a, **kw: (seed["seq"], "unpolished")):
+            out = db.read_bridge(self.search, self.base, (wL, wR))
+
+        self.assertIsNotNone(out, "Unverified negative overlap must not shadow valid positive bridge")
+        cand, evidence = out
+        self.assertEqual(cand["id"], "good_pos")
+        self.assertEqual(cand["length"], len(ins))
+        self.assertEqual(evidence["assessment"]["decision"], "pass")

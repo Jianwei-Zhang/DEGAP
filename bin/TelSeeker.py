@@ -853,7 +853,7 @@ class TelSeeker:
                 info['connection_type'] = 'extension'
 
             info['support_tier'] = fields.get('Support Tier','NA')
-            if info['connection_type'] in ('direct','direct_single_best'):
+            if info['connection_type'] in ('direct','direct_single_best','isolated_tandem_replacement'):
                 info['round_num'] = '0'
             elif 'Extension Rounds' in fields:
                 info['round_num'] = fields['Extension Rounds']
@@ -1094,7 +1094,7 @@ class TelSeeker:
         extended_yes = sum(1 for r in results if r['extended'] == 'yes')
         extended_no = total - extended_yes
         
-        direct = sum(1 for r in results if r['connection_type'] in ('direct','direct_single_best'))
+        direct = sum(1 for r in results if r['connection_type'] in ('direct','direct_single_best','isolated_tandem_replacement'))
         extension = sum(1 for r in results if r['connection_type'] == 'extension')
         
         print(f"\n[Step 3/4] Summary Statistics:")

@@ -564,15 +564,183 @@ class InwardTandemTests(unittest.TestCase):
         b = self.plan('b')
         for other in (self.plan('a'), self.plan('b', probes=4), self.plan('b', identity=97.99),
                       self.plan('b', length=9999), self.plan('b', array=0), self.plan('b', side='L'),
-                      self.plan('b', tip=10380), dict(b, net=50, array=dict(distal_array_bp=30, distal_offset=50))):
+                      self.plan('b', tip=10380),
+                      dict(b, net=50 - 10329, array=dict(distal_array_bp=30, distal_offset=50))):
             with self.subTest(other=other):
                 self.assertIsNone(T._tandem_consensus([a, other], set(), 'R'))
         for tip in (0, 25001):
             self.assertIsNone(T._tandem_consensus([self.plan(r, tip) for r in 'ab'], set(), 'R'))
         self.assertIsNone(T._tandem_consensus([a], set(), 'R'))
         self.assertIsNone(T._tandem_consensus([a, b], {'a'}, 'R'))
+        # Two PacBio subreads from the same ZMW are one physical molecule, not independent support.
+        self.assertIsNone(T._tandem_consensus(
+            [self.plan('movie/12345/0_5000'), self.plan('movie/12345/5000_10000')], set(), 'R'))
         self.assertIsNone(T._tandem_consensus([a, b, self.plan('c', 10500), self.plan('d', 10500)], set(), 'R'))
         self.assertIsNone(T._tandem_consensus([a, self.plan('b', 10379), self.plan('c', 10429)], set(), 'R'))
+
+    def test_mishima_real_cases_and_shorter_tandem_replacement(self):
+        from TelomereEvidence import tandem_target, verified_target_sequence
+        from TandemTail import rc
+        import TelSeeker as TS
+        import TelSeekerVisualizer as TV
+
+        # Replay 06_Mishima-AB NC_141027.1.R (4 ONT reads, tip=10329, net < 0)
+        nc27 = [
+            dict(read_id=f'ont27_{i}', end_type='R', number=i + 1,
+                 unique_probes=[f'P{j:030d}' for j in range(probes)],
+                 net=graft - 10329,
+                 array=dict(distal_array_bp=arr, distal_offset=off),
+                 alignment=dict(ref_len=928129, e1=917800, s1=917800 - length + 1,
+                                len1=length, len2=length, identity=ident))
+            for i, (length, ident, probes, arr, off, graft) in enumerate((
+                (11100, 99.30, 28, 54, 32, 800),
+                (22400, 99.45, 30, 720, 35, 1200),
+                (35589, 99.54, 32, 1962, 37, 2100),
+                (18900, 99.41, 29, 410, 34, 1500),
+            ))
+        ]
+        win27 = T._tandem_consensus(nc27, set(), 'R')
+        self.assertIsNotNone(win27)
+        self.assertEqual(win27['read_id'], 'ont27_2')
+        self.assertEqual(win27['tip_trim_bp'], 10329)
+        self.assertEqual(win27['leader_trim_bp'], 37)
+        self.assertEqual(win27['cluster_supporting_read_ids'], ['ont27_0', 'ont27_1', 'ont27_2', 'ont27_3'])
+
+        # Replay 06_Mishima-AB NC_141034.1.R (2 ONT reads, tip=10304, net < 0)
+        nc34 = [
+            dict(read_id='ont34_a', end_type='R', number=1,
+                 unique_probes=[f'Q{j:030d}' for j in range(11)],
+                 net=900 - 10304, array=dict(distal_array_bp=174, distal_offset=13),
+                 alignment=dict(ref_len=928129, e1=917825, s1=917825 - 22088 + 1,
+                                len1=22088, len2=22088, identity=99.32)),
+            dict(read_id='ont34_b', end_type='R', number=2,
+                 unique_probes=[f'Q{j:030d}' for j in range(11)],
+                 net=1100 - 10304, array=dict(distal_array_bp=366, distal_offset=0),
+                 alignment=dict(ref_len=928129, e1=917825, s1=917825 - 34956 + 1,
+                                len1=34956, len2=34956, identity=99.77)),
+        ]
+        win34 = T._tandem_consensus(nc34, set(), 'R')
+        self.assertIsNotNone(win34)
+        self.assertEqual(win34['read_id'], 'ont34_b')
+        self.assertEqual(win34['tip_trim_bp'], 10304)
+        self.assertEqual(win34['leader_trim_bp'], 0)
+        self.assertEqual(win34['cluster_supporting_read_ids'], ['ont34_a', 'ont34_b'])
+
+        # Shorter replacement of a 12 kb misassembled non-telomeric tandem tail with an ~8 kb real telomere (net < 0)
+        core = 'C' + ''.join(random.Random(219).choices('ACGT', k=12000)) + 'C'
+        tail = 'TTA' * 4000  # 12,000 bp misassembled tandem tail
+        reference = core + tail
+        # Graft is ~8 kb (< 12 kb tail) with a 35 bp distal leader and a 1,800 bp canonical telomere
+        graft = 'TTA' * 200 + dna(5600, 301) + 'TTAGGG' * 300
+        read_with_leader = core + graft + 'C' * 35
+        for side, orient in (('R', str), ('L', rc)):
+            with self.subTest(side=side):
+                ref_s = orient(reference)
+                qry_s = orient(read_with_leader)
+                s1 = 1 if side == 'R' else len(tail) + 1
+                e1 = len(core) if side == 'R' else len(ref_s)
+                s2 = 1 if side == 'R' else len(graft) + 35 + 1
+                e2 = len(core) if side == 'R' else len(qry_s)
+                aln = dict(end_type=side, identity=99.4, ref_len=len(ref_s), qry_len=len(qry_s),
+                           s1=s1, e1=e1, s2=s2, e2=e2, len1=len(core), len2=len(core))
+                plan = tandem_target(ref_s, qry_s, aln, 'TTAGGG', 500)
+                self.assertIsNotNone(plan)
+                self.assertLess(plan['net'], 0)
+                self.assertEqual(plan['array']['distal_offset'], 35)
+                self.assertEqual(plan['array']['distal_array_bp'], 1800)
+                plan['tip_trim_bp'] = len(tail)
+                plan['leader_trim_bp'] = 35
+                linked = verified_target_sequence(plan, ref_s, qry_s)
+                self.assertEqual(linked, orient(core + graft))
+                self.assertLess(len(linked), len(ref_s))
+
+        # Never shorten a reference end that already carries a canonical terminal telomere
+        existing_tel_ref = core + 'TTAGGG' * 500
+        shorter_tel_read = core + 'TTAGGG' * 200
+        aln_tel = dict(end_type='R', identity=99.9, ref_len=len(existing_tel_ref),
+                       qry_len=len(shorter_tel_read), s1=1, e1=len(core), s2=1, e2=len(core),
+                       len1=len(core), len2=len(core))
+        self.assertIsNone(tandem_target(existing_tel_ref, shorter_tel_read, aln_tel, 'TTAGGG', 500))
+
+        # Summary & visualizer recognize isolated_tandem_replacement cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            info_path = Path(tmp) / 'linker.info'
+            info_path.write_text(
+                'Chromosome End: NC_141027.1.R\n'
+                'Connection Method: isolated_tandem_replacement\n'
+                'Support Tier: multi_molecule\n'
+                'Status: Direct connection found\n'
+                'Extension Rounds: 0\n'
+                'Tip Trim: 10329 bp\n'
+                'Net Growth: -8367 bp\n'
+                'Connected Read: ont27_2\n'
+            )
+            ts = TS.TelSeeker.__new__(TS.TelSeeker)
+            parsed = ts._parse_linker_info(info_path)
+            self.assertEqual(parsed['connection_type'], 'isolated_tandem_replacement')
+            self.assertEqual(parsed['round_num'], '0')
+            self.assertEqual(parsed['support_tier'], 'multi_molecule')
+            self.assertEqual(parsed['connected_read'], 'ont27_2')
+            vis_info = TV.parse_linker_info(info_path)
+            self.assertEqual(vis_info['connection_type'], 'Direct (Tandem)')
+            self.assertEqual(vis_info['round_num'], '0')
+            part3_dir = Path(tmp) / 'part3'
+            part3_dir.mkdir()
+            (part3_dir / 'check_part2_jobs.csv').write_text(
+                'Chr_end,Extended,Connected_read,Round_num,Connection_type,Support_tier\n'
+                'NC_141027.1.R,yes,ont27_2,0,isolated_tandem_replacement,multi_molecule\n'
+            )
+            stats = TV.parse_part3_integration(part3_dir)
+            self.assertEqual(stats['direct_connections'], 1)
+            self.assertEqual(stats['extended_ends'], 1)
+
+    @unittest.skipUnless(TOOLS and shutil.which('rg'), 'minimap2 and rg required')
+    def test_round_zero_shorter_tandem_replacement_end_to_end(self):
+        from TandemTail import rc
+        core = 'C' + ''.join(random.Random(223).choices('ACGT', k=12000)) + 'C'
+        tail = 'TTA' * 4000  # 12,000 bp misassembled tandem tail
+        reference = core + tail
+        # Real telomere beyond breakpoint is shorter than the 12 kb redundant tail (~8 kb < 12 kb)
+        graft = 'TTA' * 200 + dna(5600, 307) + 'TTAGGG' * 300
+        best = core + graft
+        other_graft = 'TTA' * 200 + dna(5600, 307)
+        other = core + other_graft[:1000] + 'GACC' + other_graft[1004:] + 'TTAGGG' * 250
+        for side, orient in (('R', str), ('L', rc)):
+            with self.subTest(side=side), tempfile.TemporaryDirectory() as tmp:
+                name = 'chr.' + side
+                work = Path(tmp) / name
+                work.mkdir()
+                (work / 'ONT.reads.stat').touch()
+                for filename in ('source.genome.fa', 'seed.fa'):
+                    write_fasta(work / filename, [('chr', orient(reference))])
+                write_fasta(work / 'telo.reads.fa', [
+                    ('z', orient(best + 'C' * 35)),
+                    ('a', orient(other)),
+                ])
+                manager = S.DirectConnectionChecker(Path(tmp), [name], {name: work}, max_workers=1, motif='TTAGGG')
+                result = manager.run_checks()[name]
+                self.assertTrue(result['success'], result)
+                receipt = json.loads((work / 'direct.check' / 'telomere-check.json').read_text())
+                info = receipt['connection']
+                self.assertEqual(info['method'], 'isolated_tandem_replacement')
+                self.assertEqual(info['support_tier'], 'multi_molecule')
+                self.assertEqual(info['tip_trim_bp'], len(tail))
+                self.assertEqual(info['leader_trim_bp'], 35)
+                self.assertEqual(info['novel_bases'], len(best) - len(reference))
+                self.assertLess(info['novel_bases'], 0)
+                linker_seq = str(SeqIO.read(work / 'linker.fa', 'fasta').seq)
+                self.assertEqual(linker_seq, orient(best))
+                self.assertLess(len(linker_seq), len(reference))
+                # Verify CGAT retained-seed + positive-graft invariant on both L and R
+                retained = len(reference) - info['tip_trim_bp']
+                if side == 'R':
+                    self.assertEqual(info['alignment']['e1'], retained)
+                    self.assertEqual(linker_seq[:retained], orient(reference)[:retained])
+                    self.assertEqual(linker_seq[retained:], orient(graft))
+                else:
+                    self.assertEqual(info['alignment']['s1'], info['tip_trim_bp'] + 1)
+                    self.assertEqual(linker_seq[-retained:], orient(reference)[info['tip_trim_bp']:])
+                    self.assertEqual(linker_seq[:-retained], orient(graft))
 
     def test_complete_breakpoint_band_and_deterministic_selection(self):
         for side in 'LR':
