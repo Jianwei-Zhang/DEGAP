@@ -460,6 +460,52 @@ class GrantTests(unittest.TestCase):
         self.assertEqual(code,0)
         self.assertTrue(marker.is_file())
 
+    def test_wide_gap_workers_queue_on_assembler_peak_not_worker_count(self):
+        # Use real request construction and socket admission, but no native
+        # process. The fixture broker's 24 GiB fits only one >=16 GiB peak.
+        self.server.socket.listen(32)
+        configs = self.root / '03.gap_filling'
+        configs.mkdir()
+        (configs / 'job_manager_config.json').write_text('{"jobs":[]}')
+        fa = self.root / 'reads.fa'
+        fa.write_text('>a\nACGT\n>b\nTGCA\n')
+
+        def supervise(command, *, req_dict, **kwargs):
+            self.assertEqual(req_dict['stage'], 'hifiasm')
+            self.assertEqual(req_dict['peak_bytes'], hifiasm_peak_bytes([fa]))
+            grant = self.client.acquire(req_dict, timeout_seconds=10)
+            try:
+                self.assertTrue(self.server.queued_event.wait(5))
+                self.assertEqual(list(self.server.live), [grant['lease_id']])
+                argv = command(grant['cpu'])
+                Path(argv[argv.index('-o') + 1] + '.p_ctg.gfa').write_text('S\tfixture\tACGT\n')
+                return 0, dict(grant, argv=argv)
+            finally:
+                self.client.finished(grant['lease_id'])
+
+        def assemble(idx):
+            obj = FindExtensionContigs.__new__(FindExtensionContigs)
+            obj.data_type, obj.strict_tools = 'hifi', True
+            elongation = NS(roundDir=str(self.root / f'{workers}-{idx}'), base=NS(thread=2))
+            obj.extensionReads = NS(roundInput=NS(elongation=elongation))
+            obj.prepareHifiasmReads = lambda: str(fa)
+            obj.hifiasm()
+
+        for workers in (8, 12):
+            executor = JobExecutor(self.root, workers=workers, total_cpu=workers * 2)
+            executor.runtime_dir = str(self.root)
+            executor._publish_remaining(workers)
+            self.server.queued_event.clear()
+            self.server.events.clear()
+            with self.subTest(workers=workers), patch.dict(os.environ, executor._worker_env()), \
+                 patch('FindExtensionContigs.shutil.which', return_value='/fixture/hifiasm'), \
+                 patch('FindExtensionContigs.subprocess.run', side_effect=AssertionError('native launch')), \
+                 patch.object(BrokerClient, 'run_supervised', side_effect=supervise), \
+                 ThreadPoolExecutor(executor.workers) as pool:
+                list(pool.map(assemble, range(workers)))
+                self.assertEqual([op for op, _ in self.server.events], ['request', 'finished'] * workers)
+                self.assertFalse(self.server.live)
+
     def test_hifiasm_modes_serialize_while_independent_scan_finishes(self):
         # The actual hifiasm method must launch ONLY this fixture, including retries.
         native = self.root/'hifiasm'
