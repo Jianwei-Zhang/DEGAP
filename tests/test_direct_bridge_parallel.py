@@ -1680,7 +1680,9 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
         tiny = self.root / "tiny.fa"
         tiny.write_text(">q\nACGT\n")
         jobs = [(str(i), tiny, tiny, self.root / f"out{i}.paf", "asm20", ("-c", "--eqx")) for i in range(72)]
-        for gib, workers, cpu in ((200, 36, 2), (10, 2, 4), (0, 1, 4)):
+        # Tiny inputs fit 36 threads inside the 4 GiB worker floor. Without
+        # telemetry, preserve serial progress without speculative extra threads.
+        for gib, workers, cpu in ((200, 36, 2), (10, 2, 36), (0, 1, 1)):
             with self.subTest(gib=gib), patch.object(db, "_available_memory_bytes", return_value=gib * 1024**3), \
                  patch.object(db, "ThreadPoolExecutor", wraps=db.ThreadPoolExecutor) as executor, \
                  patch.object(db, "_run_minimap2_job") as mapper:
@@ -2125,6 +2127,7 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             multi_fa, max_chunks=3, min_bases=1000, tmp_dir=self.root, prefix="m"
         )
         self.assertIsNotNone(plan)
+        self.addCleanup(db._SCRATCH_BUDGET.release, plan["scratch_token"])
         self.assertEqual(len(plan["chunk_paths"]), 3)
         seen_back = {}
         for cpath in plan["chunk_paths"]:
