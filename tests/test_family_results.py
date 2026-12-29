@@ -14,6 +14,7 @@ from unittest.mock import patch
 BIN = Path(__file__).resolve().parents[1] / "bin"
 sys.path.insert(0, str(BIN))
 from ExtensionFamilies import AttemptResult, Connection, FamilySearch
+from GapFillDefaults import defaults
 import DirectBridge as db
 from FamilyResult import load_result, publish_search, render_family_report_from_data
 from OutputRetention import clean_job
@@ -125,7 +126,7 @@ class FamilyResultTests(unittest.TestCase):
         manager.output_dir = self.root / "jobs"
         manager.output_dir.mkdir()
         manager.degap_script = BIN / "DEGAP.py"
-        manager.degap_params = {"hifi": str(self.left), "MaximumExtensionRound": 10}
+        manager.degap_params = {"hifi": str(self.left), **defaults(gapfill=True)}
         manager.job_dirs = []
         with patch.object(manager, "_create_symlinks"), patch.object(manager, "_copy_flanking_sequences"):
             manager._create_working_directories({"chr1": {"count": 1, "gaps": [{"id": "gap1"}]}})
@@ -134,7 +135,8 @@ class FamilyResultTests(unittest.TestCase):
         self.assertEqual(job["direction"], "bidirectional")
         script = (Path(job["job_dir"]) / "run.sh").read_text()
         self.assertNotIn("--flag", script)
-        self.assertIn("--MaximumExtensionRound 10", script)
+        self.assertIn("--MaximumExtensionRound 20", script)
+        self.assertIn("--MaximumExtensionLength 500000", script)
         from AutoGapfillerPart3 import JobExecutor
         executor = JobExecutor.__new__(JobExecutor)
         executor.job_config = {"jobs": manager.job_dirs}
