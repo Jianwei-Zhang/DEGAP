@@ -70,7 +70,8 @@ def _stream_file_nocache(path, *, start=0, end=None, chunk_bytes=_STREAM_CHUNK_B
     try:
         st = os.fstat(fd)
         file_size = st.st_size
-        if start < 0 or (end is not None and not start <= end <= file_size):
+        if (start < 0 or (stat.S_ISREG(st.st_mode) and start > file_size)
+                or (end is not None and not start <= end <= file_size)):
             raise ValueError('Invalid stream range or truncated shard')
         if start:
             os.lseek(fd, start, os.SEEK_SET)

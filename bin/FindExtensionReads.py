@@ -69,12 +69,14 @@ class _MissingNM(Exception):
 
 def _rg_lines(stage, patterns, files, threads, directory):
 	"""Stream a bounded argv at a time. The broker requires seekable stdout."""
+	counting = stage == 'rg-count'
+	single_file = (not counting) and bool(os.environ.get('RIPGREP_CONFIG_PATH'))
 	def batches():
 		batch, size = [], 0
 		for path in files:
 			path = os.path.abspath(path)
 			cost = len(os.fsencode(path)) + 9
-			if batch and size + cost > 64 << 10:
+			if batch and (single_file or size + cost > 64 << 10):
 				yield batch
 				batch, size = [], 0
 			batch.append(path)
@@ -82,13 +84,12 @@ def _rg_lines(stage, patterns, files, threads, directory):
 		if batch:
 			yield batch
 
-	counting = stage == 'rg-count'
 	client = BrokerClient.from_env()
 	for batch in batches():
 		# Only count reduction is commutative. -j1 preserves explicit file order.
 		workers = min(round_threads(threads), len(batch)) if counting else 1
 		def argv(cpu):
-			return ['rg', '--no-mmap', '-j', str(cpu), '-F', '-N', '-I', '-f', str(patterns),
+			return ['rg', '--no-mmap', '--no-heading', '-j', str(cpu), '-F', '-N', '-I', '-f', str(patterns),
 			        *(['-o'] if counting else ['-B', '1']), '--', *batch]
 		if client:
 			with TemporaryFile(mode='w+', dir=directory) as stream:
@@ -174,13 +175,15 @@ def _scan_plain(groups, patterns, directory, threads, scratch):
 		'else\n'
 		f'PREFIX={shlex.quote(str(directory))}/temp_${{PLATFORM}}_stage1/"${{PART_FILE##*/}}"\n'
 		+ rg_extract_script('$PREFIX.rough.fa', '$PREFIX.top1.fa') + 'fi\n')
-	run_parallel('rg-rough', script, manifest, threads)
-	if reductions:
-		if any(file_stat_identity(p) != stamp for p, stamp in identities.items()):
-			raise RoughScanError('Sliced rough scan input changed during selection')
-		_reduce_slices(reductions, scratch)
-	script.unlink()
-	manifest.unlink()
+	try:
+		run_parallel('rg-rough', script, manifest, threads)
+		if reductions:
+			if any(file_stat_identity(p) != stamp for p, stamp in identities.items()):
+				raise RoughScanError('Sliced rough scan input changed during selection')
+			_reduce_slices(reductions, scratch)
+	finally:
+		script.unlink(missing_ok=True)
+		manifest.unlink(missing_ok=True)
 
 
 def _scan_bound(platform, parts, patterns, directory, threads, private, plan):
@@ -195,19 +198,21 @@ def _scan_bound(platform, parts, patterns, directory, threads, private, plan):
 		'if [ "$#" -eq 2 ]; then PART_FILE="$1/$BASENAME.raw"; '
 		'elif [ "$#" -eq 3 ] && [ "$1" = "--replay-output" ]; then OUTPUT_DIR="$2"; fi\n'
 		+ rg_extract_script('$OUTPUT_DIR/$BASENAME.rough.fa', '$OUTPUT_DIR/$BASENAME.top1.fa'))
-	if isinstance(plan, DetachedRoughReplay):
-		staged = os.path.join(private, 'outputs')
-		os.mkdir(staged)
-		try:
-			run_parallel('rg-rough', script, manifest, threads,
-			             script_args=('--replay-output', staged), validate_inputs=plan.validate)
-		finally:
-			plan.validate(manifest)
-		os.replace(staged, stage1)
-	else:
-		run_parallel('rg-rough', script, manifest, threads, private=private)
-	script.unlink()
-	manifest.unlink()
+	try:
+		if isinstance(plan, DetachedRoughReplay):
+			staged = os.path.join(private, 'outputs')
+			os.mkdir(staged)
+			try:
+				run_parallel('rg-rough', script, manifest, threads,
+				             script_args=('--replay-output', staged), validate_inputs=plan.validate)
+			finally:
+				plan.validate(manifest)
+			os.replace(staged, stage1)
+		else:
+			run_parallel('rg-rough', script, manifest, threads, private=private)
+	finally:
+		script.unlink(missing_ok=True)
+		manifest.unlink(missing_ok=True)
 
 
 def _single_fasta_seq_len(fasta_path):
@@ -931,6 +936,9 @@ class FindExtensionReads(object):
 		# 生成 Edge 值列表和内部组合列表
 		edge_values = self._generate_edge_values(max_edge)
 		inner_combos = self._generate_inner_combinations()
+		if not edge_values:
+			print(f"[BinarySearch] No valid Edge values for max_edge={max_edge}, giving up")
+			return (False, 0, 10, 500, max_edge, [])
 		
 		print(f"[BinarySearch] Edge values: {len(edge_values)} ({edge_values[0]} to {edge_values[-1]})")
 		print(f"[BinarySearch] Inner combinations per Edge: {len(inner_combos)}")
@@ -1175,7 +1183,7 @@ class FindExtensionReads(object):
 				if length > 0 and ct and ct[0][0] != 5 and ct[-1][0] != 5 and r.query_length == length:
 					qs, qe = r.query_alignment_start, r.query_alignment_end
 					rs, re_pos = r.reference_start, r.reference_end
-					if qs >= 0 and 0 <= qe <= length and rs >= 0 and re_pos >= 0:
+					if qs >= 0 and 0 <= qe <= length and rs >= 0 and re_pos is not None and re_pos >= 0:
 						if self.roundInput.elongation.base.flag == 'left':
 							return qs, len(seed.seq) - re_pos, length - qe, None
 						return length - qe, rs, qs, None
@@ -1466,15 +1474,19 @@ class FindExtensionReads(object):
 						if probe:
 							raise _MissingNM
 				else:
+					found_nm = False
 					for i in r.tags:
 						if i[0]=='NM':
 							NM=i[1]
+							found_nm = True
+					if not found_nm and probe:
+						raise _MissingNM
 				AlignmentLength = (
 					r.query_alignment_length
 					if getattr(r, "query_length", 0) > 0 and hasattr(r, "query_alignment_length")
 					else len(r.query_alignment_sequence)
 				)
-				if  AlignmentLength>=sAlignmentLength and float(NM)/AlignmentLength<=sNMAlignmentLengthr:
+				if AlignmentLength > 0 and AlignmentLength>=sAlignmentLength and float(NM)/AlignmentLength<=sNMAlignmentLengthr:
 					yield r, AlignmentLength
 
 	def samFilter(self,inputAln,outputAln, file_prefix="", mapping_quality=None, alignment_length=None, nm_ratio=None):
@@ -1910,7 +1922,6 @@ class FindExtensionReads(object):
 		output_dir = self.roundInput.elongation.roundDir
 		temp_count_dir = os.path.join(output_dir, "temp_rg_counts")
 		if os.path.exists(temp_count_dir):
-			import shutil
 			shutil.rmtree(temp_count_dir)
 		os.makedirs(temp_count_dir)
 
@@ -1927,20 +1938,24 @@ class FindExtensionReads(object):
 			kmer_with_rc.add(reverse_complement(kmer))
 
 		query_file = os.path.join(temp_count_dir, "query_kmers.txt")
-		with open(query_file, 'w') as f:
-			for seq in sorted(kmer_with_rc):
-				f.write(f"{seq}\n")
+		try:
+			with open(query_file, 'w') as f:
+				for seq in sorted(kmer_with_rc):
+					f.write(f"{seq}\n")
 
-		print(f"  生成了 {len(kmer_with_rc)} 个唯一序列（包含原始和反向互补）")
+			print(f"  生成了 {len(kmer_with_rc)} 个唯一序列（包含原始和反向互补）")
 
-		if (not os.environ.get('RIPGREP_CONFIG_PATH')
-		        and all(not str(p).endswith('.gz') and os.path.isfile(p) for p in parts_list)
-		        and sum(os.path.getsize(p) for p in parts_list) <= 256 << 20):
-			lines = _rg_lines('rg-count', query_file, parts_list,
-			                  self.roundInput.elongation.base.thread, output_dir)
-			seq_counts = Counter(line.rstrip('\n') for line in lines)
-		else:
-			seq_counts = self._stream_kmer_counts(parts_list, temp_count_dir, query_file)
+			if (not os.environ.get('RIPGREP_CONFIG_PATH')
+			        and all(not str(p).endswith('.gz') and os.path.isfile(p) for p in parts_list)
+			        and sum(os.path.getsize(p) for p in parts_list) <= 256 << 20):
+				lines = _rg_lines('rg-count', query_file, parts_list,
+				                  self.roundInput.elongation.base.thread, output_dir)
+				seq_counts = Counter(line.rstrip('\n') for line in lines)
+			else:
+				seq_counts = self._stream_kmer_counts(parts_list, temp_count_dir, query_file)
+		finally:
+			# 7. 清理临时目录
+			shutil.rmtree(temp_count_dir, ignore_errors=True)
 
 		# 6. 为每个原始 kmer 合并频数（kmer + rc）
 		kmer_total_counts = {}
@@ -1951,13 +1966,6 @@ class FindExtensionReads(object):
 				kmer_total_counts[kmer] = total
 
 		print(f"  合并 kmer+rc 频数：{len(kmer_total_counts)} 个 kmer 有匹配（总提交 {len(kmer_list)} 个）")
-
-		# 7. 清理临时目录
-		try:
-			import shutil
-			shutil.rmtree(temp_count_dir)
-		except:
-			pass
 
 		elapsed = time.time() - start_time
 		print(f"[K-mer Count] 统计完成，耗时{elapsed:.2f}秒")

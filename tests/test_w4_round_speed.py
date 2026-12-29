@@ -72,6 +72,11 @@ class StreamTests(Fixture):
                              [(7, 8), (15, 10), (25, 4)])
             with self.assertRaises(ValueError), patch.object(sys, 'stdout', out):
                 tools._stream_file_nocache(src, start=10, end=100)
+            with self.assertRaises(ValueError), patch.object(sys, 'stdout', out):
+                tools._stream_file_nocache(src, start=100)
+            gz = self.file('part.fa.gz', gzip.compress(data))
+            with self.assertRaises(ValueError), patch.object(sys, 'stdout', out):
+                tools._stream_file_nocache(gz, start=1, end=10)
 
 
 @unittest.skipUnless(shutil.which('rg') and shutil.which('parallel'), 'rg and GNU parallel required')
@@ -215,6 +220,61 @@ class ScanTests(Fixture):
             if '-j' in cmd:
                 self.assertEqual(cmd[cmd.index('-j') + 1], '1')
 
+    def test_ripgrep_config_heading_separator_and_dash_filenames(self):
+        cfg = self.file('rgrc', b'--heading\n--context-separator=SEP\n')
+        f1 = self.file('-z.fa', b'>r1\nACGTATAT\n')
+        f2 = self.file('a.fa', b'>r2\nACGTATAT\n')
+        with patch.dict(os.environ, RIPGREP_CONFIG_PATH=str(cfg)):
+            out, *stats = self.f._run_kmer_filter_for_platform('', 'left', [f1, f2], 'hifi',
+                str(self.root), self.words, ['ATAT'], 4)
+        self.assertEqual(Path(out).read_bytes(), b'>r1\nACGTATAT\n>r2\nACGTATAT\n')
+        self.assertEqual(stats, [2, 0, 1, 0])
+
+    @patch.object(tools, '_SLICE_BYTES', 12)
+    def test_error_paths_clean_up_scripts_manifests_and_temp_count_dir(self):
+        with patch.object(reads, 'run_parallel', side_effect=subprocess.CalledProcessError(2, 'rg-rough')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.rough([self.shard])
+        self.assertFalse((self.root / 'hifi_stage1.sh').exists())
+        self.assertFalse((self.root / 'hifi_parts.txt').exists())
+
+        def spool(platform, parts, patterns, private, **kwargs):
+            shutil.copyfile(self.shard, Path(private) / (self.shard.name + '.raw'))
+            return True
+        with patch.object(reads, 'batched_rough_inputs', side_effect=spool), \
+                patch.object(reads, 'run_parallel', side_effect=subprocess.CalledProcessError(2, 'rg-rough')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.rough([self.shard])
+        self.assertFalse((self.root / 'hifi_stage1.sh').exists())
+        self.assertFalse((self.root / 'hifi_parts.txt').exists())
+
+        with patch.object(reads, '_rg_lines', side_effect=subprocess.CalledProcessError(2, 'rg-count')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.f._count_kmers_in_parts_using_rg(['ACGT'], [self.shard])
+        self.assertFalse((self.root / 'temp_rg_counts').exists())
+
+    @patch.object(tools, '_SLICE_BYTES', 12)
+    def test_mixed_gz_and_plain_or_one_platform_spooled(self):
+        gz = self.file('hifi.fa.gz', gzip.compress(self.shard.read_bytes()))
+        ont = self.file('ont.fa', self.shard.read_bytes().replace(b'AAAA', b'GGGG'))
+        groups = {'hifi': [gz], 'ont': [ont]}
+        expected = {k: [Path(p).read_bytes() for p in v]
+                    for k, v in self.f._rough_scans(groups, 'left', str(self.root), self.words, 1).items()}
+        actual = {k: [Path(p).read_bytes() for p in v]
+                  for k, v in self.f._rough_scans(groups, 'left', str(self.root), self.words, 4).items()}
+        self.assertEqual(actual, expected)
+
+        def spool_hifi_only(platform, parts, patterns, private, **kwargs):
+            if platform == 'hifi':
+                # Spools from batched_rough_inputs are pre-decompressed raw FASTA streams.
+                shutil.copyfile(self.shard, Path(private) / (gz.name + '.raw'))
+                return True
+            return False
+        with patch.object(reads, 'batched_rough_inputs', side_effect=spool_hifi_only):
+            mixed_bound = {k: [Path(p).read_bytes() for p in v]
+                           for k, v in self.f._rough_scans(groups, 'left', str(self.root), self.words, 4).items()}
+        self.assertEqual(mixed_bound, expected)
+
 
 class ProbeTests(Fixture):
     def make_bam(self, cases):
@@ -321,6 +381,50 @@ class ProbeTests(Fixture):
             with self.assertRaises(ReadStoreIntegrityError):
                 probe(0, 500, 10)
 
+    def test_edge_below_ten_zero_length_and_hardclip_reverse_parity(self):
+        bam = self.make_bam([('ok', 20, 3000, 2, 0, 0, 1200)])
+        outputs = [str(self.root / ('e' + s)) for s in ('.sel.bam', '.ext.bam', '.fa')]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.f._binary_search_extension_reads(bam, *outputs, 'hifi', 5),
+                             (False, 0, 10, 500, 5, []))
+
+        # Zero-length alignment with sAlignmentLength=0 must not raise ZeroDivisionError.
+        zero_rec = NS(is_unmapped=False, mapping_quality=60, tags=[('NM', 0)],
+                      query_length=0, query_alignment_sequence='')
+        self.assertEqual(list(self.f._sam_candidates([zero_rec], 0, 0, 0.1, probe=True)), [])
+        missing_nm_rec = NS(is_unmapped=False, mapping_quality=60, tags=[],
+                            query_length=500, query_alignment_length=500)
+        with self.assertRaises(reads._MissingNM):
+            list(self.f._sam_candidates([missing_nm_rec], 0, 500, 0.1, probe=True))
+
+        # Hard-clipped + reverse-strand BAM record with FaiReadStore must match disk oracle.
+        self.base.flag = 'left'
+        self.f.selectNMAlignmentLengthratio = 0.1
+        self.f.readsExtensionLength = 1000
+        full_seq = 'C' * 15 + 'A' * 1200 + 'G' * 1800 + 'T' * 1200
+        rc_full = str(Seq(full_seq).reverse_complement())
+        fa = self.file('hc.fa', f'>hc_rev\n{full_seq}\n'.encode())
+        store = self.base.readsDict = FaiReadStore(str(fa), directory=str(self.root))
+        self.addCleanup(store.close)
+        hc_bam = str(self.root / 'hc.bam')
+        with pysam.AlignmentFile(hc_bam, 'wb', header={'SQ': [{'SN': 'seed', 'LN': 4000}]}) as out_bam:
+            r = pysam.AlignedSegment(out_bam.header)
+            r.query_name = 'hc_rev'
+            r.flag = 16  # reverse strand
+            r.mapping_quality = 60
+            # Hard-clip first 10 bp of rc_full, align next 3000 bp, soft-clip tail 1205 bp
+            r.query_sequence = rc_full[10:]
+            r.reference_id = 0
+            r.reference_start = 1000
+            r.cigartuples = [(5, 10), (0, 3000), (4, len(rc_full) - 3010)]
+            r.set_tag('NM', 0)
+            out_bam.write(r)
+        with redirect_stdout(io.StringIO()):
+            probe = self.f._extension_probe(hc_bam, 'hifi', 0, 500)
+            for edge in (5, 10, 20):
+                self.assertEqual(probe(20, 3000, edge), self.f._test_params_quick(hc_bam, 'hifi', 20, 3000, edge))
+            self.assertEqual(probe(20, 3000, 10), 1)
+
 
 def legacy_merge(intervals):
     ordered = sorted(intervals, key=lambda pair: pair[0])
@@ -392,6 +496,23 @@ class ContigTests(Fixture):
                 patch.object(gap, 'round_threads', return_value=6), patch.object(gap, 'shell_command', return_value=0), \
                 patch.object(gap.BrokerClient, 'from_env', return_value=NS(run_supervised=supervise)):
             gap.mummer(seed, seed, 'test', strict=True, threads=96)
+
+    def test_nucmer_flag_cache_invalidates_when_binary_replaced_at_same_path(self):
+        seed = self.f.roundInput.inputSeq
+        fake = self.file('nucmer', b'#!/bin/sh\necho " -t, --threads=NUM  threads"\n')
+        fake.chmod(0o755)
+        gap._nucmer_thread_flag.cache_clear()
+        with patch.dict(os.environ, PATH=str(self.root) + ':' + os.environ['PATH']), \
+                patch.object(gap, 'shell_command', return_value=0) as shell:
+            gap.mummer(seed, seed, 'test', threads=8)
+            self.assertIn('--threads 8', shell.call_args_list[0].args[0])
+            # Replace executable at the same path with a single-threaded variant.
+            replacement = self.file('nucmer.new', b'#!/bin/sh\necho " -t  tags only"\n')
+            replacement.chmod(0o755)
+            os.replace(replacement, fake)
+            gap.mummer(seed, seed, 'test', threads=8)
+            self.assertNotIn('--threads', shell.call_args_list[3].args[0])
+            self.assertNotIn('-t ', shell.call_args_list[3].args[0])
 
     @unittest.skipUnless(all(shutil.which(t) for t in ('nucmer', 'delta-filter', 'show-coords')), 'native tiny oracle')
     def test_tiny_native_coords_equal_with_threads(self):

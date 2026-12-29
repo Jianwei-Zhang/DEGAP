@@ -104,7 +104,7 @@ class InputSequence(object):
 				filet.write(l)
 
 @lru_cache(maxsize=32)
-def _nucmer_thread_flag(executable):
+def _nucmer_thread_flag(executable, identity=None):
 	try:
 		help_text = subprocess.run([executable, '--help'], stdout=subprocess.PIPE,
 		                           stderr=subprocess.STDOUT, text=True, errors='replace', timeout=5).stdout
@@ -120,7 +120,19 @@ def _nucmer_thread_flag(executable):
 def _run_nucmer(seq1, seq2, prefix, strict, threads):
 	threads = cli_threads(threads)
 	desired = min(16, round_threads(threads)) if threads > 1 else 1
-	flag = _nucmer_thread_flag(shutil.which('nucmer') or 'nucmer') if desired > 1 else None
+	if desired > 1:
+		executable = shutil.which('nucmer')
+		if executable:
+			try:
+				st = os.stat(executable)
+				identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+			except OSError:
+				identity = None
+			flag = _nucmer_thread_flag(executable, identity)
+		else:
+			flag = _nucmer_thread_flag('nucmer')
+	else:
+		flag = None
 	def command(cpu):
 		options = [flag, str(cpu)] if flag else []
 		return ['nucmer', *options, '-c', '90', '-l', '40', '-p', prefix, seq1, seq2]
