@@ -3443,11 +3443,9 @@ def _rescue_edges(found, libraries, wings, edge, budget, threads, work, parallel
     """Only after *all* normal libraries: no remapping of solved gaps or pools."""
     if not libraries:
         return found
-    excluded = {g for g, rows in found.items() if rows}
-    # Never decide a length from a truncated vote set.
-    excluded.update(g for _, batch in libraries for g, records in batch.items() if records is None)
+    excluded = {g for g, rows in found.items() if _has_usable_ordinary(rows)}
     for platform, batch in libraries:
-        gaps = sorted(set(batch) - excluded)
+        gaps = sorted(g for g, records in batch.items() if records and g not in excluded)
         if not gaps:
             continue
         with TemporaryDirectory(dir=work) as tmp:
@@ -3604,6 +3602,7 @@ def scan(
         p1_chunk_res = pass1_chunks["scratch_token"] if pass1_chunks is not None else None
         p1_wave_res = None
         p1_hits_by_read = defaultdict(list)
+        edge_near_by_read = defaultdict(lambda: defaultdict(dict))
         one_side_cap = max(0, int(MAX_ONE_SIDE_STRONG_PER_WING))
         one_side_by_wing = defaultdict(dict)
         collect_polish = _polish_candidates is not None and platform != "external"
@@ -3661,6 +3660,19 @@ def scan(
                                 (qs, qe, nmatch, mq, gap, side, strand, near_gap, overhang, span, qlen, ts, te)
                             )
                         if (
+                            platform != "external"
+                            and near_gap
+                            and span >= 2800
+                            and overhang >= 2800
+                        ):
+                            edge_clip = (tlen - te) if side == "L" else ts
+                            edge_ident = (nmatch * 10000) // max(1, int(f[10]))
+                            side_score = (min(span, EDGE_WINDOW), edge_ident, -edge_clip, span, mq)
+                            gs_bucket = edge_near_by_read[qname][(gap, strand)]
+                            prev = gs_bucket.get(side)
+                            if prev is None or side_score > prev:
+                                gs_bucket[side] = side_score
+                        if (
                             collect_polish
                             and polish_side_cap > 0
                             and mq >= 20
@@ -3691,19 +3703,43 @@ def scan(
             _SCRATCH_BUDGET.release(p1_wave_res)
             _SCRATCH_BUDGET.release(p1_chunk_res)
 
-        # Preserve raw dual-edge nominations *before* same-side competition
-        # can discard every low-MAPQ copy. External contigs cannot supply
-        # independent read votes or qualify for the single-HiFi exception.
-        edge_ids = defaultdict(set)
+        # Preserve deterministic Top-MAX_EDGE_READS dual-edge nominations *before*
+        # same-side competition can discard every low-MAPQ copy. Ranking uses only
+        # flank span/identity/clip tightness (never insert length or qlen) so high-
+        # coverage WGS libraries stay bounded without failing closed.
+        edge_buckets = defaultdict(dict)
+        for qname, gs_map in edge_near_by_read.items():
+            paired = [
+                (g, sides)
+                for (g, _), sides in gs_map.items()
+                if "L" in sides and "R" in sides
+            ]
+            if len(paired) != 1:
+                continue
+            gap, sides = paired[0]
+            l_sc, r_sc = sides["L"], sides["R"]
+            pair_score = (
+                min(l_sc[0], r_sc[0]),
+                min(l_sc[1], r_sc[1]),
+                l_sc[2] + r_sc[2],
+                l_sc[3] + r_sc[3],
+                min(l_sc[4], r_sc[4]),
+            )
+            _record_top_k(edge_buckets[gap], qname, pair_score, MAX_EDGE_READS)
+        edge_near_by_read.clear()
+
+        edge_ids = {}
+        for gap, bucket in edge_buckets.items():
+            _prune_top_k_dict(bucket, MAX_EDGE_READS)
+            if bucket:
+                edge_ids[gap] = set(bucket)
+        edge_buckets.clear()
+
         dual_side_hits = set()
         for qname, read_hits in p1_hits_by_read.items():
-            near_sides = {}
             gap_strand_flags = defaultdict(lambda: {"L": [False, False], "R": [False, False]})
             for idx, h in enumerate(read_hits):
                 _qs, _qe, _nm, mq, gap, side, strand, near_gap, overhang, span, qlen, _ts, _te = h
-                if platform != "external" and near_gap and span >= 2800 and overhang >= 2800:
-                    key = (gap, strand)
-                    near_sides[key] = near_sides.get(key, 0) | (1 if side == "L" else 2)
                 unamb_85 = mq >= 20 or not _has_same_side_overlap(read_hits, idx, 85)
                 if mq >= 10 or unamb_85:
                     flags = gap_strand_flags[(gap, strand)][side]
@@ -3725,10 +3761,6 @@ def scan(
                             (mq, overhang, span, qlen),
                             one_side_cap,
                         )
-            if near_sides:
-                paired = [g for (g, _), mask in near_sides.items() if mask == 3]
-                if len(paired) == 1 and len(edge_ids[paired[0]]) <= MAX_EDGE_READS:
-                    edge_ids[paired[0]].add(qname)
             for sides in gap_strand_flags.values():
                 l_qual, l_strong = sides["L"]
                 r_qual, r_strong = sides["R"]
@@ -3752,10 +3784,6 @@ def scan(
             polish_hints_by_wing.clear()
 
         edge_batch = {} if _edge_pending is None else _edge_pending
-        for gap in list(edge_ids):
-            if len(edge_ids[gap]) > MAX_EDGE_READS:
-                edge_batch[gap] = None
-                del edge_ids[gap]
         rescue_ids = {name for ids in edge_ids.values() for name in ids}
         extract_ids = dual_ids | polish_hint_ids | rescue_ids
         if not extract_ids:
@@ -4112,10 +4140,6 @@ def scan(
                         right_trim = None
                         left_overlap = None
                         if b < a:
-                            # Calibrated ONT ends may nominate an insert, not
-                            # newly authorize deletion of an original repeat copy.
-                            if l.get("ont_edge_calibrated") or r.get("ont_edge_calibrated"):
-                                continue
                             if (
                                 l.get("clip_mode") == "repeat_tail"
                                 or r.get("clip_mode") == "repeat_tail"
@@ -4764,11 +4788,7 @@ def _edge_single(row):
     )
 
 
-def choose_reads(rows):
-    """Complete-link bands; the edge fallback never competes with ordinary reads."""
-    ordinary = [r for r in rows if r.get("anchor_mode") != EDGE_RESCUE]
-    rescue = not ordinary
-    rows = ordinary or rows
+def _choose_reads_pool(rows, *, rescue):
     min_bp, fraction = (50, 0.02) if rescue else (5, 0.05)
     clusters = []
     for c in sorted(rows, key=lambda c: (c["length"], c["platform"], c["id"])):
@@ -4833,6 +4853,29 @@ def choose_reads(rows):
             if g is not best
         ],
     )
+
+
+def _has_usable_ordinary(rows):
+    """True when ordinary (non-rescue) rows already yield a choosable candidate."""
+    ordinary = [r for r in rows if r.get("anchor_mode") != EDGE_RESCUE]
+    if not ordinary:
+        return False
+    if any("length" not in r or "anchors" not in r or "platform" not in r for r in ordinary):
+        return True
+    return _choose_reads_pool(ordinary, rescue=False) is not None
+
+
+def choose_reads(rows):
+    """Complete-link bands; ordinary reads have strict precedence, rescue only if ordinary yields none."""
+    ordinary = [r for r in rows if r.get("anchor_mode") != EDGE_RESCUE]
+    rescue_rows = [r for r in rows if r.get("anchor_mode") == EDGE_RESCUE]
+    if ordinary:
+        choice = _choose_reads_pool(ordinary, rescue=False)
+        if choice is not None:
+            return choice
+    if rescue_rows:
+        return _choose_reads_pool(rescue_rows, rescue=True)
+    return None
 
 
 def _paf_cigar_identity(fields):
@@ -5076,9 +5119,9 @@ def original_molecules(rows, base):
     import gzip
     import json
 
-    # Late selected reads and a batch plan may have been scanned separately.
-    # Apply normal precedence before two captures of one original ID coalesce.
-    rows = [r for r in rows if r.get("anchor_mode") != EDGE_RESCUE] or rows
+    # Deduplicate ordinary and edge-rescue pools independently by original
+    # molecule ID so rescue captures never shadow ordinary captures and a stray
+    # weak ordinary read never discards viable rescue candidates.
     ids = {}
     prepared = Path(base.out) / "processed_reads"
     receipt = prepared / "manifest.json"
@@ -5110,7 +5153,7 @@ def original_molecules(rows, base):
     ):
         molecule = ids.get((row["platform"], row["id"]), row["id"])
         row["molecule_id"] = molecule
-        unique.setdefault(molecule, row)
+        unique.setdefault((row.get("anchor_mode") == EDGE_RESCUE, molecule), row)
     return list(unique.values())
 
 
@@ -5908,13 +5951,15 @@ def _batch_locus_census(jobs, found, wings, pools, baseline):
             continue
         requested = info.get('internal_islands') or job.get('certify_locus')
         # Locus proof cannot override the strict edge-consensus guard.
-        if not requested and (rows[0].get("anchor_mode") == EDGE_RESCUE
+        if not requested and (all(r.get("anchor_mode") == EDGE_RESCUE for r in rows)
                               or sum(r['length'] > 0 for r in rows) < 12):
             continue
         choice = choose_reads(original_molecules([dict(r) for r in rows], SimpleNamespace(out=directory)))
         if not choice or choice[0]['length'] <= 0:
             continue
         seed, group, alternatives = choice
+        if not requested and seed.get("anchor_mode") == EDGE_RESCUE:
+            continue
         if not requested:
             # Only non-unanimous repetitive seeds can be withheld. Ordinary jobs
             # contribute no words and incur no full-baseline lookup.
@@ -6120,7 +6165,7 @@ def read_bridge(search, base, wings):
                     tmp,
                     baseline=baseline,
                     alternatives=alternatives,
-                    _allow_edge=all(r.get("anchor_mode") == EDGE_RESCUE for r in plan_rows),
+                    _allow_edge=not _has_usable_ordinary(plan_rows),
                 ).get("gap", [])
         # The selected-read pool above is temporary. Seal the offset and path
         # of the retained evidence record, not an offset into a deleted subset.
@@ -6138,7 +6183,7 @@ def read_bridge(search, base, wings):
         # Standalone single-gap fallback (when run without AutoGapfiller batch_read_plan):
         # scan working_hifi / working_ont directly if no spanning candidate was found yet.
         reads_info = getattr(base, "reads_info", None) or {}
-        if not read_plan_path and reads_info and all(r.get("anchor_mode") == EDGE_RESCUE for r in rows):
+        if not read_plan_path and reads_info and not _has_usable_ordinary(rows):
             direct_pools = []
             for platform in ("hifi", "ont"):
                 wpath = reads_info.get("working_" + platform)

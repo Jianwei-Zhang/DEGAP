@@ -179,17 +179,144 @@ class RescueTests(unittest.TestCase):
             self.assertEqual(self.search.diagnostic_bridge["assessment"]["reason"], "gap_edge_no_consensus")
             recruit.assert_not_called()
 
-    def test_truncated_library_veto_and_cleanup_on_mapper_failure(self):
+    def test_cleanup_on_mapper_failure_and_empty_batch_no_cross_library_veto(self):
         votes = [("hifi", {"g": {"one": (self.read, 0)}})]
         with patch.object(db, "_run_minimap2_wave", side_effect=RuntimeError("mapper failed")) as wave:
             def run(libs):
                 return db._rescue_edges({}, libs, {"g": self.wings}, 500, None, 1, self.root, False)
-            self.assertFalse(run(votes + [("ont", {"g": None})]))
-            wave.assert_not_called()
+            # An empty/None batch in another library must not veto valid HiFi rescue.
+            with self.assertRaisesRegex(RuntimeError, "mapper failed"):
+                run(votes + [("ont", {"g": None})])
+            self.assertEqual(wave.call_count, 1)
             with self.assertRaisesRegex(RuntimeError, "mapper failed"):
                 run(votes)
         self.assertEqual(db._SCRATCH_BUDGET.reserved_bytes(self.root), 0)
         self.assertFalse(any(p.is_dir() for p in self.root.iterdir()))
+
+    def test_high_coverage_edge_rescue_keeps_deterministic_top_k(self):
+        # >128 Pass-1 dual-edge reads (routine on 50-100x WGS) must retain the
+        # deterministic Top-128 ranked by flank span/identity/clip, never fail closed.
+        pool = self.root / "highcov.fa"
+        n_reads = db.MAX_EDGE_READS + 40
+        wing_l, wing_r = self.wings
+        # Give reads 0..127 higher identity (99%) than 128..167 (95%) with identical length.
+        lines = []
+        pool_text = []
+        for i in range(n_reads):
+            rid = f"r{i:04d}"
+            pool_text.append(f">{rid}\n{self.read}\n")
+            ident_n = 7920 if i < db.MAX_EDGE_READS else 7600
+            # L hit near right end of wing_l, R hit near left end of wing_r, MAPQ=0
+            l_ts, l_te = len(wing_l) - 8000, len(wing_l)
+            lines.append(f"{rid}\t{len(self.read)}\t0\t8000\t+\tw0L\t{len(wing_l)}\t{l_ts}\t{l_te}\t{ident_n}\t8000\t0\n")
+            lines.append(f"{rid}\t{len(self.read)}\t{len(self.read)-8000}\t{len(self.read)}\t+\tw0R\t{len(wing_r)}\t0\t8000\t{ident_n}\t8000\t0\n")
+        pool.write_text("".join(pool_text))
+        expected = {f"r{i:04d}" for i in range(db.MAX_EDGE_READS)}
+
+        for reverse in (False, True):
+            paf_lines = list(reversed(lines)) if reverse else list(lines)
+            pending = {}
+
+            def fake_wave(jobs, *args, **kwargs):
+                for _name, _t, _q, out_paf, *_ in jobs:
+                    Path(out_paf).write_text("".join(paf_lines))
+
+            with patch.object(db, "_run_minimap2_wave", side_effect=fake_wave):
+                db.scan(pool, {"g": self.wings}, "ont", 500, 10000, 1, self.root,
+                        parallel=False, _edge_pending=pending)
+            self.assertIn("g", pending)
+            self.assertIsNotNone(pending["g"])
+            self.assertEqual(set(pending["g"]), expected)
+
+    def test_unusable_weak_ordinary_singleton_allows_edge_rescue_but_usable_ordinary_bars_it(self):
+        weak_ord = dict(
+            id="weak1", molecule_id="weak1", platform="ont", length=1200,
+            anchors=[dict(bp=2200, identity=0.92, mapq=22, clip=0)] * 2,
+            seq=self.insert[:1000] + "A" * 200,
+        )
+        strong_ord = dict(
+            id="strong1", molecule_id="strong1", platform="hifi", length=1200,
+            anchors=[dict(bp=5000, identity=0.99, mapq=60, clip=0)] * 2,
+            seq=self.insert[:1000] + "A" * 200,
+        )
+        rescue_rows = [self.row("e1"), self.row("e2")]
+
+        # Weak unchoosable ordinary singleton does NOT block rescue in choose_reads / original_molecules / _rescue_edges.
+        self.assertFalse(db._has_usable_ordinary([weak_ord]))
+        combined = db.original_molecules([dict(weak_ord), *(dict(r) for r in rescue_rows)], self.base)
+        choice = db.choose_reads(combined)
+        self.assertIsNotNone(choice)
+        self.assertEqual(choice[0]["anchor_mode"], db.EDGE_RESCUE)
+
+        with patch.object(db, "_map_edges", return_value={}) as map_edges:
+            db._rescue_edges({"g": [weak_ord]}, [("ont", {"g": {"q": (self.read, 0)}})],
+                             {"g": self.wings}, 500, None, 1, self.root, False)
+            map_edges.assert_called_once()
+
+        # Usable ordinary (strong singleton OR conflicting multi-read cluster) bars rescue completely.
+        self.assertTrue(db._has_usable_ordinary([strong_ord]))
+        choice2 = db.choose_reads(db.original_molecules([dict(strong_ord), *(dict(r) for r in rescue_rows)], self.base))
+        self.assertIsNotNone(choice2)
+        self.assertNotIn("anchor_mode", choice2[0])
+        with patch.object(db, "_map_edges") as map_edges:
+            db._rescue_edges({"g": [strong_ord]}, [("ont", {"g": {"q": (self.read, 0)}})],
+                             {"g": self.wings}, 500, None, 1, self.root, False)
+            map_edges.assert_not_called()
+
+    def test_calibrated_ont_end_allows_verified_negative_gap_overlap(self):
+        # Mirror 02_ZS11 A01.3: a long high-MAPQ ONT anchor with a 4-bp clip containing
+        # 1 base error (3/4 match -> ont_edge_calibrated=True) must still enter
+        # verified_original_overlap and succeed when the original flanks genuinely overlap.
+        rng = random.Random(2026)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        unique_l = dna(4000)
+        overlap = dna(2500) + "ACGT"
+        unique_r = dna(4000)
+        wing_l = unique_l + overlap
+        wing_r = overlap + unique_r
+        # Read spans the merged locus (unique_l + overlap + unique_r) with 1 SNP in the last 4 bp of overlap.
+        read = unique_l + overlap[:-4] + "AGGT" + unique_r
+        pool = self.root / "a01_3.fa"
+        pool.write_text(f">ont1\n{read}\n")
+
+        l_aligned = len(wing_l) - 4
+        r_aligned = len(wing_r)
+        p1_paf = (
+            f"ont1\t{len(read)}\t0\t{l_aligned}\t+\tw0L\t{len(wing_l)}\t0\t{l_aligned}\t{l_aligned}\t{l_aligned}\t60\n"
+            f"ont1\t{len(read)}\t{len(unique_l)}\t{len(read)}\t+\tw0R\t{len(wing_r)}\t0\t{r_aligned}\t{r_aligned-1}\t{r_aligned}\t60\n"
+        )
+        p2_l_paf = (
+            f"ont1\t{len(read)}\t0\t{l_aligned}\t+\tw0L\t{len(wing_l)}\t0\t{l_aligned}\t{l_aligned}\t{l_aligned}\t60\tcg:Z:{l_aligned}=\n"
+        )
+        p2_r_cigar = f"{len(overlap)-3}=1X{len(unique_r)+2}="
+        p2_r_paf = (
+            f"ont1\t{len(read)}\t{len(unique_l)}\t{len(read)}\t+\tw0R\t{len(wing_r)}\t0\t{r_aligned}\t{r_aligned-1}\t{r_aligned}\t60\tcg:Z:{p2_r_cigar}\n"
+        )
+
+        def fake_wave(jobs, *args, **kwargs):
+            for name, _t, _q, out_paf, *_ in jobs:
+                if ".pass1." in name:
+                    Path(out_paf).write_text(p1_paf)
+                elif ".pass2.map-ont.L" in name:
+                    Path(out_paf).write_text(p2_l_paf)
+                elif ".pass2.map-ont.R" in name:
+                    Path(out_paf).write_text(p2_r_paf)
+                else:
+                    Path(out_paf).write_text("")
+
+        with patch.object(db, "_run_minimap2_wave", side_effect=fake_wave):
+            found = db.scan(pool, {"A01.3": (wing_l, wing_r)}, "ont", 500, 10000, 1, self.root, parallel=False)
+        self.assertEqual(len(found["A01.3"]), 1)
+        cand = found["A01.3"][0]
+        self.assertTrue(cand["anchors"][0]["ont_edge_calibrated"])
+        self.assertEqual(cand["length"], -len(overlap))
+        self.assertEqual((cand["right_trim"], cand["left_overlap"]), (len(overlap), len(overlap)))
+
+        # Unproven (non-homologous) negative overlap is still rejected even with calibrated ONT end.
+        bad_wing_r = dna(len(overlap)) + unique_r
+        with patch.object(db, "_run_minimap2_wave", side_effect=fake_wave):
+            found_bad = db.scan(pool, {"bad": (wing_l, bad_wing_r)}, "ont", 500, 10000, 1, self.root, parallel=False)
+        self.assertEqual(found_bad["bad"], [])
 
     def test_solved_in_other_library_never_remapped(self):
         def scan(pool, wings, platform, *args, _edge_pending, **kwargs):

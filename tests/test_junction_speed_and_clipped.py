@@ -111,6 +111,24 @@ class ScreeningTests(unittest.TestCase):
 
         self.assertEqual(vote(edits), [vote([e])[0] for e in edits])
 
+    def test_extract_fasta_subset_preserves_order_uses_fai_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "reads.fa"
+            dst = root / "sub.fa"
+            src.write_text(">r1\nACGT\n>r2\nTGCA\n>r3\nGGCC\n")
+            # Build a valid .fai index alongside src.
+            fai = root / "reads.fa.fai"
+            fai.write_text("r1\t4\t4\t4\t5\nr2\t4\t13\t4\t5\nr3\t4\t22\t4\t5\n")
+            n = jr._extract_fasta_subset(src, dst, {"r3", "r1"})
+            self.assertEqual(n, 2)
+            self.assertEqual(dst.read_text(), ">r1\nACGT\n>r3\nGGCC\n")
+            # Duplicate requested ID must raise even when another requested ID is absent.
+            dup = root / "dup.fa"
+            dup.write_text(">r1\nACGT\n>r1\nTGCA\n")
+            with self.assertRaises(ValueError):
+                jr._extract_fasta_subset(dup, dst, {"r1", "missing"})
+
 
 class ClippedTests(unittest.TestCase):
     def setUp(self):

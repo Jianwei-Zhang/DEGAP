@@ -1410,74 +1410,79 @@ def _build_qblocks_sidecar(
                         if len(pending) >= max_in_flight:
                             write_next()
 
-                    for input_index, source in enumerate(contract, 1):
-                        path = source["path"]
-                        prefix = source.get("id_prefix")
-                        is_prefixed = prefix is not None
-                        max_ordinal = wf_filter.max_ordinal(input_index) if (is_prefixed and wf_filter is not None) else None
+                    try:
+                        for input_index, source in enumerate(contract, 1):
+                            path = source["path"]
+                            prefix = source.get("id_prefix")
+                            is_prefixed = prefix is not None
+                            max_ordinal = wf_filter.max_ordinal(input_index) if (is_prefixed and wf_filter is not None) else None
 
-                        with _open_fastq_binary(path, threads=workers) as (stream, early_stop):
-                            readline = stream.readline
-                            rec_idx = 0
-                            while True:
-                                header = readline()
-                                if not header:
-                                    break
-                                seq_line = readline()
-                                plus = readline()
-                                qual_line = readline()
-                                if not (seq_line and plus and qual_line) or not header.startswith(b"@") or not plus.startswith(b"+"):
-                                    raise ValueError(
-                                        "ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): "
-                                        + path
-                                    )
-                                rec_idx += 1
-                                if rec_idx == 1:
-                                    _validate_fastq_record_bytes(
-                                        header, seq_line.rstrip(b"\r\n"), plus, qual_line.rstrip(b"\r\n"), path
-                                    )
-
-                                if is_prefixed:
-                                    if wf_filter is not None:
-                                        if not wf_filter.has_ordinal(input_index, rec_idx):
-                                            if rec_idx >= max_ordinal:
-                                                early_stop[0] = True
-                                                break
-                                            continue
-                                    rid_b = f"{prefix}_{input_index}_{rec_idx}".encode("utf-8")
-                                else:
-                                    parts = header[1:].split(None, 1)
-                                    if not parts or not parts[0]:
+                            with _open_fastq_binary(path, threads=workers) as (stream, early_stop):
+                                readline = stream.readline
+                                rec_idx = 0
+                                while True:
+                                    header = readline()
+                                    if not header:
+                                        break
+                                    seq_line = readline()
+                                    plus = readline()
+                                    qual_line = readline()
+                                    if not (seq_line and plus and qual_line) or not header.startswith(b"@") or not plus.startswith(b"+"):
                                         raise ValueError(
                                             "ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): "
                                             + path
                                         )
-                                    rid_b = parts[0]
-                                    if wf_filter is not None and not wf_filter.has_plain(rid_b):
-                                        continue
+                                    rec_idx += 1
+                                    if rec_idx == 1:
+                                        _validate_fastq_record_bytes(
+                                            header, seq_line.rstrip(b"\r\n"), plus, qual_line.rstrip(b"\r\n"), path
+                                        )
 
-                                seq = seq_line.rstrip(b"\r\n")
-                                qual = qual_line.rstrip(b"\r\n")
-                                _validate_fastq_record_bytes(header, seq, plus, qual, path)
-                                block_items.append((rid_b, seq, qual))
-                                block_raw_bytes += 8 + len(rid_b) + len(seq) + len(qual)
-                                kept_count += 1
-                                if len(block_items) >= QBLOCK_RECORDS or block_raw_bytes >= QBLOCK_MAX_RAW_BYTES:
-                                    flush_block()
-                                if is_prefixed and wf_filter is not None and rec_idx >= max_ordinal:
-                                    early_stop[0] = True
-                                    break
+                                    if is_prefixed:
+                                        if wf_filter is not None:
+                                            if not wf_filter.has_ordinal(input_index, rec_idx):
+                                                if rec_idx >= max_ordinal:
+                                                    early_stop[0] = True
+                                                    break
+                                                continue
+                                        rid_b = f"{prefix}_{input_index}_{rec_idx}".encode("utf-8")
+                                    else:
+                                        parts = header[1:].split(None, 1)
+                                        if not parts or not parts[0]:
+                                            raise ValueError(
+                                                "ONT-only assembly requires valid original FASTQ with genuine qualities (not FASTA): "
+                                                + path
+                                            )
+                                        rid_b = parts[0]
+                                        if wf_filter is not None and not wf_filter.has_plain(rid_b):
+                                            continue
 
-                            total_count += rec_idx
+                                    seq = seq_line.rstrip(b"\r\n")
+                                    qual = qual_line.rstrip(b"\r\n")
+                                    _validate_fastq_record_bytes(header, seq, plus, qual, path)
+                                    block_items.append((rid_b, seq, qual))
+                                    block_raw_bytes += 8 + len(rid_b) + len(seq) + len(qual)
+                                    kept_count += 1
+                                    if len(block_items) >= QBLOCK_RECORDS or block_raw_bytes >= QBLOCK_MAX_RAW_BYTES:
+                                        flush_block()
+                                    if is_prefixed and wf_filter is not None and rec_idx >= max_ordinal:
+                                        early_stop[0] = True
+                                        break
 
-                        if content_hash(path) != source["sha256"] or _path_stat(path) != source_stats[input_index - 1]:
-                            raise ValueError("Original ONT FASTQ changed while indexing: " + path)
+                                total_count += rec_idx
 
-                    flush_block()
-                    while pending:
-                        write_next()
-                    bin_stream.flush()
-                    os.fsync(bin_stream.fileno())
+                            if content_hash(path) != source["sha256"] or _path_stat(path) != source_stats[input_index - 1]:
+                                raise ValueError("Original ONT FASTQ changed while indexing: " + path)
+
+                        flush_block()
+                        while pending:
+                            write_next()
+                        bin_stream.flush()
+                        os.fsync(bin_stream.fileno())
+                    except BaseException:
+                        for fut in pending:
+                            fut.cancel()
+                        raise
 
                 if total_count == 0:
                     raise ValueError("Original ONT FASTQ is empty")

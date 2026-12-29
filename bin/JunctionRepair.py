@@ -131,21 +131,16 @@ def _screen_candidates(lines, window, offset, min_span, min_mapq, limit, pad=0):
 
 
 def _extract_fasta_subset(source, destination, keep_ids):
-    written = 0
-    keep = False
-    with open(source) as src, open(destination, "w") as dst:
-        for line in src:
-            if line.startswith(">"):
-                header = line[1:].strip().split(None, 1)
-                keep = bool(header and header[0] in keep_ids)
-                if keep:
-                    written += 1
-                    if written > len(keep_ids):
-                        raise ValueError("Duplicate junction candidate FASTA identifiers")
-                    dst.write(line)
-            elif keep:
-                dst.write(line)
-    return written
+    if not keep_ids:
+        Path(destination).write_text("")
+        return 0
+    from DirectBridge import _extract_fasta_records
+
+    records = _extract_fasta_records(source, keep_ids, check_duplicate_ids=keep_ids)
+    with open(destination, "w") as dst:
+        for name, (seq, _offset) in records.items():
+            dst.write(f">{name}\n{seq}\n")
+    return len(records)
 
 
 def query_boundary(record, position, *, after=False):
