@@ -1333,20 +1333,42 @@ def _declared_memory_cap_bytes(env=None):
         value = str(env.get(key, "")).strip()
         return int(value) if re.fullmatch(r"[0-9]{1,20}", value) else 0
 
-    job = positive("GPM_JOB_MEMORY_LIMIT_BYTES")
-    if "GPM_JOB_MEMORY_LIMIT_BYTES" in env and not job:
-        return 0  # Never silently bypass a broken explicit override.
+    explicit = []
+    for key in ("GPM_JOB_MEMORY_LIMIT_BYTES", "GPM_REFINEMENT_MEMORY_BYTES"):
+        if key in env:
+            val = positive(key)
+            if not val:
+                return 0  # Never silently bypass a broken explicit override.
+            explicit.append(val)
     # LSF sites can change the default bsub -M unit (KB).
-    lsf_units = {"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30, "TB": 1 << 40}
-    lsf_unit = str(env.get("LSF_UNIT_FOR_LIMITS", "KB")).strip().upper()
+    lsf_units = {
+        "KB": 1 << 10,
+        "MB": 1 << 20,
+        "GB": 1 << 30,
+        "TB": 1 << 40,
+        "PB": 1 << 50,
+        "EB": 1 << 60,
+    }
+    lsf_mem = positive("LSB_DJOB_MEMLIMIT")
+    lsf_cap = 0
+    if lsf_mem:
+        lsf_unit = (str(env.get("LSF_UNIT_FOR_LIMITS", "")).strip() or "KB").upper()
+        if lsf_unit not in lsf_units:
+            return 0  # Fail closed when a declared LSF limit has an unknown unit.
+        lsf_cap = lsf_mem * lsf_units[lsf_unit]
+    slurm_mem_per_cpu = positive("SLURM_MEM_PER_CPU")
+    slurm_per_cpu_cap = (
+        (slurm_mem_per_cpu * (positive("SLURM_CPUS_ON_NODE") or 1)) << 20
+        if slurm_mem_per_cpu
+        else 0
+    )
     caps = (
-        job,
-        positive("GPM_REFINEMENT_MEMORY_BYTES"),
+        *explicit,
         positive("PBS_JOB_MEMORY_LIMIT_BYTES"),
         positive("SGE_JOB_MEMORY_LIMIT_BYTES"),
         positive("SLURM_MEM_PER_NODE") << 20,
-        positive("SLURM_MEM_PER_CPU") * positive("SLURM_CPUS_ON_NODE") << 20,
-        positive("LSB_DJOB_MEMLIMIT") * lsf_units.get(lsf_unit, 0),
+        slurm_per_cpu_cap,
+        lsf_cap,
     )
     return min((cap for cap in caps if cap), default=None)
 
@@ -1364,12 +1386,6 @@ def _cgroup_headroom(group, *, v2):
         if not limit.is_file():
             return None
         value = limit.read_text().strip()
-        if value == "max":
-            return None
-        limit_val = counter(value)
-        if limit_val >= 1 << 60:
-            return None
-        used_val = counter(usage.read_text().strip())
     except OSError as exc:
         # A scheduler may hide just one ancestor. Still probe the other levels.
         if isinstance(exc, (PermissionError, FileNotFoundError)) or exc.errno in (
@@ -1377,7 +1393,19 @@ def _cgroup_headroom(group, *, v2):
         ):
             return None
         raise
-    reclaimable = _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2)
+    if value == "max":
+        return None
+    limit_val = counter(value)
+    if limit_val >= 1 << 60:
+        return None
+    try:
+        used_text = usage.read_text().strip()
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
+            return None
+        raise
+    used_val = counter(used_text)
+    reclaimable = min(used_val, _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2))
     return limit_val - max(0, used_val - reclaimable)
 
 

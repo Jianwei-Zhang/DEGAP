@@ -66,11 +66,37 @@ class MemoryTests(unittest.TestCase):
             root + "/group/child/memory.current": str(2 * GIB),
         })
         self.assertEqual(db._available_memory_bytes(), 8 * GIB)
+        for code in (errno.EPERM, errno.ENOENT, errno.EACCES, errno.EIO):
+            with self.subTest(phase="limit", code=code):
+                self.files[root + "/group/memory.max"] = OSError(code, "read")
+                self.assertEqual(db._available_memory_bytes(), 0 if code == errno.EIO else 8 * GIB)
+        # Once a finite ancestor limit is observed, unreadable usage must fail closed
+        # rather than discarding the tighter 3 GiB cap; only vanished (ENOENT) skips.
         self.files[root + "/group/memory.max"] = str(3 * GIB)
         for code in (errno.EPERM, errno.ENOENT, errno.EACCES, errno.EIO):
-            with self.subTest(code=code):
+            with self.subTest(phase="usage", code=code):
                 self.files[root + "/group/memory.current"] = OSError(code, "read")
-                self.assertEqual(db._available_memory_bytes(), 0 if code == errno.EIO else 8 * GIB)
+                self.assertEqual(db._available_memory_bytes(), 8 * GIB if code == errno.ENOENT else 0)
+
+    def test_memory_stat_permission_denied_is_conservative_and_reclaimable_bounded(self):
+        self.files.update({
+            JOB + LIMIT: str(12 * GIB),
+            JOB + USED: str(5 * GIB),
+            JOB + "/memory.stat": PermissionError(errno.EACCES, "denied"),
+        })
+        self.assertEqual(db._available_memory_bytes(), 7 * GIB)
+        # Reclaimable file cache exceeding usage must never inflate headroom above limit.
+        self.files[JOB + "/memory.stat"] = f"total_inactive_file {20 * GIB}\n"
+        self.assertEqual(db._available_memory_bytes(), 12 * GIB)
+
+    def test_container_namespace_root_cap_with_missing_host_subpath(self):
+        self.files.pop(V1 + LIMIT)
+        self.denied.clear()
+        self.files.update({
+            V1 + LIMIT: str(6 * GIB),
+            V1 + USED: str(1 * GIB),
+        })
+        self.assertEqual(db._available_memory_bytes(), 5 * GIB)
 
     def test_corrupt_readable_child_still_fails_closed(self):
         for limit, used in (("broken", "0"), ("1_000", "0"), ("1000", "?"), ("1000", "-1")):
@@ -83,8 +109,10 @@ class MemoryTests(unittest.TestCase):
             {"GPM_JOB_MEMORY_LIMIT_BYTES": str(8 * GIB)},
             {"GPM_REFINEMENT_MEMORY_BYTES": str(8 * GIB)},
             {"SLURM_MEM_PER_NODE": "8192"},
+            {"SLURM_MEM_PER_NODE": "0", "SLURM_MEM_PER_CPU": "2048", "SLURM_CPUS_ON_NODE": "4"},
             {"SLURM_MEM_PER_CPU": "2048", "SLURM_CPUS_ON_NODE": "4"},
             {"LSB_DJOB_MEMLIMIT": str(8 * GIB // 1024)},
+            {"LSB_DJOB_MEMLIMIT": str(8 * GIB // 1024), "LSF_UNIT_FOR_LIMITS": ""},
             {"LSB_DJOB_MEMLIMIT": "8192", "LSF_UNIT_FOR_LIMITS": "mb"},
             {"LSB_DJOB_MEMLIMIT": "8", "LSF_UNIT_FOR_LIMITS": "GB"},
             {"PBS_JOB_MEMORY_LIMIT_BYTES": str(8 * GIB)},
@@ -95,15 +123,32 @@ class MemoryTests(unittest.TestCase):
                 self.assertEqual(db._declared_memory_cap_bytes(env), 8 * GIB)
                 self.assertEqual(db._available_memory_bytes(), 8 * GIB)
 
+    def test_declared_cap_scheduler_edge_cases(self):
+        # SLURM_MEM_PER_NODE=0 means unlimited, never 0 bytes.
+        with patch.dict(os.environ, {"SLURM_MEM_PER_NODE": "0"}):
+            self.assertIsNone(db._declared_memory_cap_bytes())
+            self.assertEqual(db._available_memory_bytes(), HOST)
+        # SLURM_MEM_PER_CPU without valid SLURM_CPUS_ON_NODE bounds conservatively to 1 CPU.
+        for cpus_env in ({}, {"SLURM_CPUS_ON_NODE": ""}, {"SLURM_CPUS_ON_NODE": "0"}, {"SLURM_CPUS_ON_NODE": "bad"}):
+            env = {"SLURM_MEM_PER_CPU": "2048", **cpus_env}
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(db._declared_memory_cap_bytes(env), 2 * GIB)
+                self.assertEqual(db._available_memory_bytes(), 2 * GIB)
+        # Unknown LSF_UNIT_FOR_LIMITS with an active LSB_DJOB_MEMLIMIT fails closed.
+        with patch.dict(os.environ, {"LSB_DJOB_MEMLIMIT": "8", "LSF_UNIT_FOR_LIMITS": "BOGUS"}):
+            self.assertEqual(db._declared_memory_cap_bytes(), 0)
+            self.assertEqual(db._available_memory_bytes(), 0)
+
     def test_tightest_cap_even_without_cgroup_membership(self):
         self.files["/proc/self/cgroup"] = FileNotFoundError()
         os.environ["GPM_JOB_MEMORY_LIMIT_BYTES"] = str(400 * GIB)
         self.assertEqual(db._available_memory_bytes(), HOST)
         os.environ.update(SLURM_MEM_PER_NODE="16384", GPM_REFINEMENT_MEMORY_BYTES=str(6 * GIB))
         self.assertEqual(db._available_memory_bytes(), 6 * GIB)
-        for value in ("", "0", "-10", "1.2", "32G", "1_000"):
-            with self.subTest(value=value), patch.dict(os.environ, GPM_JOB_MEMORY_LIMIT_BYTES=value):
-                self.assertEqual(db._available_memory_bytes(), 0)
+        for key in ("GPM_JOB_MEMORY_LIMIT_BYTES", "GPM_REFINEMENT_MEMORY_BYTES"):
+            for value in ("", "0", "-10", "1.2", "32G", "1_000"):
+                with self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}):
+                    self.assertEqual(db._available_memory_bytes(), 0)
 
     def test_round_threads_lends_to_survivor_and_observes_cap(self):
         self.files["budget"] = "36 9 1"
@@ -157,6 +202,20 @@ class ChunkWaveTests(unittest.TestCase):
     def test_parallel_wave_saturates_budget(self):
         self.assertEqual(self.wave(HOST, 18), [2] * 18)
         self.assertEqual(self.wave(10 * GIB, 2, budget=37), [18, 19])
+
+    def test_low_ram_high_cpu_container_clamps_to_single_thread(self):
+        jobs = [(str(i), "target", "query", f"out{i}", "asm20", ("-c",)) for i in range(4)]
+        for avail in (2 * GIB, 4 * GIB):
+            for count in (1, 4):
+                launches = []
+                with self.subTest(avail=avail, count=count), \
+                     patch.object(db, "_available_memory_bytes", return_value=avail), \
+                     patch.object(db, "_stat_file_bytes", side_effect=lambda path: (512 << 20) if path == "query" else 1), \
+                     patch.object(db, "_available_scratch_bytes", return_value=1 << 50), \
+                     patch.object(db, "_run_minimap2_job", side_effect=lambda job, cpu, broker, **kw: launches.append(cpu)):
+                    db._run_minimap2_wave(jobs[:count], 72, is_chunked=True, pre_reserved=True)
+                self.assertEqual(launches, [1] * count)
+                self.assertEqual(db._chunk_ram_reserved, 0)
 
     def test_wide_worker_reservation_reduces_next_wave_capacity(self):
         job = ("attempt", "target", "query", "out", "asm20", ("-c",))
