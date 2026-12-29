@@ -1,13 +1,16 @@
 import json
 from pathlib import Path
+import random
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 import ExtensionFamilies as ef
 from ExtensionFamilies import AttemptResult, Connection, FamilySearch
+from GapFillDefaults import DEFAULT_LENGTH, DEFAULT_ROUNDS
 
 
 class FamilySearchTests(unittest.TestCase):
@@ -113,6 +116,38 @@ class FamilySearchTests(unittest.TestCase):
         self.assertEqual((search.status, search.total_rounds), ("exhausted", 2))
         self.assertIsNone(search.winner)
         self.assertTrue(all(len(f.versions) == 1 for f in search.families.values()))
+
+    def test_default_budget_keeps_growing_peer_until_last_shared_attempt(self):
+        def extend(family, directory):
+            if family.key == "L":
+                return AttemptResult(stop_reason="no_extension_contigs")
+            return self.extend(family, directory)
+
+        search = self.search(max_rounds=DEFAULT_ROUNDS, max_length=DEFAULT_LENGTH).run(extend, self.compare)
+        self.assertEqual((search.status, search.total_rounds), ("round_limit", 20))
+        self.assertEqual((search.families["L"].attempts, search.families["R"].attempts), (1, 19))
+        self.assertIn(("L", 0, "R", 19), self.pairs)
+
+    def test_default_budget_stops_after_exhaustion_and_eligible_anchor_retries(self):
+        from FamilyRound import SingleRound
+
+        runner = SingleRound(SimpleNamespace(allow_terminal_backoff=True), context={})
+        stops = {"L": "no_extension_contigs", "R": "noExtensionReadsFoundAfterParameterRelaxation"}
+
+        def exhausted(family, directory):
+            return AttemptResult(stop_reason=stops[family.key])
+
+        # Only long, non-repetitive seeds qualify for the initial 2 kb legacy backoff.
+        rng = random.Random(83)
+        for retries in range(3):
+            with self.subTest(retries=retries), patch.object(runner, "_call", side_effect=exhausted):
+                for i, (key, _, path) in enumerate(self.seeds):
+                    seq = "".join(rng.choices("ACGT", k=4000 if i < retries else 40))
+                    Path(path).write_text(f">{key}\n{seq}\n")
+                search = self.search(directory=self.root / f"search-{retries}", max_rounds=DEFAULT_ROUNDS,
+                                     max_length=DEFAULT_LENGTH).run(runner, lambda *_: [])
+                self.assertEqual((search.status, search.total_rounds), ("exhausted", 2 + retries))
+                self.assertEqual({k: f.stop_reason for k, f in search.families.items()}, stops)
 
     def test_zero_growth_stops_only_that_family_without_new_version(self):
         def extend(family, directory):

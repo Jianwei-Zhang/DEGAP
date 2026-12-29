@@ -87,18 +87,14 @@ def parse_arguments():
         '--max_rounds',
         type=int,
         default=None,
-        help='Maximum number of extension rounds per chromosome end. Extension stops when round number exceeds this value. '
-             'Default: None (no limit, unified with gapfiller and ctglinker modes). '
-             'Note: Each chromosome end is extended independently; this limit applies to each end separately'
+        help='Maximum extension attempts per chromosome end, including unsuccessful attempts (default: no limit)'
     )
 
     parser.add_argument(
         '--max_extension_length',
         type=int,
         default=None,
-        help='Maximum cumulative extension length in bp per chromosome end. Extension stops when total extended length exceeds this value. '
-             'Default: None (no limit, unified with gapfiller and ctglinker modes). '
-             'Note: Each chromosome end is extended independently; this limit applies to each end separately'
+        help='Cumulative extension budget in bp per chromosome end; last completed attempt may cross it (default: no limit)'
     )
 
     parser.add_argument(

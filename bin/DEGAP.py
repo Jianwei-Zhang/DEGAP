@@ -20,7 +20,7 @@ from selectRawReads import selectRawReads
 import GapfillerVisualizer
 from GapfillerVisualizer import GapfillerLogParser, HTMLReportGenerator
 import glob
-from GapFillDefaults import add_options, resolve_defaults, resolve_read_subtraction
+from GapFillDefaults import DEFAULT_LENGTH, DEFAULT_ROUNDS, add_options, resolve_defaults, resolve_read_subtraction
 from FamilyTools import load_gap_hashes
 
 load_gap_hashes()
@@ -106,7 +106,7 @@ def usage():
 	print ("\nExtension Control Options:")
 	print ("--MaximumExtensionLength BP|unlimited   Shared extension budget; last complete attempt may cross it")
 	print ("--MaximumExtensionRound N|unlimited     Shared left/right attempts, including unsuccessful attempts")
-	print ("                                 GapFiller defaults: 10 attempts and 500000 bp; other modes unchanged")
+	print (f"                                 GapFiller defaults: {DEFAULT_ROUNDS} attempts and {DEFAULT_LENGTH} bp; other modes unlimited by default")
 	print ("\nK-mer Filtering Options:")
 	print ("--kmer_filter / --no-kmer-filter        On by default in all modes; use --no-kmer-filter to disable")
 	print ("--kmer-mode auto|on|off --kmer-auto-max-gb N  auto: direct mapping below or at N GiB per library (4 by default)")

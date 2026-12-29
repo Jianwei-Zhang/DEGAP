@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,11 +21,23 @@ class GapFillDefaultsTests(unittest.TestCase):
         return vars(args)
 
     def test_same_default_for_single_gap_and_genome(self):
-        expected = {'MaximumExtensionRound': 10, 'MaximumExtensionLength': 500000, 'kmer_filter': True}
+        expected = {'MaximumExtensionRound': 20, 'MaximumExtensionLength': 500000, 'kmer_filter': True}
         self.assertEqual(self.parse([]), expected)
         self.assertEqual(self.parse([], auto=True), expected)
         self.assertEqual(self.parse([], mode=False), {'MaximumExtensionRound': None, 'MaximumExtensionLength': None, 'kmer_filter': True})
         self.assertEqual(self.parse(['--no-kmer-filter'], mode=False), {'MaximumExtensionRound': None, 'MaximumExtensionLength': None, 'kmer_filter': False})
+
+    def test_public_help_reports_gap_defaults(self):
+        for script, expected in [('DEGAP.py', 'GapFiller defaults: 20 attempts and 500000 bp'),
+                                 ('AutoGapfiller.py', 'GapFiller default: 20)')]:
+            with self.subTest(script=script):
+                path = Path(__file__).resolve().parents[1] / 'bin' / script
+                help_text = subprocess.check_output([sys.executable, str(path), '--help'], text=True)
+                self.assertIn(expected, ' '.join(help_text.split()))
+
+    def test_explicit_ten_is_not_upgraded(self):
+        for auto in (False, True):
+            self.assertEqual(self.parse(['--MaximumExtensionRound', '10'], auto=auto)['MaximumExtensionRound'], 10)
 
     def test_generated_values_preserve_zero_unlimited_and_disabled(self):
         options = ['--MaximumExtensionRound', '0', '--MaximumExtensionLength', 'unlimited', '--no-kmer-filter']
@@ -60,7 +73,10 @@ class GapFillDefaultsTests(unittest.TestCase):
 
         base_argv = ['TelSeekerPart2.py', '--out', '/tmp/out', '--genome', '/tmp/g.fa']
         with patch.object(sys, 'argv', base_argv):
-            self.assertTrue(TelSeekerPart2.parse_arguments().kmer_filter)
+            args = TelSeekerPart2.parse_arguments()
+            self.assertTrue(args.kmer_filter)
+            self.assertIsNone(args.max_rounds)
+            self.assertIsNone(args.max_extension_length)
         with patch.object(sys, 'argv', base_argv + ['--no-kmer-filter']):
             self.assertFalse(TelSeekerPart2.parse_arguments().kmer_filter)
         with patch.object(sys, 'argv', base_argv + ['--kmer_filter']):
