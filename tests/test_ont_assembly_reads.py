@@ -268,6 +268,106 @@ class ONTQualityTests(unittest.TestCase):
                     ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working)
                 self.assertFalse(list(self.cache.glob("*.qblocks.ref")))
 
+    def test_qblocks_paired_fai_preserves_archived_mtime_and_rejects_backdated_edit(self):
+        contract = self._compressed_reads()
+        old = self._working("old", ["r1", "r2", "r3"])
+        expected = ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=old)
+        working = self._working("archived", ["r3", "r2"])
+        fai = Path(str(working) + ".fai")
+        fai.write_text("r3\t4\t4\t4\t5\nr2\t4\t13\t4\t5\n")
+        receipt = working.parent / "read-subtraction.json"
+        receipt.write_text(json.dumps(dict(
+            schema="degap.read-subtraction.v1", mode="auto", platform="ont", counts={"output_reads": 2},
+            output_fai=dict(path=str(fai), size=fai.stat().st_size, sha256=hashlib.sha256(fai.read_bytes()).hexdigest()),
+            output_fasta=dict(path=str(working), size=working.stat().st_size,
+                              sha256=hashlib.sha256(working.read_bytes()).hexdigest()),
+        )))
+        # Simulate cp -a / rsync -a: mtimes are preserved in the past while ctimes are now,
+        # with working written before receipt (mtime_ns <= receipt.mtime_ns and ctime_ns <= receipt.ctime_ns).
+        past = 1_700_000_000_000_000_000
+        os.utime(working, ns=(past, past))
+        os.utime(receipt, ns=(past + 1_000_000, past + 1_000_000))
+        with patch.object(ont, "_STAT_FINGERPRINT_MIN_BYTES", 1), \
+             patch.object(ont, "_open_fastq_binary", side_effect=AssertionError("reopened")), \
+             patch.object(ont, "_iter_working_fasta_ids", side_effect=AssertionError("scanned FASTA")):
+            self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working), expected)
+        # Backdated replacement after receipt creation bumps working.ctime_ns > receipt.ctime_ns,
+        # so the fast path must decline and fall back to scanning FASTA headers.
+        working2 = self._working("tampered", ["r1", "r2"])
+        fai2 = Path(str(working2) + ".fai")
+        fai2.write_text("r3\t4\t4\t4\t5\nr2\t4\t13\t4\t5\n")
+        receipt2 = working2.parent / "read-subtraction.json"
+        receipt2.write_text(json.dumps(dict(
+            schema="degap.read-subtraction.v1", mode="auto", platform="ont", counts={"output_reads": 2},
+            output_fai=dict(path=str(fai2), size=fai2.stat().st_size, sha256=hashlib.sha256(fai2.read_bytes()).hexdigest()),
+            output_fasta=dict(path=str(working2), size=working2.stat().st_size,
+                              sha256=hashlib.sha256(working2.read_bytes()).hexdigest()),
+        )))
+        os.utime(receipt2, ns=(past + 1_000_000, past + 1_000_000))
+        # Ensure coarse Linux filesystem clock ticks advance before backdating working2.
+        import time
+        while working2.stat().st_ctime_ns <= receipt2.stat().st_ctime_ns:
+            time.sleep(0.01)
+            os.utime(working2, ns=(past, past))
+        scanned = []
+        real_iter = ont._iter_working_fasta_ids
+        with patch.object(ont, "_STAT_FINGERPRINT_MIN_BYTES", 1), \
+             patch.object(ont, "_iter_working_fasta_ids", side_effect=lambda p: (scanned.append(p) or real_iter(p))):
+            self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working2), expected)
+        self.assertTrue(scanned)
+
+    def test_qblocks_cardinality_shortcut_and_early_miss_fai_verify(self):
+        contract = self._compressed_reads()
+        small1 = self._working("small1", ["r1"])
+        small2 = self._working("small2", ["r2"])
+        ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=small1)
+        ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=small2)
+        bigger = self._working("bigger", ["r1", "r2", "r3"])
+        fai = Path(str(bigger) + ".fai")
+        # Deliberately omit trailing newline to verify exact chunked line counting.
+        fai.write_bytes(b"r1\t4\t4\t4\t5\nr2\t4\t13\t4\t5\nr3\t4\t22\t4\t5")
+        (bigger.parent / "read-subtraction.json").write_text(json.dumps(dict(
+            schema="degap.read-subtraction.v1", mode="auto", platform="ont", counts={"output_reads": 3},
+            output_fai=dict(path=str(fai), size=fai.stat().st_size, sha256=hashlib.sha256(fai.read_bytes()).hexdigest()),
+            output_fasta=dict(path=str(bigger), size=bigger.stat().st_size,
+                              sha256=hashlib.sha256(bigger.read_bytes()).hexdigest()),
+        )))
+        # Neither 1-read candidate can cover 3 distinct reads: cardinality check rejects
+        # both without running SQLite _ids_covered queries; _iter_working_fasta_ids runs
+        # ONLY once for building the new sidecar (never for coverage fallback).
+        scans = []
+        real_iter = ont._iter_working_fasta_ids
+        with patch.object(ont, "_ids_covered", side_effect=AssertionError("queried smaller sidecar")), \
+             patch.object(ont, "_iter_working_fasta_ids", side_effect=lambda p: (scans.append(p) or real_iter(p))):
+            resolved = ont._qblocks_lookup(["r3"], contract, self.cache, working_fasta=bigger)
+        self.assertEqual(resolved["r3"][1], "JJJJ")
+        self.assertEqual(len(scans), 1)
+        self.assertEqual(len(list(self.cache.glob("*.qblocks.json"))), 3)
+        # Early-miss path with equal cardinality (2 vs 2) and non-UTF8 guard in _ids_covered.
+        pair_a = self._working("pair_a", ["r1", "r2"])
+        pair_b = self._working("pair_b", ["r2", "r3"])
+        cache2 = self.root / "cache2"
+        ont._qblocks_lookup(["r1"], contract, cache2, working_fasta=pair_a)
+        fai_b = Path(str(pair_b) + ".fai")
+        fai_b.write_bytes(b"r3\t4\t4\t4\t5\nr2\t4\t13\t4\t5")
+        (pair_b.parent / "read-subtraction.json").write_text(json.dumps(dict(
+            schema="degap.read-subtraction.v1", mode="auto", platform="ont", counts={"output_reads": 2},
+            output_fai=dict(path=str(fai_b), size=fai_b.stat().st_size, sha256=hashlib.sha256(fai_b.read_bytes()).hexdigest()),
+            output_fasta=dict(path=str(pair_b), size=pair_b.stat().st_size,
+                              sha256=hashlib.sha256(pair_b.read_bytes()).hexdigest()),
+        )))
+        scans2 = []
+        with patch.object(ont, "_SQL_IN_BATCH", 1), \
+             patch.object(ont, "_iter_working_fasta_ids", side_effect=lambda p: (scans2.append(p) or real_iter(p))):
+            self.assertEqual(ont._qblocks_lookup(["r3"], contract, cache2, working_fasta=pair_b)["r3"][1], "JJJJ")
+        self.assertEqual(len(scans2), 1)
+        db_file, = list(cache2.glob("*.qblocks.sqlite"))[:1]
+        conn = sqlite3.connect(db_file)
+        try:
+            self.assertFalse(ont._ids_covered(conn, [b"\xffbad"]))
+        finally:
+            conn.close()
+
     def test_streaming_mode_caches_only_selected_reads_and_validates(self):
         import ONTAssemblyReads as ont_mod
         gz = self.root / "large.fq.gz"

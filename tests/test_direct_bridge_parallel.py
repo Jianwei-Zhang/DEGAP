@@ -1596,6 +1596,86 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             files["/sys/fs/cgroup/job/memory.max"] = "unknown"
             self.assertEqual(db._available_memory_bytes(), 0)
 
+    def test_memory_headroom_reclaims_clean_file_cache_and_handles_missing_cgroup(self):
+        # Cgroup v2: clean unmapped inactive+active file cache is reclaimable; shmem/mapped/dirty are not.
+        v2_files = {
+            "/proc/meminfo": "MemAvailable: 200000000 kB\n",
+            "/proc/self/cgroup": "0::/job\n",
+            "/sys/fs/cgroup/job/memory.max": "128000000000",
+            "/sys/fs/cgroup/job/memory.current": "124000000000",
+            "/sys/fs/cgroup/job/memory.stat": (
+                "anon 4000000000\n"
+                "shmem 10000000000\n"
+                "inactive_file 80000000000\n"
+                "active_file 30000000000\n"
+                "file_mapped 2000000000\n"
+                "file_dirty 1000000000\n"
+                "file_writeback 500000000\n"
+            ),
+        }
+        with patch.object(Path, "read_text", lambda path: v2_files[str(path)]), \
+             patch.object(Path, "is_file", lambda path: str(path) in v2_files):
+            # Reclaimable = 80G + 30G - 2G - 1G - 0.5G = 106.5G; effective_used = 17.5G; free = 110.5G.
+            self.assertEqual(db._available_memory_bytes(), 110_500_000_000)
+
+        # Cgroup v1 co-mounted controller (cpu,memory) with total_inactive_file / total_active_file.
+        v1_files = {
+            "/proc/meminfo": "MemAvailable: 200000000 kB\n",
+            "/proc/self/cgroup": "4:cpu,memory:/lsf/job1\n",
+            "/sys/fs/cgroup/cpu,memory/memory.limit_in_bytes": "9223372036854771712",
+            "/sys/fs/cgroup/cpu,memory/memory.usage_in_bytes": "100000000000",
+            "/sys/fs/cgroup/cpu,memory/lsf/job1/memory.limit_in_bytes": "100000000000",
+            "/sys/fs/cgroup/cpu,memory/lsf/job1/memory.usage_in_bytes": "95000000000",
+            "/sys/fs/cgroup/cpu,memory/lsf/job1/memory.stat": (
+                "total_inactive_file 60000000000\n"
+                "total_active_file 20000000000\n"
+                "total_mapped_file 5000000000\n"
+                "total_dirty 0\n"
+                "total_writeback 0\n"
+            ),
+        }
+        with patch.object(Path, "read_text", lambda path: v1_files[str(path)]), \
+             patch.object(Path, "is_file", lambda path: str(path) in v1_files):
+            # Reclaimable = 75G; effective_used = 20G; free = 80G.
+            self.assertEqual(db._available_memory_bytes(), 80_000_000_000)
+
+        # Missing /proc/self/cgroup must preserve valid MemAvailable rather than forcing serial.
+        def read_no_cgroup(path):
+            if str(path) == "/proc/meminfo":
+                return "MemAvailable: 65536000 kB\n"
+            raise FileNotFoundError(str(path))
+
+        with patch.object(Path, "read_text", read_no_cgroup):
+            self.assertEqual(db._available_memory_bytes(), 65536000 * 1024)
+
+    def test_reserve_chunk_workers_wakes_immediately_on_cancel(self):
+        tiny = self.root / "tiny_cancel.fa"
+        tiny.write_text(">q\nACGT\n")
+        jobs = [(str(i), tiny, tiny, self.root / f"out{i}.paf", "asm20", ("-c", "--eqx")) for i in range(4)]
+        cancel = db._CancelToken()
+        with patch.object(db, "_available_memory_bytes", return_value=4 * 1024**3):
+            _, held = db._reserve_chunk_workers(jobs, 8, None)
+            try:
+                err = []
+
+                def waiter():
+                    try:
+                        db._reserve_chunk_workers(jobs, 8, cancel)
+                    except BaseException as exc:
+                        err.append(exc)
+
+                t = threading.Thread(target=waiter)
+                t.start()
+                time.sleep(0.02)
+                cancel.cancel()
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(err), 1)
+                self.assertIsInstance(err[0], db._CancelledError)
+            finally:
+                db._release_chunk_workers(held)
+            self.assertEqual(db._chunk_ram_reserved, 0)
+
     def test_chunk_worker_cpu_memory_limits_and_failure_release(self):
         tiny = self.root / "tiny.fa"
         tiny.write_text(">q\nACGT\n")

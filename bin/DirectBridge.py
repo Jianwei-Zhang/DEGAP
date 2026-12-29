@@ -1292,18 +1292,67 @@ def _estimate_minimap2_peak_bytes(target_path, query_path, cpu=1, *, extra_args=
     return base_bytes + index_bytes + query_batch_bytes + thread_bytes
 
 
+def _cgroup_reclaimable_bytes(stat_path, *, v2):
+    """Conservatively estimate clean unmapped file cache reclaimable inside a cgroup."""
+    try:
+        if not stat_path.is_file():
+            return 0
+        stats = {}
+        for line in stat_path.read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    stats[parts[0]] = int(parts[1])
+                except ValueError:
+                    continue
+        if v2:
+            file_lru = stats.get("inactive_file", 0) + stats.get("active_file", 0)
+            non_reclaim = stats.get("file_mapped", 0) + stats.get("file_dirty", 0) + stats.get("file_writeback", 0)
+        else:
+            inactive = stats.get("total_inactive_file", stats.get("inactive_file", 0))
+            active = stats.get("total_active_file", stats.get("active_file", 0))
+            mapped = stats.get("total_mapped_file", stats.get("mapped_file", 0))
+            dirty = stats.get("total_dirty", stats.get("dirty", 0))
+            writeback = stats.get("total_writeback", stats.get("writeback", 0))
+            file_lru = inactive + active
+            non_reclaim = mapped + dirty + writeback
+        return max(0, file_lru - non_reclaim)
+    except OSError:
+        return 0
+
+
 def _available_memory_bytes():
     """Linux MemAvailable, limited by any tighter job/ancestor cgroup (v2 or v1)."""
     try:
         meminfo = Path("/proc/meminfo").read_text().splitlines()
         free = next(int(row.split()[1]) * 1024 for row in meminfo if row.startswith("MemAvailable:"))
-        for row in Path("/proc/self/cgroup").read_text().splitlines():
+    except (OSError, ValueError, StopIteration, IndexError):
+        return 0  # no speculative parallelism without a memory estimate
+    try:
+        cgroup_rows = Path("/proc/self/cgroup").read_text().splitlines()
+    except FileNotFoundError:
+        return max(0, free)
+    except OSError:
+        return 0
+    try:
+        for row in cgroup_rows:
             _, controllers, name = row.split(":", 2)
             root = Path("/sys/fs/cgroup")
-            if not controllers:
+            v2 = not controllers
+            if v2:
                 limit, used = "memory.max", "memory.current"
             elif "memory" in controllers.split(","):
-                root /= "memory"
+                mem_root = root / "memory"
+                if (
+                    not (mem_root / "memory.limit_in_bytes").is_file()
+                    and "," in controllers
+                    and "/" not in controllers
+                    and ".." not in controllers
+                    and (root / controllers / "memory.limit_in_bytes").is_file()
+                ):
+                    root = root / controllers
+                else:
+                    root = mem_root
                 limit, used = "memory.limit_in_bytes", "memory.usage_in_bytes"
             else:
                 continue
@@ -1315,10 +1364,13 @@ def _available_memory_bytes():
                 if (group / limit).is_file():
                     value = (group / limit).read_text().strip()
                     if value != "max":
-                        free = min(free, int(value) - int((group / used).read_text()))
+                        limit_val = int(value)
+                        used_val = int((group / used).read_text())
+                        reclaimable = min(used_val, _cgroup_reclaimable_bytes(group / "memory.stat", v2=v2))
+                        free = min(free, limit_val - max(0, used_val - reclaimable))
         return max(0, free)
-    except (OSError, ValueError, StopIteration, IndexError):
-        return 0  # no speculative parallelism without a memory estimate
+    except (OSError, ValueError, IndexError):
+        return 0  # fail closed if an active cgroup memory limit cannot be parsed
 
 
 _chunk_ram_cond = threading.Condition()
@@ -1333,18 +1385,29 @@ def _reserve_chunk_workers(jobs, budget, cancel):
         _estimate_minimap2_peak_bytes(target, query, 4, extra_args=extra)
         for _, target, query, _, _, extra in jobs
     ))
-    with _chunk_ram_cond:
-        while True:
-            if cancel is not None and cancel.is_set():
-                raise _CancelledError("Wave cancelled while waiting for memory")
-            available = _available_memory_bytes() * 4 // 5 - _chunk_ram_reserved
-            if available >= peak or not _chunk_ram_reserved:
-                # Preserve serial progress on small/unknown hosts. The broker, if
-                # configured, must still grant the full envelope before each launch.
-                workers = max(1, min(cap, available // peak))
-                _chunk_ram_reserved += workers * peak
-                return workers, workers * peak
-            _chunk_ram_cond.wait(timeout=0.1)
+
+    def _wake():
+        with _chunk_ram_cond:
+            _chunk_ram_cond.notify_all()
+
+    if cancel is not None:
+        cancel.add_callback(_wake)
+    try:
+        with _chunk_ram_cond:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise _CancelledError("Wave cancelled while waiting for memory")
+                available = _available_memory_bytes() * 4 // 5 - _chunk_ram_reserved
+                if available >= peak or not _chunk_ram_reserved:
+                    # Preserve serial progress on small/unknown hosts. The broker, if
+                    # configured, must still grant the full envelope before each launch.
+                    workers = max(1, min(cap, available // peak))
+                    _chunk_ram_reserved += workers * peak
+                    return workers, workers * peak
+                _chunk_ram_cond.wait(timeout=0.1)
+    finally:
+        if cancel is not None:
+            cancel.remove_callback(_wake)
 
 
 def _release_chunk_workers(reservation):

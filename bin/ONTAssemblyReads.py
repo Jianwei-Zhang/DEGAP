@@ -1549,23 +1549,34 @@ def _build_qblocks_sidecar(
 
 def _ids_covered(connection, ids):
     """Check every distinct ID per bounded batch against idx_reads_id (not just the selected K)."""
+    batch_size = max(1, int(_SQL_IN_BATCH))
+    try:
+        connection.execute("PRAGMA cache_size = -32768")
+    except sqlite3.DatabaseError:
+        pass
+    full_sql = f"SELECT count(*) FROM reads WHERE id IN ({','.join('?' for _ in range(batch_size))})"
     batch = set()
 
     def covered():
-        marks = ",".join("?" for _ in batch)
-        count, = connection.execute(f"SELECT count(*) FROM reads WHERE id IN ({marks})", tuple(batch)).fetchone()
+        sql = full_sql if len(batch) == batch_size else (
+            f"SELECT count(*) FROM reads WHERE id IN ({','.join('?' for _ in batch)})"
+        )
+        count, = connection.execute(sql, tuple(batch)).fetchone()
         return count == len(batch)
 
     for rid in ids:
-        batch.add(rid.decode("utf-8"))
-        if len(batch) == _SQL_IN_BATCH:
+        try:
+            batch.add(rid.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+        if len(batch) == batch_size:
             if not covered():
                 return False
             batch.clear()
     return not batch or covered()
 
 
-def _subtraction_fai_coverage(connection, wf):
+def _subtraction_fai_coverage(connection, wf, *, saved_reads=None, fai_cache=None):
     """Use only the paired, sealed subtraction index. A fresh-looking bare .fai can omit interior IDs."""
     path = Path(wf["path"])
     receipt = path.parent / "read-subtraction.json"
@@ -1573,8 +1584,12 @@ def _subtraction_fai_coverage(connection, wf):
     try:
         if not receipt.is_file() or receipt.is_symlink() or not fai.is_file() or fai.is_symlink():
             return None
+        receipt_st = receipt.stat()
         meta = json.loads(receipt.read_bytes())
         fa_info, idx = meta["output_fasta"], meta["output_fai"]
+        expected_reads = meta["counts"]["output_reads"]
+        if type(expected_reads) is not int or expected_reads < 0:
+            return None
         # read_digest may be a stat token for large FASTAs. Only trust the producer's
         # paired publication if the FASTA hasn't changed since the receipt was written.
         size = wf["stat"]["size"]
@@ -1587,29 +1602,109 @@ def _subtraction_fai_coverage(connection, wf):
             or fa_info["size"] != size
             or not _is_hex64(fa_info["sha256"])
             or (exact_digest and fa_info["sha256"] != wf["sha256"])
-            or wf["stat"]["ctime_ns"] > receipt.stat().st_mtime_ns
+            or wf["stat"]["mtime_ns"] > receipt_st.st_mtime_ns
+            or wf["stat"]["ctime_ns"] > receipt_st.st_ctime_ns
             or idx["path"] != str(fai)
-            or idx["size"] != fai.stat().st_size
+            or not _is_hex64(idx["sha256"])
         ):
             return None
-        digest = hashlib.sha256()
-        count = 0
 
-        def ids(stream):
-            nonlocal count
-            for line in stream:
-                digest.update(line)
-                count += 1
-                yield line.split(b"\t", 1)[0]
+        fd = os.open(fai, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size != idx["size"]:
+                return None
+            fai_stat = _fd_stat(fst)
+            cache_key = (str(fai), idx["sha256"], expected_reads, tuple(sorted(fai_stat.items())))
+            cached_ok = fai_cache.get(cache_key) if fai_cache is not None else None
+            if cached_ok is False:
+                return None
+            # A sidecar with fewer unique reads than a verified subtraction index cannot cover it.
+            if saved_reads is not None and saved_reads < expected_reads:
+                if cached_ok is True:
+                    return False
+                digest = hashlib.sha256()
+                count = 0
+                ended_nl = True
+                with os.fdopen(fd, "rb", buffering=0) as raw:
+                    fd = -1
+                    while True:
+                        chunk = raw.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        count += chunk.count(b"\n")
+                        ended_nl = chunk[-1] == 10
+                if not ended_nl:
+                    count += 1
+                ok = digest.hexdigest() == idx["sha256"] and count == expected_reads
+                if fai_cache is not None:
+                    fai_cache[cache_key] = ok
+                return False if ok else None
 
-        with fai.open("rb") as stream:
-            rows = ids(stream)
-            covered = _ids_covered(connection, rows)
-            if not covered:
-                # Finish verifying the index before trusting even a negative result.
-                deque(rows, maxlen=0)
-        if digest.hexdigest() == idx["sha256"] and count == meta["counts"]["output_reads"]:
-            return covered
+            digest = hashlib.sha256()
+            count = 0
+            carry = b""
+            ended_nl = True
+            chunk_buf = None
+            chunk_pos = 0
+
+            def ids(raw):
+                nonlocal count, carry, ended_nl, chunk_buf, chunk_pos
+                while True:
+                    chunk = raw.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    ended_nl = chunk[-1] == 10
+                    data = carry + chunk if carry else chunk
+                    last_nl = data.rfind(b"\n")
+                    if last_nl < 0:
+                        carry = data
+                        continue
+                    carry = data[last_nl + 1 :]
+                    lines = data[:last_nl].split(b"\n")
+                    chunk_buf = lines
+                    for i, line in enumerate(lines):
+                        chunk_pos = i + 1
+                        count += 1
+                        yield line.split(b"\t", 1)[0]
+                    chunk_buf = None
+                    chunk_pos = 0
+                if carry:
+                    count += 1
+                    ended_nl = True
+                    line = carry
+                    carry = b""
+                    yield line.split(b"\t", 1)[0]
+
+            with os.fdopen(fd, "rb", buffering=0) as raw:
+                fd = -1
+                rows = ids(raw)
+                covered = _ids_covered(connection, rows)
+                if not covered:
+                    # Finish verifying the index in 4 MiB chunks before trusting even a negative result.
+                    if chunk_buf is not None:
+                        count += len(chunk_buf) - chunk_pos
+                        chunk_buf = None
+                    while True:
+                        chunk = raw.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        count += chunk.count(b"\n")
+                        ended_nl = chunk[-1] == 10
+                    if not ended_nl:
+                        count += 1
+            ok = digest.hexdigest() == idx["sha256"] and count == expected_reads
+            if fai_cache is not None:
+                fai_cache[cache_key] = ok
+            if ok:
+                return covered
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            drop_file_cache(fai)
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
@@ -1655,7 +1750,7 @@ def _find_legacy_qblocks(dir_fd, identity, request):
 
 
 @contextlib.contextmanager
-def _open_qblocks(cache_dir, dir_fd, key, request, identity, ref):
+def _open_qblocks(cache_dir, dir_fd, key, request, identity, ref, *, fai_cache=None):
     """Re-read under the artifact lock. Keep the same verified descriptors through coverage and lookup."""
     db_name, bin_name = key + ".qblocks.sqlite", key + ".qblocks.bin"
     raw = _read_json_nofollow(dir_fd, key + ".qblocks.json")
@@ -1695,7 +1790,8 @@ def _open_qblocks(cache_dir, dir_fd, key, request, identity, ref):
             raise ValueError("ONT quality cache changed: " + bin_name)
         if not exact and ref is None and "working_fasta" in inputs:
             wf = request["working_fasta"]
-            covered = _subtraction_fai_coverage(connection, wf)
+            saved_reads = saved.get("reads") if type(saved.get("reads")) is int else None
+            covered = _subtraction_fai_coverage(connection, wf, saved_reads=saved_reads, fai_cache=fai_cache)
             if covered is None:
                 covered = _ids_covered(connection, _iter_working_fasta_ids(wf["path"]))
             if not covered:
@@ -1732,11 +1828,12 @@ def _locked_qblocks(cache_dir, dir_fd, request, threads):
             candidates = [key]
         else:
             candidates = _find_legacy_qblocks(dir_fd, identity, request)
+        fai_cache = {}
         for key in candidates:
             with _open_lock_nofollow(dir_fd, key + ".qblocks.lock") as old_lock:
                 fcntl.flock(old_lock, fcntl.LOCK_SH)
                 _verify_sources(contract)
-                with _open_qblocks(cache_dir, dir_fd, key, request, identity, ref) as candidate:
+                with _open_qblocks(cache_dir, dir_fd, key, request, identity, ref, fai_cache=fai_cache) as candidate:
                     if candidate is None:
                         continue
                     proof, handles = candidate
