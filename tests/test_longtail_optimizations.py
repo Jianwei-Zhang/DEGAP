@@ -3,8 +3,12 @@ import os
 from pathlib import Path
 import random
 import shlex
+import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -200,6 +204,169 @@ class SchedulingTests(Workspace):
         req, = [r for op, r in server.events if op == 'request']
         self.assertEqual((req['stage'], req['desired_cpu']), ('junction-mapping', 2))
         self.assertFalse(server.live)
+
+    def test_junction_nonexecutable_helper_receipt_stability_and_broker_only(self):
+        from tests.test_degap_grants_and_batch_scan import start_broker
+        worker = self.worker()
+        worker.total_cpu, worker.workers = 2, 2
+        worker._publish_remaining(1)
+        seq = self.fasta('ref.fa', 'ACGT' * 200)
+        qry = self.fasta('qry.fa', 'ACGT' * 200)
+        mapper = self.root / 'minimap2'
+        mapper.write_text(
+            '#!/bin/sh\n'
+            'printf "fixture\\t800\\t0\\t800\\t+\\tfixture\\t800\\t0\\t800\\t800\\t800\\t60\\ttp:A:P\\tcs:Z::800\\n"\n'
+        )
+        mapper.chmod(0o755)
+        helper_copy = self.root / 'ResourceLeaseClient.py'
+        shutil.copyfile(leases.__file__, helper_copy)
+        helper_copy.chmod(0o644)  # Lost executable bit after copy/sync.
+        self.assertFalse(os.access(helper_copy, os.X_OK))
+
+        work = self.root / 'align_work'
+        work.mkdir()
+        env_vars = dict(worker._worker_env(), PATH=str(self.root) + ':' + os.environ['PATH'])
+        env_vars.pop('CGAT_RESOURCE_BROKER', None)
+        outer = patch.dict(os.environ, env_vars, clear=True)
+        outer.start()
+        self.addCleanup(outer.stop)
+        server = start_broker(self)
+        adapter = self.overlap()
+        adapter.configure_boundaries(NS(thread=1), [('L', 'rightward', seq)])
+        adapter.validator.tool = str(helper_copy)
+        rows = []
+        # _align must run non-executable helper via sys.executable and keep PAF stdout clean.
+        paf = adapter.validator._align(work, 'exact', seq, qry, 'asm20',
+                                       consume=lambda p: rows.extend(Path(p).read_text().splitlines()))
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn('[grant]', paf.read_text())
+        self.assertIn('[grant]', (work / 'exact.stderr.log').read_text())
+        self.assertFalse(server.live)
+
+        # _align_window (screen + exact) must also succeed with non-executable helper.
+        adapter.validator.WINDOW_SCREEN_THRESHOLD_BYTES = 1
+        win_rows = []
+        wpaf = adapter.validator._align_window(work, 'win', seq, qry, 'map-hifi', (0, 800), records=win_rows)
+        self.assertEqual(len(win_rows), 1)
+        self.assertNotIn('[grant]', wpaf.read_text())
+        self.assertIn('[grant]', (work / 'win.screen.stderr.log').read_text())
+        self.assertIn('[grant]', (work / 'win.stderr.log').read_text())
+        self.assertFalse(server.live)
+
+        # Resuming the exact _align receipt without DEGAP_GAP_BUDGET or broker must match identically.
+        broker_env = {k: os.environ[k] for k in ('CGAT_RESOURCE_BROKER', 'CGAT_RESOURCE_TOKEN', 'CGAT_RESOURCE_SCOPE')}
+        with patch.dict(os.environ, {'PATH': str(self.root) + ':' + os.environ['PATH']}, clear=True):
+            adapter2 = self.overlap()
+            adapter2.configure_boundaries(NS(thread=1), [('L', 'rightward', seq)])
+            self.assertEqual(adapter2.validator.tool, str(mapper))
+            reused = []
+            adapter2.validator._align(work, 'exact', seq, qry, 'asm20',
+                                      consume=lambda p: reused.extend(Path(p).read_text().splitlines()))
+            self.assertEqual(reused, rows)
+
+            # Broker-only (without DEGAP_GAP_BUDGET) must still wrap through ResourceLeaseClient.
+            os.environ.update(broker_env)
+            before_events = len(server.events)
+            adapter3 = self.overlap()
+            adapter3.configure_boundaries(NS(thread=1), [('L', 'rightward', seq)])
+            self.assertEqual(adapter3.validator.tool, str(Path(leases.__file__).resolve()))
+            work3 = self.root / 'broker_only'
+            work3.mkdir()
+            adapter3.validator._align(work3, 'exact', seq, qry, 'asm20')
+            new_reqs = [r for op, r in server.events[before_events:] if op == 'request']
+            self.assertEqual(len(new_reqs), 1)
+            self.assertEqual((new_reqs[0]['stage'], new_reqs[0]['desired_cpu']), ('junction-mapping', 1))
+            self.assertFalse(server.live)
+
+    def test_junction_mapper_sigterm_drains_child_and_releases_broker_lease(self):
+        from tests.test_degap_grants_and_batch_scan import start_broker
+        worker = self.worker()
+        worker.total_cpu, worker.workers = 2, 2
+        worker._publish_remaining(1)
+        started = self.root / 'child.pid'
+        mapper = self.root / 'minimap2'
+        mapper.write_text(f'#!/bin/sh\necho $$ > {shlex.quote(str(started))}\nexec sleep 30\n')
+        mapper.chmod(0o755)
+        seq = self.fasta('sig.fa', 'ACGT')
+        env_vars = dict(worker._worker_env(), PATH=str(self.root) + ':' + os.environ['PATH'])
+        outer = patch.dict(os.environ, env_vars, clear=True)
+        outer.start()
+        self.addCleanup(outer.stop)
+        server = start_broker(self)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(leases.__file__).resolve()), '-x', 'map-ont', '-t', '1', seq, seq],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not started.is_file() or not started.read_text().strip():
+                self.assertLess(time.monotonic(), deadline, 'fake minimap2 never started')
+                time.sleep(0.02)
+            child_pid = int(started.read_text().strip())
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(out, b'')
+        self.assertIn(b'[grant]', err)
+        self.assertFalse(server.live)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+    def test_round_threads_respects_reclaimable_cgroup_page_cache(self):
+        worker = self.worker()
+        worker._publish_remaining(1)
+        gib = 1 << 30
+        cg_root = self.root / 'cgroup'
+        cg_job = cg_root / 'job'
+        cg_job.mkdir(parents=True)
+        (cg_job / 'memory.max').write_text(f'{32 * gib}\n')
+        # 30 GiB current usage, of which 26 GiB is clean unmapped inactive_file cache.
+        (cg_job / 'memory.current').write_text(f'{30 * gib}\n')
+        (cg_job / 'memory.stat').write_text(
+            f'anon {3 * gib}\n'
+            f'inactive_file {26 * gib}\n'
+            f'active_file {1 * gib}\n'
+            f'file_mapped {1 * gib}\n'
+            f'file_dirty 0\n'
+            f'file_writeback 0\n'
+            f'shmem {1 * gib}\n'
+        )
+        meminfo = self.root / 'meminfo'
+        meminfo.write_text(f'MemTotal: {64 * 1024 * 1024} kB\nMemAvailable: {60 * 1024 * 1024} kB\n')
+        proc_cg = self.root / 'self_cgroup'
+        proc_cg.write_text('0::/job\n')
+
+        real_path = Path
+
+        def fake_path(p, *args):
+            s = str(p)
+            if s == '/proc/meminfo':
+                return real_path(meminfo)
+            if s == '/proc/self/cgroup':
+                return real_path(proc_cg)
+            if s == '/sys/fs/cgroup':
+                return real_path(cg_root, *args)
+            return real_path(p, *args)
+
+        with patch.dict(os.environ, worker._worker_env(), clear=True), \
+             patch('DirectBridge.Path', side_effect=fake_path):
+            # Reclaimable file cache restores ~28 GiB headroom -> full lending (16 threads).
+            self.assertEqual(leases.round_threads(4), 16)
+            # If the same 30 GiB is anonymous/mapped/dirty/shmem (non-reclaimable), headroom is 2 GiB -> bounded to 8.
+            (cg_job / 'memory.stat').write_text(
+                f'anon {20 * gib}\n'
+                f'inactive_file {5 * gib}\n'
+                f'active_file {5 * gib}\n'
+                f'file_mapped {6 * gib}\n'
+                f'file_dirty {2 * gib}\n'
+                f'file_writeback {2 * gib}\n'
+                f'shmem {4 * gib}\n'
+            )
+            self.assertEqual(leases.round_threads(4), 8)
 
 
 class RepeatTests(Workspace):

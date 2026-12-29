@@ -326,7 +326,7 @@ class MummerOverlap:
     def configure_boundaries(self, base, seeds):
         from JunctionRepair import BoundaryVerifier
         self.validator = BoundaryVerifier(base, seeds, self.directory / "junctions")
-        if self.validator.tool and os.environ.get('DEGAP_GAP_BUDGET'):
+        if self.validator.tool and (os.environ.get('DEGAP_GAP_BUDGET') or os.environ.get('CGAT_RESOURCE_BROKER')):
             # Keep the native tool hash. The helper is separately bound by
             # FamilyGap and forwards both screening and exact mapper invocations.
             import ResourceLeaseClient
