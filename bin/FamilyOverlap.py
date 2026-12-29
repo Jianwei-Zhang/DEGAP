@@ -143,7 +143,7 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
             elif not terminal and not contained:
                 overhang = max(left.length - left_end, right_start)
                 if not (allow_read_rescue and span >= 15000 and identity >= 98.5
-                        and edge < overhang <= 3000):
+                        and overhang <= 3000):
                     stats["nonterminal"] += 1
                     continue
                 evidence = {"alignment_type": "near_terminal_overlap", "requires_seam_read_support": True}

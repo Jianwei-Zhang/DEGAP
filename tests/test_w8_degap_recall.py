@@ -39,8 +39,20 @@ class ConsensusTests(unittest.TestCase):
         positives = [[100 * 2**i] for i in range(12)]
         self.assertEqual(self.assess(36, positives, (50, 50))['decision'], 'pass')
         self.assertEqual(self.assess(35, positives)['decision'], 'diagnostic_only')
-        for mq in ((49, 60), (60, 49), (60, 255), (60,)):
+        for mq in ((49, 60), (60, 49), (60, 255), (255, 255), (None, 60), (True, 60), (60,)):
             self.assertEqual(self.assess(90, positives, mq)['decision'], 'diagnostic_only')
+        # Strong anchors split across two different molecules must not qualify.
+        split_group = (
+            [dict(molecule_id=f'a{i}', length=-8300, anchors=[dict(mapq=60), dict(mapq=20)]) for i in range(45)]
+            + [dict(molecule_id=f'b{i}', length=-8300, anchors=[dict(mapq=20), dict(mapq=60)]) for i in range(45)]
+        )
+        res = db.assess_negative_overlap_conflict(
+            split_group[0], split_group, [dict(lengths=c) for c in positives]
+        )
+        self.assertEqual(res['decision'], 'diagnostic_only')
+        # Boundary winner_votes 4 vs 5 against 3 positive singletons.
+        self.assertEqual(self.assess(4, positives[:3])['decision'], 'diagnostic_only')
+        self.assertEqual(self.assess(5, positives[:3])['decision'], 'pass')
 
 
 class Fixture(unittest.TestCase):
@@ -87,6 +99,50 @@ class OverlapProofTests(Fixture):
         self.assertFalse(db.homologous_overlap(seq[:1500], 'T' * 100 + seq[100:1500]))
         self.assertFalse(db.homologous_overlap(seq[:499], seq[:499]))
         self.assertFalse(db.verified_original_overlap(seq[:499], self.mutate(seq[:499], 50), 499))
+
+    def test_cgat_parity_end_clip_ratio_fallback_types_and_25kb_perf(self):
+        import time
+
+        # 5% length ratio enforced on unique-anchor overlaps (matches CGAT _overlap_lengths_ok).
+        uniq = self.dna(1000)
+        self.assertFalse(db.homologous_overlap(uniq, uniq + self.dna(100)))
+        self.assertFalse(db.homologous_overlap(uniq[:500], uniq[:500] + self.dna(50)))
+
+        # Low-copy branch enforces max_end_clip (<=500 bp) on both ends.
+        rep_unit = self.dna(6500)
+        rep3 = rep_unit * 3  # 19,500 bp, every 21-mer has multiplicity 3
+        self.assertTrue(db.homologous_overlap(rep3, self.mutate(rep3, 100)))
+        self.assertFalse(db.homologous_overlap(
+            self.dna(700) + rep3, self.dna(700) + self.mutate(rep3, 100)
+        ))
+        self.assertFalse(db.homologous_overlap(
+            rep3 + self.dna(700), self.mutate(rep3, 100) + self.dna(700)
+        ))
+
+        # Low-copy fallback triggers even when >=8 unique k-mers exist in one small edge.
+        edge_uniq = self.dna(120)
+        a_mixed = edge_uniq + rep_unit[:2600] * 3
+        b_mixed = edge_uniq + self.mutate(rep_unit[:2600], 100) * 3
+        self.assertTrue(db.homologous_overlap(a_mixed, b_mixed))
+
+        # verified_original_overlap rejects invalid/mismatched left_overlap even on exact trim match.
+        shared = self.dna(600)
+        left_exact = self.dna(500) + shared
+        right_exact = shared + self.dna(500)
+        self.assertTrue(db.verified_original_overlap(left_exact, right_exact, 600))
+        self.assertTrue(db.verified_original_overlap(left_exact, right_exact, 600, 600))
+        for bad_trim in (False, True, 0, -5, 600.0, len(right_exact) + 1):
+            self.assertFalse(db.verified_original_overlap(left_exact, right_exact, bad_trim))
+        for bad_lov in (False, True, 0, -5, 600.0, len(left_exact) + 1, 50):
+            self.assertFalse(db.verified_original_overlap(left_exact, right_exact, 600, bad_lov))
+
+        # 25 kb repeat-rich overlap (every 21-mer multiplicity 4 within 5% band) runs in O(N log N).
+        blocks = [self.dna(300) * 4 for _ in range(21)]  # 25,200 bp, 4 local copies per block
+        big_a = ''.join(blocks)
+        big_b = self.mutate(big_a, 100)
+        t0 = time.monotonic()
+        self.assertTrue(db.homologous_overlap(big_a, big_b))
+        self.assertLess(time.monotonic() - t0, 3.0)
 
     @unittest.skipUnless(shutil.which('minimap2'), 'tiny native mapping required')
     def test_external_low_copy_scan_and_checked_replay(self):
@@ -146,6 +202,16 @@ class OverlapProofTests(Fixture):
         summary = load_plan(hit.evidence)['summary']
         self.assertEqual((summary['left_overlap'], summary['overlap_trim']), (8651, 8650))
         self.assertEqual(joined_sequence(hit, left, right), left_seq + right_seq[8650:])
+        # Out-of-range right_cut (outside anchors["L"]) must fail closed.
+        paf_bad = self.root / 'boundaries_bad.paf'
+        paf_bad.write_text('L\t12651\t0\t12651\t+\tdraft\t16651\t4000\t16651\t12651\t12651\t60\tcs:Z::12651\n'
+                           'R\t12650\t0\t12650\t+\tdraft\t16651\t3000\t15650\t12650\t12650\t60\tcs:Z::12650\n')
+        verifier_bad = BoundaryVerifier(SimpleNamespace(thread=1), [('L', 'rightward', left.path),
+                                        ('R', 'leftward', right.path)], self.root / 'junctions-bad')
+        with patch.object(verifier_bad, '_align', side_effect=lambda *a, consume: consume(paf_bad)):
+            hit_bad, reason_bad = verifier_bad(candidate, left, right, self.root)
+            self.assertIsNone(hit_bad)
+            self.assertEqual(reason_bad, 'unresolved_original_overlap_cut')
 
 
 class CandidateTests(Fixture):
@@ -174,6 +240,30 @@ class CandidateTests(Fixture):
         self.assertEqual(verifier._independent_witnesses(ids, rows, maps), {'read_1', 'read_3'})
         verifier.assembly_reads = {'read_4'}
         self.assertEqual(verifier._independent_witnesses(ids, rows, maps), {'read_1'})
+        # Dual-platform shared normalized prefix: an assembly read from ONT absent from HiFi map must not crash.
+        hifi_dir = self.root / 'hifi_ext'
+        ont_dir = self.root / 'ont_ext'
+        hifi_dir.mkdir(); ont_dir.mkdir()
+        (hifi_dir / 'hifi_reads.fa').write_text('>read_1\nACGT\n')
+        (ont_dir / 'ont_reads.fa').write_text('>read_1\nACGT\n')
+        with gzip.open(hifi_dir / 'read_ids.tsv.gz', 'wt') as out:
+            out.write('converted_id\toriginal_id\nread_1\th1\nread_2\th2\n')
+        with gzip.open(ont_dir / 'read_ids.tsv.gz', 'wt') as out:
+            out.write('converted_id\toriginal_id\nread_3\ty\nread_4\ty\n')
+        (prepared / 'manifest.json').write_text(json.dumps({'normalized_ids': {'hifi': 'read', 'ont': 'read'}}))
+        (prepared / 'hifi_reads.fa').symlink_to(hifi_dir / 'hifi_reads.fa')
+        (prepared / 'ont_reads.fa').symlink_to(ont_dir / 'ont_reads.fa')
+        maps2 = db.normalized_read_maps(verifier.base)
+        rows2 = [('hifi', dict(name='read_1', primary=True)),
+                 ('hifi', dict(name='read_2', primary=True)),
+                 ('ont', dict(name='read_3', primary=True))]
+        verifier.assembly_reads = {'read_4'}
+        self.assertEqual(verifier._independent_witnesses({'read_1', 'read_2', 'read_3'}, rows2, maps2),
+                         {'read_1', 'read_2'})
+        # Missing assembly ID across all matching platform maps still fails closed.
+        verifier.assembly_reads = {'read_999'}
+        with self.assertRaises(ValueError):
+            verifier._independent_witnesses({'read_1', 'read_2'}, rows2, maps2)
 
     def test_medium_chain_and_subthreshold_legacy_fallback(self):
         # Feed tiny deterministic show-coords rows through the actual adapter,
@@ -200,7 +290,7 @@ class CandidateTests(Fixture):
             self.assertFalse(matches)
 
     def test_thresholds_orientation_and_unverified_default(self):
-        for size, lclip, rclip in ((5000, 0, 0), (9999, 0, 0), (15000, 3000, 0), (20000, 0, 2100)):
+        for size, lclip, rclip in ((5000, 0, 0), (9999, 0, 0), (15000, 3000, 0), (20000, 0, 2100), (15000, 0, 500)):
             hit, = self.parse(size, 98.5, lclip, rclip)
             self.assertTrue(hit.evidence['requires_seam_read_support'])
             self.assertFalse(self.parse(size, 98.49, lclip, rclip))
@@ -280,3 +370,31 @@ class SeamTests(Fixture):
                 hit, = matches
                 self.assertEqual(joined_sequence(hit, left, right), truth)
                 self.assertEqual(load_plan(hit.evidence)['summary']['overlap_seam']['cut'], cut)
+
+    def test_wave7_disjoint_window_screening_includes_rescued_seam(self):
+        # Force Wave 7 multi-slice window screening (threshold=1 byte) on a rescued
+        # gap-mode near-terminal overlap whose seam is far (>15 kb) from both gap boundaries.
+        prefix = self.dna(6000)
+        gap_left = self.dna(18000)
+        shared = self.dna(16000)
+        gap_right = self.dna(18000)
+        suffix = self.dna(6000)
+        left = Version.capture('L', 1, self.fa('extL', prefix + gap_left + shared))
+        right = Version.capture('R', 1, self.fa('extR', self.dna(2100) + shared + gap_right + suffix))
+        seeds = [('L', 'rightward', self.fa('seedL', prefix)),
+                 ('R', 'leftward', self.fa('seedR', suffix))]
+        truth = prefix + gap_left + shared + gap_right + suffix
+        seam = len(prefix) + len(gap_left) + len(shared)  # 40,000 bp (far from 6,000 and 58,000)
+        reads = self.root / 'windowed_reads.fa'
+        reads.write_text(
+            f'>s0\n{truth[seam-1800:seam+1800]}\n'
+            f'>s1\n{truth[seam-1700:seam+1900]}\n'
+            f'>distant\n{truth[15000:19000]}\n'
+        )
+        adapter = MummerOverlap(self.root / 'pairs-w7', 500)
+        adapter.configure_boundaries(SimpleNamespace(thread=1, reads_info={'working_hifi': str(reads)}), seeds)
+        adapter.validator.WINDOW_SCREEN_THRESHOLD_BYTES = 1
+        hit, = adapter(left, right)
+        self.assertEqual(hit.evidence['alignment_type'], 'near_terminal_overlap')
+        self.assertEqual(joined_sequence(hit, left, right), truth)
+        self.assertEqual(load_plan(hit.evidence)['summary']['overlap_seam'], {'cut': seam, 'reads': ['s0', 's1']})

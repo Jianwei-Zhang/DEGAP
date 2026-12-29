@@ -2323,37 +2323,9 @@ def _low_copy_identity(a, b, chain, k):
     return matches / columns
 
 
-def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.90):
-    """Prove a forward overlap by unique words or a stricter long low-copy chain."""
+def _chain_anchors(anchors):
     from bisect import bisect_left
 
-    s1, s2 = left_seq.upper(), right_seq.upper()
-    la, lb = len(s1), len(s2)
-    min_len = min(la, lb)
-    if min_len < 500 or abs(la - lb) > max(200, int(max(la, lb) * 0.12)):
-        return False
-    if "N" in s1 or "N" in s2:
-        return False
-    pos1 = {}
-    for i in range(la - k + 1):
-        km = s1[i : i + k]
-        pos1[km] = -1 if km in pos1 else i
-    pos2 = {}
-    for j in range(lb - k + 1):
-        km = s2[j : j + k]
-        pos2[km] = -1 if km in pos2 else j
-    anchors = sorted(
-        (i, pos2[km])
-        for km, i in pos1.items()
-        if i >= 0 and pos2.get(km, -1) >= 0
-    )
-    low_copy = len(anchors) < 8
-    if low_copy:
-        if min_len < 2000 or not 0.95 <= la / lb <= 1.05 or (s1 + s2).strip("ACGT"):
-            return False
-        anchors = list(_low_copy_anchors(s1, s2, k))
-        if len(anchors) < 8:
-            return False
     tails = []
     tail_idx = []
     prev = [-1] * len(anchors)
@@ -2373,68 +2345,105 @@ def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span
         chain.append(anchors[cur])
         cur = prev[cur]
     chain.reverse()
-    if low_copy:
-        span = min(chain[-1][axis] - chain[0][axis] + k for axis in (0, 1))
-        return (len(chain) >= 8 and span >= min_len * max(.90, min_span_frac)
-                and _low_copy_identity(s1, s2, chain, k) >= max(.96, min_identity))
+    return chain
+
+
+def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.90):
+    """Prove a forward overlap by unique words or a stricter long low-copy chain."""
+    s1, s2 = left_seq.upper(), right_seq.upper()
+    la, lb = len(s1), len(s2)
+    min_len = min(la, lb)
+    if min_len < 500 or not (95 * lb <= 100 * la <= 105 * lb):
+        return False
+    if "N" in s1 or "N" in s2:
+        return False
     max_end_clip = (min(500, min_len // 20) if min_len >= 2000
                     else min(80, max(25, min_len // 10)))
-    if chain[0][0] > max_end_clip and chain[0][1] > max_end_clip:
+
+    def _ends_ok(chain):
+        return not (
+            (chain[0][0] > max_end_clip and chain[0][1] > max_end_clip)
+            or ((la - (chain[-1][0] + k)) > max_end_clip
+                and (lb - (chain[-1][1] + k)) > max_end_clip)
+        )
+
+    pos1 = {}
+    for i in range(la - k + 1):
+        km = s1[i : i + k]
+        pos1[km] = -1 if km in pos1 else i
+    pos2 = {}
+    for j in range(lb - k + 1):
+        km = s2[j : j + k]
+        pos2[km] = -1 if km in pos2 else j
+    anchors = sorted(
+        (i, pos2[km])
+        for km, i in pos1.items()
+        if i >= 0 and pos2.get(km, -1) >= 0
+    )
+    if len(anchors) >= 8:
+        chain = _chain_anchors(anchors)
+        if len(chain) >= 8 and _ends_ok(chain):
+            matches = 0
+            total = 0
+            lead = min(chain[0][0], chain[0][1])
+            if lead > 0:
+                a_seg = s1[chain[0][0] - lead : chain[0][0]]
+                b_seg = s2[chain[0][1] - lead : chain[0][1]]
+                matches += sum(x == y for x, y in zip(a_seg, b_seg))
+                total += lead
+            for idx, (i, j) in enumerate(chain):
+                matches += k
+                total += k
+                if idx + 1 < len(chain):
+                    ni, nj = chain[idx + 1]
+                    di, dj = ni - (i + k), nj - (j + k)
+                    if di < 0 or dj < 0:
+                        ov = max(-di, -dj)
+                        matches -= min(k, ov)
+                        total += abs(di - dj) - min(k, ov)
+                    elif di > 0 or dj > 0:
+                        span = max(di, dj)
+                        common = min(di, dj)
+                        if common > 0:
+                            matches += sum(
+                                x == y
+                                for x, y in zip(s1[i + k : i + k + common], s2[j + k : j + k + common])
+                            )
+                        total += span
+            tail = min(la - (chain[-1][0] + k), lb - (chain[-1][1] + k))
+            if tail > 0:
+                a_seg = s1[chain[-1][0] + k : chain[-1][0] + k + tail]
+                b_seg = s2[chain[-1][1] + k : chain[-1][1] + k + tail]
+                matches += sum(x == y for x, y in zip(a_seg, b_seg))
+                total += tail
+            if total >= min_len * min_span_frac and (matches / max(1, total)) >= min_identity:
+                return True
+    if min_len < 2000 or (s1 + s2).strip("ACGT"):
         return False
-    if (la - (chain[-1][0] + k)) > max_end_clip and (lb - (chain[-1][1] + k)) > max_end_clip:
+    anchors = list(_low_copy_anchors(s1, s2, k))
+    if len(anchors) < 8:
         return False
-    matches = 0
-    total = 0
-    lead = min(chain[0][0], chain[0][1])
-    if lead > 0:
-        a_seg = s1[chain[0][0] - lead : chain[0][0]]
-        b_seg = s2[chain[0][1] - lead : chain[0][1]]
-        matches += sum(x == y for x, y in zip(a_seg, b_seg))
-        total += lead
-    for idx, (i, j) in enumerate(chain):
-        matches += k
-        total += k
-        if idx + 1 < len(chain):
-            ni, nj = chain[idx + 1]
-            di, dj = ni - (i + k), nj - (j + k)
-            if di < 0 or dj < 0:
-                ov = max(-di, -dj)
-                matches -= min(k, ov)
-                total -= min(k, ov)
-            elif di > 0 or dj > 0:
-                span = max(di, dj)
-                common = min(di, dj)
-                if common > 0:
-                    matches += sum(
-                        x == y
-                        for x, y in zip(s1[i + k : i + k + common], s2[j + k : j + k + common])
-                    )
-                total += span
-    tail = min(la - (chain[-1][0] + k), lb - (chain[-1][1] + k))
-    if tail > 0:
-        a_seg = s1[chain[-1][0] + k : chain[-1][0] + k + tail]
-        b_seg = s2[chain[-1][1] + k : chain[-1][1] + k + tail]
-        matches += sum(x == y for x, y in zip(a_seg, b_seg))
-        total += tail
-    return total >= int(min_len * min_span_frac) and (matches / max(1, total)) >= min_identity
+    chain = _chain_anchors(anchors)
+    if len(chain) < 8 or not _ends_ok(chain):
+        return False
+    span = min(chain[-1][axis] - chain[0][axis] + k for axis in (0, 1))
+    return (span >= min_len * max(.90, min_span_frac)
+            and _low_copy_identity(s1, s2, chain, k) >= max(.96, min_identity))
 
 
 def verified_original_overlap(left_seq, right_seq, trim, left_overlap=None):
     """Prove an exact shared end or homologous independently projected slices."""
-    if type(trim) is not int or trim <= 0 or trim > len(right_seq):
+    l_ov = trim if left_overlap is None else left_overlap
+    if (type(trim) is not int or type(l_ov) is not int
+            or trim <= 0 or trim > len(right_seq)
+            or l_ov <= 0 or l_ov > len(left_seq)):
         return False
-    if trim <= len(left_seq):
+    if l_ov == trim:
         a = left_seq[-trim:].upper()
         b = right_seq[:trim].upper()
         if a == b and "N" not in a:
             return True
-    l_ov = trim if left_overlap is None else left_overlap
-    return (
-        type(l_ov) is int
-        and 500 <= min(l_ov, trim)
-        and l_ov <= len(left_seq)
-        and homologous_overlap(left_seq[-l_ov:], right_seq[:trim])
-    )
+    return 500 <= min(l_ov, trim) and homologous_overlap(left_seq[-l_ov:], right_seq[:trim])
 
 
 def _fetch_fasta_intervals_via_fai(path, by_chrom):
@@ -5480,7 +5489,7 @@ def normalized_read_maps(base):
             for p in ("hifi", "ont") if prefixes.get(p)}
 
 
-def original_read_ids(keys, maps):
+def original_read_ids(keys, maps, *, strict=True):
     """Resolve only requested (platform, converted ID) pairs; raw IDs need no map."""
     import csv
     import gzip
@@ -5498,7 +5507,7 @@ def original_read_ids(keys, maps):
                     wanted.remove(key)
                     if not wanted:
                         break
-        if wanted:
+        if strict and wanted:
             raise ValueError("Selected bridge reads absent from original ID map")
     return ids
 
@@ -6158,7 +6167,7 @@ def assess_negative_overlap_conflict(seed, group, alternatives):
         winner_votes >= max(5, 3 * pos_voters)
         and max_pos < max(3, winner_votes // 4)
         and any(len(row.get("anchors", ())) == 2
-                and all(50 <= a.get("mapq", 0) < 255 for a in row["anchors"])
+                and all(type(a.get("mapq")) is int and 50 <= a["mapq"] < 255 for a in row["anchors"])
                 for row in group)
     )
     conflicting = (

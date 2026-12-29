@@ -545,7 +545,7 @@ def plan_sequence(plan):
     return "".join(sequence(p["path"])[p["start"]:p["end"]] for p in plan["pieces"])
 
 
-def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None):
+def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None, min_mapq=20):
     if min(cut, len(ref) - cut) < 500:
         return set()
     seen = set()
@@ -558,7 +558,7 @@ def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None):
         if name in seen:
             bad.add(name)
         seen.add(name)
-        if r["mapq"] < 20 or r["identity"] < 0.92 or r["ts"] > cut - 500 or r["te"] < cut + 500:
+        if r["mapq"] < min_mapq or r["identity"] < 0.92 or r["ts"] > cut - 500 or r["te"] < cut + 500:
             continue
         if probes is not None:
             observed = [
@@ -623,8 +623,12 @@ class BoundaryVerifier:
         votes = {(p, r["name"]) for p, r in records if r["name"] in ids and r["primary"]}
         used = {(p, name) for p, (prefix, _) in maps.items() for name in self.assembly_reads
                 if name.startswith(prefix + "_")}
-        originals = original_read_ids(votes | used, maps)
-        excluded = set(self.assembly_reads) | {originals[key] for key in used}
+        originals = original_read_ids(votes | used, maps, strict=False)
+        if any(key not in originals for key in votes if key[0] in maps):
+            raise ValueError("Selected seam witness reads absent from original ID map")
+        if used and ({name for _, name in used} - {name for key, name in ((k, k[1]) for k in originals) if key in used}):
+            raise ValueError("Selected assembly reads absent from original ID map")
+        excluded = set(self.assembly_reads) | {originals[key] for key in used if key in originals}
         witnesses = {}
         for key in sorted(votes):
             original = originals.get(key, key[1])
@@ -1255,7 +1259,8 @@ class BoundaryVerifier:
                 reference.write_text(">delivered\n" + delivered + "\n")
                 support_records = self._align_sources(root, "delivered-seam-", reference,
                                                       window=_seam_window(len(delivered), cut))
-            ids = exact_seam_witnesses(delivered, support_records, cut, excluded=self.assembly_reads)
+            ids = exact_seam_witnesses(delivered, support_records, cut, excluded=self.assembly_reads,
+                                       min_mapq=self.policy["min_mapq"])
             if len(ids) >= 2 and maps:
                 ids = self._independent_witnesses(ids, support_records, maps)
             if len(ids) < 2:
