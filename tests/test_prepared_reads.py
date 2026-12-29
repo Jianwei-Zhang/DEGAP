@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from AutoGapfillerPart1 import ReadsPreprocessor
 from PreparedReads import contract, prepare
-from FamilyTools import content_hash
+from FamilyTools import content_hash, file_stat_identity
 from ONTAssemblyReads import restore_fastq, source_contract
 from TelSeeker import TelSeeker
 
@@ -191,6 +191,11 @@ class PreparedReadsTests(unittest.TestCase):
             schema="cgat.degap-parts.v1",
             size=100000,
             conversion_sha256=hashlib.sha256(m_bytes).hexdigest(),
+            # Large shards must explicitly distinguish byte SHA from legacy stat-v1.
+            digest_mode="sha256",
+            pool_sha256=hashlib.sha256(fa_bytes).hexdigest(),
+            pool_stat=file_stat_identity(fasta),
+            total_bytes=len(fa_bytes),
             outputs={chunk.name: hashlib.sha256(fa_bytes).hexdigest()},
         )))
         info = validate("hifi", [raw], fasta, parts, self.root / "out_1mib", m)

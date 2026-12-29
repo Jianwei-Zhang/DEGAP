@@ -591,8 +591,13 @@ class Round2ReviewFixTests(unittest.TestCase):
         info = validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
         self.assertEqual(info["parts"], str(parts_dir.resolve()))
 
-        # (a) Altering ONLY a digest value in parts.json fails closed under default verification!
-        bad_payload = dict(parts_payload, outputs={chunk.name: "0" * 64})
+        # (a) stat-v2 permits metadata drift only after verifying the byte SHA.
+        # Exercise the fallback, then tamper ONLY with the content digest.
+        drift = dict(parts_payload, outputs={chunk.name: "0" * 64})
+        parts_json.write_text(json.dumps(drift))
+        self.assertEqual(validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)["parts"],
+                         str(parts_dir.resolve()))
+        bad_payload = dict(drift, sha256_outputs={chunk.name: "0" * 64})
         parts_json.write_text(json.dumps(bad_payload))
         with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
             validate_external("ont", [raw], fa, parts_dir, out_dir, manifest)
