@@ -1,4 +1,6 @@
 import gzip
+import hashlib
+import os
 import json
 from pathlib import Path
 import sqlite3
@@ -12,6 +14,7 @@ from Bio import SeqIO
 from Bio.Seq import Seq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+import ONTAssemblyReads as ont
 from ONTAssemblyReads import restore_fastq, source_contract, prepare_ont_fastq
 from GapFillerClass import mummer  # Existing tool modules initialize through this entrypoint.
 from FindExtensionContigs import FindExtensionContigs
@@ -142,6 +145,128 @@ class ONTQualityTests(unittest.TestCase):
         obj._prepareHiFiOnlyReads=lambda:"hifi.fa"
         self.assertEqual(obj._assembly_mode(),"hifi")
         self.assertEqual(obj.prepareHifiasmReads(),"hifi.fa")
+
+    def _compressed_reads(self):
+        gz = self.root / "original.fq.gz"
+        gz.write_bytes(gzip.compress(b"@r1\nACGT\n+\nIIII\n@r2\nGGGG\n+\n1234\n@r3\nAAAA\n+\nJJJJ\n"))
+        return source_contract(gz)
+
+    def _working(self, folder, ids):
+        path = self.root / folder / "filtered_ont.fa"
+        path.parent.mkdir()
+        bases = {"r1": "ACGT", "r2": "GGGG", "r3": "AAAA"}
+        path.write_text("".join(f">{name}\n{bases[name]}\n" for name in ids))
+        return path
+
+    def test_qblocks_full_adopts_subset_without_scanning_ids_or_copying(self):
+        contract = self._compressed_reads()
+        expected = ont._qblocks_lookup(["r2"], contract, self.cache)
+        working = self._working("new", ["r2"])
+        with patch.object(ont, "_iter_working_fasta_ids", side_effect=AssertionError("scanned")), \
+             patch.object(ont, "_open_fastq_binary", side_effect=AssertionError("reopened")):
+            self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working), expected)
+        self.assertEqual(len(list(self.cache.glob("*.qblocks.ref"))), 1)
+        self.assertEqual(len(list(self.cache.glob("*.qblocks.bin"))), 1)
+
+    def test_qblocks_cross_subset_paired_fai_and_warm_ref(self):
+        contract = self._compressed_reads()
+        old = self._working("old", ["r1", "r2", "r3"])
+        expected = ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=old)
+        old.unlink()
+        working = self._working("new", ["r3", "r2"])
+        fai = Path(str(working) + ".fai")
+        fai.write_text("r3\t4\t4\t4\t5\nr2\t4\t13\t4\t5\n")
+
+        def artifact(path):
+            return dict(path=str(path), size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+        (working.parent / "read-subtraction.json").write_text(json.dumps(dict(
+            schema="degap.read-subtraction.v1", mode="auto", platform="ont", counts={"output_reads": 2},
+            output_fai=artifact(fai), output_fasta=artifact(working),
+        )))
+        before = {p: p.stat() for p in self.cache.glob("*.qblocks.*") if p.suffix in (".bin", ".sqlite")}
+        with patch.object(ont, "_open_fastq_binary", side_effect=AssertionError("reopened")), \
+             patch.object(ont, "_iter_working_fasta_ids", side_effect=AssertionError("scanned bases")), \
+             patch.object(ont, "_SQL_IN_BATCH", 1):
+            self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working), expected)
+            ref, = self.cache.glob("*.qblocks.ref")
+            self.assertEqual(ref.stat().st_mode & 0o777, 0o600)
+            with patch.object(ont, "_ids_covered", side_effect=AssertionError("rescanned")), \
+                 patch.object(ont, "_find_legacy_qblocks", side_effect=AssertionError("relisted")):
+                self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working), expected)
+            for path, st in before.items():
+                self.assertEqual((path.stat().st_ino, path.stat().st_ctime_ns), (st.st_ino, st.st_ctime_ns))
+            self.assertEqual(len(list(self.cache.glob("*.qblocks.sqlite"))), 1)
+            # A legacy bare-string ref must never authorize a different working FASTA.
+            ref.write_text(json.dumps(json.loads(ref.read_text())["target"]))
+            with self.assertRaisesRegex(ValueError, "cache changed"):
+                ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working)
+
+    def test_qblocks_missing_interior_id_declines_even_when_selected_ids_match(self):
+        contract = self._compressed_reads()
+        old = self._working("old", ["r1", "r3"])
+        ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=old)
+        working = self._working("new", ["r1", "r2", "r3"])
+        Path(str(working) + ".fai").write_text("r1\t4\t4\t4\t5\nr3\t4\t22\t4\t5\n")
+        with patch.object(ont, "_stream_missing_reads", side_effect=AssertionError("fallback")):
+            ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=working)
+            self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working)["r2"][1], "1234")
+        self.assertEqual(len(list(self.cache.glob("*.qblocks.json"))), 2)
+        self.assertFalse(list(self.cache.glob("*.qblocks.ref")))
+        # No subset is a full request; a changed prefix is a different ID namespace.
+        ont._qblocks_lookup(["r2"], contract, self.cache)
+        renamed = [dict(contract[0], id_prefix="new")]
+        working.write_text(">new_1_1\nACGT\n")
+        ont._qblocks_lookup(["new_1_1"], renamed, self.cache, working_fasta=working)
+        self.assertEqual(len(list(self.cache.glob("*.qblocks.json"))), 4)
+
+    def test_qblocks_stale_paired_fai_does_not_hide_missing_id(self):
+        contract = self._compressed_reads()
+        old = self._working("old", ["r1", "r3"])
+        working = self._working("new", ["r1", "r2"])
+        ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=old)
+        # A copied receipt/index pair with the right size, count, and offsets,
+        # but the wrong FASTA hash. Relying on this pair would silently omit r2.
+        fai = Path(str(working) + ".fai")
+        fai.write_text("r1\t4\t4\t4\t5\nr3\t4\t13\t4\t5\n")
+        (working.parent / "read-subtraction.json").write_text(json.dumps(dict(
+            schema="degap.read-subtraction.v1", mode="auto", platform="ont", counts={"output_reads": 2},
+            output_fai=dict(path=str(fai), size=fai.stat().st_size, sha256=hashlib.sha256(fai.read_bytes()).hexdigest()),
+            output_fasta=dict(path=str(working), size=working.stat().st_size,
+                              sha256=hashlib.sha256(old.read_bytes()).hexdigest()),
+        )))
+        ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=working)
+        self.assertEqual(len(list(self.cache.glob("*.qblocks.json"))), 2)
+        self.assertFalse(list(self.cache.glob("*.qblocks.ref")))
+
+    def test_qblocks_header_coverage_and_ref_receipt_binding(self):
+        contract = self._compressed_reads()
+        old = self._working("old", ["r1", "r2"])
+        working = self._working("new", ["r2", "r1"])
+        ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=old)
+        with patch.object(ont, "_build_qblocks_sidecar", side_effect=AssertionError("rebuilt")):
+            self.assertEqual(ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working)["r2"][1], "1234")
+            receipt, = self.cache.glob("*.qblocks.json")
+            saved = json.loads(receipt.read_text())
+            saved["db_sha256"] = "0" * 64
+            receipt.write_text(json.dumps(saved))
+            with self.assertRaisesRegex(ValueError, "cache changed"):
+                ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working)
+
+    def test_qblocks_strict_corruption_precedes_coverage_and_ref_publication(self):
+        with patch.dict(os.environ, CGAT_STRICT_VERIFY="1"):
+            contract = self._compressed_reads()
+            old = self._working("old", ["r1", "r2"])
+            working = self._working("new", ["r2"])
+            ont._qblocks_lookup(["r1"], contract, self.cache, working_fasta=old)
+            receipt, = self.cache.glob("*.qblocks.json")
+            saved = json.loads(receipt.read_text())
+            for field in ("db_sha256", "bin_sha256"):
+                receipt.write_text(json.dumps(dict(saved, **{field: "0" * 64})))
+                with patch.object(ont, "_ids_covered", side_effect=AssertionError("checked before verifying")), \
+                     self.assertRaisesRegex(ValueError, "cache changed"):
+                    ont._qblocks_lookup(["r2"], contract, self.cache, working_fasta=working)
+                self.assertFalse(list(self.cache.glob("*.qblocks.ref")))
 
     def test_streaming_mode_caches_only_selected_reads_and_validates(self):
         import ONTAssemblyReads as ont_mod

@@ -1549,6 +1549,70 @@ class DirectBridgeParallelParityTests(unittest.TestCase):
             base_found = base_db.scan(pool, wings, "ont", 500, 200000, 1, self.root)
             self.assertEqual(dict(par_found), dict(base_found))
 
+    def test_external_many_bins_interleaved_sides_exact_paf_and_candidates(self):
+        rng = random.Random(12029)
+        left, right = _dna(rng, 2100), _dna(rng, 2100)
+        wings = {"g": (left, right)}
+        pool = self.root / "many.fa"
+        pool.write_text("".join(f">q{i}\n{left}{_dna(rng, 100 + i * 30)}{right}\n" for i in range(10)))
+        self.assertLess(pool.stat().st_size, 50_000)
+        expected, actual, serial_alts, parallel_alts = {}, {}, {}, {}
+        serial = db.scan(pool, wings, "external", 500, 200000, 1, self.root,
+                         parallel=False, paf_out=expected, alternatives=serial_alts)
+        self.assertTrue(serial["g"])
+        self.assertIn(b"cg:Z:", expected["align_asm20_L.paf"])
+        waves = []
+        run_wave = db._run_minimap2_wave
+
+        def track(jobs, *args, **kwargs):
+            waves.append([job[0] for job in jobs])
+            return run_wave(jobs, *args, **kwargs)
+
+        with patch.object(db, "QUERY_CHUNK_MIN_BASES", 1000), \
+             patch.object(db, "_available_memory_bytes", return_value=10 * 1024**3), \
+             patch.object(db, "_run_minimap2_wave", side_effect=track):
+            parallel = db.scan(pool, wings, "external", 500, 200000, 72, self.root,
+                               parallel=True, paf_out=actual, alternatives=parallel_alts)
+        self.assertEqual(len(waves[0]), 10)
+        self.assertEqual(waves[1], [f"directbridge.external.pass2.asm20.{side}.c{i}"
+                                   for i in range(10) for side in ("L", "R")])
+        self.assertEqual(actual, expected)
+        self.assertEqual(dict(parallel), dict(serial))
+        self.assertEqual(parallel_alts, serial_alts)
+
+    def test_memory_headroom_respects_tighter_ancestor_and_unreadable_limit(self):
+        files = {
+            "/proc/meminfo": "MemAvailable: 12345678 kB\n",
+            "/proc/self/cgroup": "0::/job/step\n",
+            "/sys/fs/cgroup/memory.max": "max",
+            "/sys/fs/cgroup/job/memory.max": "8000000000",
+            "/sys/fs/cgroup/job/memory.current": "3000000000",
+            "/sys/fs/cgroup/job/step/memory.max": "7000000000",
+            "/sys/fs/cgroup/job/step/memory.current": "1000000000",
+        }
+        with patch.object(Path, "read_text", lambda path: files[str(path)]), \
+             patch.object(Path, "is_file", lambda path: str(path) in files):
+            self.assertEqual(db._available_memory_bytes(), 5000000000)
+            files["/sys/fs/cgroup/job/memory.max"] = "unknown"
+            self.assertEqual(db._available_memory_bytes(), 0)
+
+    def test_chunk_worker_cpu_memory_limits_and_failure_release(self):
+        tiny = self.root / "tiny.fa"
+        tiny.write_text(">q\nACGT\n")
+        jobs = [(str(i), tiny, tiny, self.root / f"out{i}.paf", "asm20", ("-c", "--eqx")) for i in range(72)]
+        for gib, workers, cpu in ((200, 36, 2), (10, 2, 4), (0, 1, 4)):
+            with self.subTest(gib=gib), patch.object(db, "_available_memory_bytes", return_value=gib * 1024**3), \
+                 patch.object(db, "ThreadPoolExecutor", wraps=db.ThreadPoolExecutor) as executor, \
+                 patch.object(db, "_run_minimap2_job") as mapper:
+                db._run_minimap2_wave(jobs, 72, is_chunked=True)
+                executor.assert_called_once_with(max_workers=workers)
+                self.assertEqual([call.args[1] for call in mapper.call_args_list], [cpu] * len(jobs))
+                self.assertEqual(db._chunk_ram_reserved, 0)
+        with patch.object(db, "_run_minimap2_job", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                db._run_minimap2_wave(jobs[:3], 8, is_chunked=True)
+            self.assertEqual(db._chunk_ram_reserved, 0)
+
     def test_side_concurrent_and_chunked_scan_byte_identical_pafs_external(self):
         """Compete multiple gaps, uneven contig sizes, reverse strand, ties, and tandem alternatives (<50 KB)."""
         rng = random.Random(20261207)

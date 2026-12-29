@@ -46,7 +46,9 @@ QUERY_CHUNK_MIN_THREADS = 4
 QUERY_CHUNK_MIN_BASES = 2_000_000
 QUERY_CHUNK_MAX_READ_POOL_BYTES = 512 * 1024 * 1024
 QUERY_CHUNK_READ_MIN_MEAN_BP = 50_000
-QUERY_CHUNK_MAX_CHUNKS = 8
+QUERY_CHUNK_READ_MAX_CHUNKS = 8
+QUERY_CHUNK_MAX_CHUNKS = 36
+_CHUNK_WORKER_RAM = 4 * 1024**3
 # Per-(gap, side) deterministic Top-N cap on single-sided near-gap overhang reads.
 MAX_ONE_SIDE_STRONG_PER_WING = 128
 EDGE_RESCUE = "gap_edge_segdup_rescue"
@@ -1290,6 +1292,68 @@ def _estimate_minimap2_peak_bytes(target_path, query_path, cpu=1, *, extra_args=
     return base_bytes + index_bytes + query_batch_bytes + thread_bytes
 
 
+def _available_memory_bytes():
+    """Linux MemAvailable, limited by any tighter job/ancestor cgroup (v2 or v1)."""
+    try:
+        meminfo = Path("/proc/meminfo").read_text().splitlines()
+        free = next(int(row.split()[1]) * 1024 for row in meminfo if row.startswith("MemAvailable:"))
+        for row in Path("/proc/self/cgroup").read_text().splitlines():
+            _, controllers, name = row.split(":", 2)
+            root = Path("/sys/fs/cgroup")
+            if not controllers:
+                limit, used = "memory.max", "memory.current"
+            elif "memory" in controllers.split(","):
+                root /= "memory"
+                limit, used = "memory.limit_in_bytes", "memory.usage_in_bytes"
+            else:
+                continue
+            group = root
+            for component in ("", *Path(name).parts[1:]):
+                if component == "..":
+                    break
+                group /= component
+                if (group / limit).is_file():
+                    value = (group / limit).read_text().strip()
+                    if value != "max":
+                        free = min(free, int(value) - int((group / used).read_text()))
+        return max(0, free)
+    except (OSError, ValueError, StopIteration, IndexError):
+        return 0  # no speculative parallelism without a memory estimate
+
+
+_chunk_ram_cond = threading.Condition()
+_chunk_ram_reserved = 0
+
+
+def _reserve_chunk_workers(jobs, budget, cancel):
+    """Share headroom between simultaneous library waves, leaving 20% for other work."""
+    global _chunk_ram_reserved
+    cap = min(len(jobs), QUERY_CHUNK_MAX_CHUNKS, max(1, budget // 2))
+    peak = max(_CHUNK_WORKER_RAM, max(
+        _estimate_minimap2_peak_bytes(target, query, 4, extra_args=extra)
+        for _, target, query, _, _, extra in jobs
+    ))
+    with _chunk_ram_cond:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise _CancelledError("Wave cancelled while waiting for memory")
+            available = _available_memory_bytes() * 4 // 5 - _chunk_ram_reserved
+            if available >= peak or not _chunk_ram_reserved:
+                # Preserve serial progress on small/unknown hosts. The broker, if
+                # configured, must still grant the full envelope before each launch.
+                workers = max(1, min(cap, available // peak))
+                _chunk_ram_reserved += workers * peak
+                return workers, workers * peak
+            _chunk_ram_cond.wait(timeout=0.1)
+
+
+def _release_chunk_workers(reservation):
+    global _chunk_ram_reserved
+    with _chunk_ram_cond:
+        _chunk_ram_reserved -= reservation
+        _chunk_ram_cond.notify_all()
+
+
 def _estimate_minimap2_scratch_bytes(target_path, query_path, *, extra_args=(), include_merge=False):
     """Conservative nonzero scratch estimate for owned PAF output (plus merge retention when chunked)."""
     _ = _stat_file_bytes(target_path)
@@ -1299,10 +1363,11 @@ def _estimate_minimap2_scratch_bytes(target_path, query_path, *, extra_args=(), 
     return paf_est * 2 if include_merge else paf_est
 
 
-def _estimate_chunk_staging_scratch_bytes(query_bytes, *, n_outputs, has_cigar=False):
+def _estimate_chunk_staging_scratch_bytes(query_bytes, *, n_outputs, n_chunks, has_cigar=False):
     """Total scratch required to materialize whole-record chunks plus concurrent chunk & merged PAFs."""
     chunk_copies = int(query_bytes * 1.05) + 4096
-    paf_per_output = max(1024 * 1024, int(query_bytes * (0.35 if has_cigar else 0.15))) * 2
+    # Account for the per-job PAF floor even when most bins are small.
+    paf_per_output = (n_chunks * 1024 * 1024 + int(query_bytes * (0.35 if has_cigar else 0.15))) * 2
     return chunk_copies + paf_per_output * max(1, int(n_outputs))
 
 
@@ -1628,6 +1693,8 @@ def _run_minimap2_job(job, desired_cpu, broker, *, cancel=None, include_merge=Fa
     """Execute one minimap2 command into its owned output PAF file."""
     attempt, target_path, query_path, out_paf, preset, extra_args = job
     peak_bytes = _estimate_minimap2_peak_bytes(target_path, query_path, desired_cpu, extra_args=extra_args)
+    if include_merge and (preset == "asm20" or "-c" in extra_args):
+        peak_bytes = max(peak_bytes, _CHUNK_WORKER_RAM)
     scratch_bytes = _estimate_minimap2_scratch_bytes(
         target_path, query_path, extra_args=extra_args, include_merge=include_merge
     )
@@ -1692,6 +1759,7 @@ def _run_minimap2_wave(
         own_res = sb.reserve_blocking(out_dir, total_scratch, cancel=cancel)
 
     succeeded = False
+    ram_res = 0
     try:
         avail_after = _available_scratch_bytes(out_dir)
         allow_parallel = parallel and (avail_after >= total_scratch + SCRATCH_SAFETY_MARGIN_BYTES or pre_reserved is not None)
@@ -1704,10 +1772,14 @@ def _run_minimap2_wave(
             succeeded = True
             return own_res if return_reservation else None
 
-        if is_chunked:
-            # Give each chunked minimap2 worker >=4 threads when budget >= 8
-            # instead of starving many concurrent workers at -t 2.
-            cap = budget if budget < 8 else max(2, min(8, budget // 4))
+        if is_chunked and any(job[4] == "asm20" or "-c" in job[5] for job in jobs):
+            # Whole-contig external queries and candidate subsets scale across
+            # processes better than within a mapper processing a few giant records.
+            max_workers, ram_res = _reserve_chunk_workers(jobs, budget, cancel)
+            budget = min(budget, 4 * max_workers)
+        elif is_chunked:
+            # Preserve the ordinary read screen's wider per-process CPU shares.
+            cap = budget if budget < 8 else max(2, min(QUERY_CHUNK_READ_MAX_CHUNKS, budget // 4))
             max_workers = min(len(jobs), cap)
         else:
             max_workers = min(len(jobs), budget)
@@ -1750,18 +1822,20 @@ def _run_minimap2_wave(
         succeeded = True
         return own_res if return_reservation else None
     finally:
+        if ram_res:
+            _release_chunk_workers(ram_res)
         if own_res is not None and (not return_reservation or not succeeded):
             sb.release(own_res)
 
 
 def _assign_lpt_bins(lengths, k):
     """Deterministic longest-processing-time-first whole-record bin assignment."""
-    loads = [0] * k
+    loads = [(0, b) for b in range(k)]
     assignment = [0] * len(lengths)
     for orig_idx, seq_len in sorted(enumerate(lengths), key=lambda x: (-x[1], x[0])):
-        bin_id = min(range(k), key=lambda b: (loads[b], b))
+        load, bin_id = loads[0]
         assignment[orig_idx] = bin_id
-        loads[bin_id] += seq_len
+        heapq.heapreplace(loads, (load + seq_len, bin_id))
     return assignment
 
 
@@ -1835,7 +1909,9 @@ def _plan_whole_record_chunks_from_fasta(
         return None
 
     sb = _SCRATCH_BUDGET if scratch_budget is None else scratch_budget
-    staging_bytes = _estimate_chunk_staging_scratch_bytes(size, n_outputs=n_outputs, has_cigar=has_cigar)
+    staging_bytes = _estimate_chunk_staging_scratch_bytes(
+        size, n_outputs=n_outputs, n_chunks=max_chunks, has_cigar=has_cigar,
+    )
     res_token = sb.try_reserve(tmp_dir, staging_bytes, margin=SCRATCH_SAFETY_MARGIN_BYTES)
     if res_token is None:
         return None
@@ -1978,7 +2054,9 @@ def _plan_whole_record_chunks_from_records(
         return None
     est_bytes = total_bases + sum(len(n) + 3 for n in names)
     sb = _SCRATCH_BUDGET if scratch_budget is None else scratch_budget
-    staging_bytes = _estimate_chunk_staging_scratch_bytes(est_bytes, n_outputs=n_outputs, has_cigar=has_cigar)
+    staging_bytes = _estimate_chunk_staging_scratch_bytes(
+        est_bytes, n_outputs=n_outputs, n_chunks=min(max_chunks, len(names)), has_cigar=has_cigar,
+    )
     extra_needed = max(0, staging_bytes - max(0, int(already_reserved_bytes)))
     res_token = sb.try_reserve(tmp_dir, extra_needed, margin=SCRATCH_SAFETY_MARGIN_BYTES)
     if res_token is None:
@@ -3545,12 +3623,10 @@ def scan(
                 platform == "external" or pool_bytes <= QUERY_CHUNK_MAX_READ_POOL_BYTES
             )
             if p1_eligible and _is_single_part(preset, p1_extra, "LR"):
-                p1_div = 4 if thread_budget >= 8 else 2
-                max_p1_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // p1_div))
                 if platform == "external":
                     pass1_chunks = _plan_whole_record_chunks_from_fasta(
                         pool,
-                        max_chunks=max_p1_chunks,
+                        max_chunks=min(QUERY_CHUNK_MAX_CHUNKS, thread_budget // 2),
                         min_bases=QUERY_CHUNK_MIN_BASES,
                         tmp_dir=tmp_dir,
                         prefix="p1q",
@@ -3560,7 +3636,7 @@ def scan(
                 else:
                     pass1_chunks = _plan_whole_record_chunks_from_fasta(
                         pool,
-                        max_chunks=max_p1_chunks,
+                        max_chunks=min(QUERY_CHUNK_READ_MAX_CHUNKS, thread_budget // (4 if thread_budget >= 8 else 2)),
                         min_bases=QUERY_CHUNK_MIN_BASES,
                         tmp_dir=tmp_dir,
                         prefix="p1q",
@@ -3851,7 +3927,7 @@ def scan(
                     _is_single_part(p2, p2_extra_for(p2), side) for p2 in presets_pass2 for side in ("L", "R")
                 ):
                     base_jobs = len(presets_pass2) * 2
-                    max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs)))
+                    max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, thread_budget // 2)
                     pass2_chunks = _plan_whole_record_chunks_from_records(
                         dual_records,
                         max_chunks=max_p2_chunks,
@@ -3865,37 +3941,22 @@ def scan(
                     if pass2_chunks is not None:
                         p2_chunk_res = pass2_chunks["scratch_token"]
 
+            # Interleave independent L/R jobs for each LPT bin. Only dispatch
+            # changes; PAF reduction below remains in preset/side/ordinal order.
             p2_jobs = []
+            queries = pass2_chunks["chunk_paths"] if pass2_chunks is not None else [subset]
             for p2 in presets_pass2:
-                p2_extra = p2_extra_for(p2)
-                for side in ("L", "R"):
-                    if pass2_chunks is not None:
-                        p2_chunk_pafs[(p2, side)] = []
-                        for ci, cpath in enumerate(pass2_chunks["chunk_paths"]):
-                            cpaf = tmp_dir / f"align_{p2}_{side}_c{ci}.paf"
-                            p2_chunk_pafs[(p2, side)].append(cpaf)
-                            p2_jobs.append(
-                                (
-                                    f"directbridge.{platform}.pass2.{p2}.{side}.c{ci}",
-                                    targets[side],
-                                    cpath,
-                                    cpaf,
-                                    p2,
-                                    p2_extra,
-                                )
-                            )
-                    else:
-                        paf = tmp_dir / f"align_{p2}_{side}.paf"
-                        p2_jobs.append(
-                            (
-                                f"directbridge.{platform}.pass2.{p2}.{side}",
-                                targets[side],
-                                subset,
-                                paf,
-                                p2,
-                                p2_extra,
-                            )
-                        )
+                for ci, query in enumerate(queries):
+                    for side in ("L", "R"):
+                        attempt = f"directbridge.{platform}.pass2.{p2}.{side}"
+                        stem = f"align_{p2}_{side}"
+                        if pass2_chunks is not None:
+                            attempt += f".c{ci}"
+                            stem += f"_c{ci}"
+                        paf = tmp_dir / f"{stem}.paf"
+                        if pass2_chunks is not None:
+                            p2_chunk_pafs.setdefault((p2, side), []).append(paf)
+                        p2_jobs.append((attempt, targets[side], query, paf, p2, p2_extra_for(p2)))
 
             _run_minimap2_wave(
                 p2_jobs,
